@@ -421,6 +421,111 @@ export CALITRANS_QA_DATABASE_IDENTITY="127.0.0.1:5433/calitrans_qa"
 ```
 The password set at creation time was not persisted to any file or document (consistent with `docs/SAMPLE_DATA_GUIDE.md`'s existing convention of never writing credentials into docs). If it's lost, use the reset sequence above rather than guessing — this is a disposable instance by design.
 
+### R.7a Credential-reuse procedure (used throughout 10D-1C)
+
+The container's `POSTGRES_PASSWORD` is retrieved on demand, never written to a file:
+```bash
+QA_PW=$(docker exec calitrans-tms-qa-postgres printenv POSTGRES_PASSWORD)
+export DATABASE_URL="postgresql+psycopg2://calitrans_qa_user:${QA_PW}@127.0.0.1:5433/calitrans_qa"
+```
+This is the procedure every command in §S below actually used.
+
+---
+
+## S. Phase 10D-1C — migration development and recovery testing (2026-11-28)
+
+Executed on branch `phase-10d-owner-operator-management` against the `calitrans-tms-qa-postgres` container provisioned in §R. **Identity/isolation/guards re-verified before any operation** (container running, `docker port` confirmed `127.0.0.1:5433` only, `db_client`'s guard re-exercised — same positive/negative result as §R.3).
+
+### S.1 Version / image / resource evidence
+```
+PostgreSQL 17.12 (Debian 17.12-1.pgdg13+1)
+Image digest: postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+Resource usage at time of testing: CPU 0.00%, Mem 38.32MiB / 15.48GiB, volume disk 48.81MB
+```
+
+### S.2 Baseline schema installation
+`python scripts/run_migrations.py --database-url "$DATABASE_URL"` applied all 21 pre-existing migrations (`schema.sql` through `operations_ai_feedback_idempotency_migration.sql`) cleanly: `21 newly applied, 0 already applied, 21 total`. Re-run: `0 newly applied, 21 already applied` — confirmed idempotent via the tool's own tracking table.
+
+### S.3 Migration files created
+
+| File | Status | Registered in `MIGRATION_ORDER`? |
+|---|---|---|
+| `database/owner_operator_identity_enrollment_migration.sql` (10D-2: `driver_number_seq`, `driver_enrollments`, `driver_vehicle_history`) | **Executed against QA this subphase.** | Yes — appended. |
+| `database/drafts/owner_operator_compliance_migration.sql` (10D-3: `compliance_item_types`, `driver_compliance_items`, `driver_compliance_alerts`) | **Drafted only, not executed.** | No — deliberately kept out of `database/` so the repo's own `tests/test_migration_runner.py::test_every_sql_file_on_disk_is_in_migration_order` invariant (pre-existing, found during this pass) doesn't require it to run yet. |
+| `database/drafts/owner_operator_assignment_migration.sql` (10D-4: `driver_assignments`, `assignment_rejection_log`, `btree_gist` `EXCLUDE`) | **Drafted only, not executed.** | No — same reason. |
+| `scripts/run_migrations.py` | Modified — one line appended to `MIGRATION_ORDER`, plus a comment explaining why the 10D-3/10D-4 drafts aren't listed yet. | — |
+
+### S.4 Synthetic backfill manifest and backfill script
+
+`docs/architecture/PHASE_10D_1_SYNTHETIC_BACKFILL_MANIFEST.csv` — 9 synthetic drivers (seeded via the existing `scripts/sample_data.py`, 3 rows, plus 6 added directly, still `SYNTHETIC-CALITRANS-QA::phase10d-1c`-tagged) deliberately covering every mapping case from plan §2.13: `Active`/`Active`, `Active`/`Inactive`, `Historical` with a known end date, `Historical` with an **unknown** end date, a duplicate-name pair (held as an exception), and a blank/unrecognized legacy status (held as an exception).
+
+`scripts/backfill_owner_operator_enrollments.py` (new) — reads the manifest, applies the `BUSINESS_REQUIREMENTS.md`/plan §2.13 mapping rules, inserts `driver_enrollments`+`driver_vehicle_history` in one transaction per run, advances `driver_number_seq` past the manifest's max number, skips `owner_verified != TRUE` rows entirely (no row inserted), skips already-backfilled drivers on re-run. Reuses `db_client`'s existing QA guard — refuses the same connections the guard would refuse.
+
+Driver numbers used (47, 12, 88, 5, 3, 9) are deliberately **non-sequential relative to `drivers.id`** — proving the backfill preserves manifest-supplied numbers rather than inventing them from row order.
+
+### S.5 Test results
+
+| Test | Result |
+|---|---|
+| Forward migration | `owner_operator_identity_enrollment_migration.sql` applied cleanly via the tool. |
+| Idempotency (tool-level) | Re-run: `0 newly applied, 22 already applied`. |
+| Idempotency (raw-SQL-level, bypassing the tool's tracking table) | Re-executed the file directly via `psql`: every statement returned `NOTICE: ... already exists, skipping`, exit 0 — the SQL itself is idempotent, not just the runner. |
+| Backfill forward + idempotency | First run: 6 applied, 3 correctly skipped (unverified/exception). Re-run: 0 applied, same 6 correctly reported as already-backfilled, 0 errors. |
+| Existing-data preservation | `drivers` row count and values unchanged throughout (verified before/after backfill, before/after the existing concurrency tests' `loads`/`status_events` truncate — which, as designed, never touches `drivers`/`driver_enrollments`/`driver_vehicle_history`). |
+| Sequential numbering / non-reuse | `nextval('driver_number_seq')` returned `89` immediately after backfill (manifest max was 88) — never collides with a backfilled number. |
+| One active enrollment per driver | A second `Active` enrollment insert for an already-enrolled driver was **rejected**: `duplicate key value violates unique constraint "uq_driver_enrollments_one_active"`. |
+| Current vs. historical vehicle records (the specific bug fixed after the prior review) | Driver with a historical, **unknown-end-date** vehicle row: inserting a genuinely new *current* row for the same enrollment **succeeded** (the fixed index correctly excludes `ended_at_unknown` rows from "current"). Test row immediately deleted after confirming. |
+| Foreign keys and constraints | Nonexistent `driver_id` → FK violation, rejected. `ended_at < started_at` → `CHECK` violation, rejected. `status='Active'` with `ended_at_unknown=true` → `CHECK` violation, rejected. Second *current* vehicle-history row for an already-populated enrollment → unique-index violation, rejected. |
+| Migration failure recovery | Deliberately crafted a manifest with one row reusing an existing `driver_number` (unique-constraint collision) alongside one otherwise-valid new row. The run raised `IntegrityError` and **the entire transaction rolled back — the otherwise-valid row was not inserted either.** Confirmed zero enrollment rows for either driver afterward. Fixed the manifest, re-ran: both rows backfilled cleanly, 0 errors. |
+| QA rollback and backup restoration | `pg_dump -Fc` backup taken post-backfill. QA-only rollback executed (`DROP` the 10D-2 trigger/function/tables/sequence) — confirmed zero remaining objects, `drivers` table (11 rows at that point) untouched. `pg_restore --clean --if-exists` from the backup — confirmed full recovery: 8 enrollments, 8 vehicle-history rows, `driver_number_seq` correctly continuing at 202, identical to pre-rollback state. |
+| Existing application compatibility | `application/drivers/queries.py::list_active_drivers()` (existing, unmodified code) run directly against the post-restore QA database — returned 7 active synthetic drivers correctly, with zero awareness of or interference from the new tables. |
+| Full regression suite | `python -m compileall` and `python -m pytest -q`: **1604 passed, 112 skipped**, both before and after all of the above. One pre-existing repo invariant (`test_every_sql_file_on_disk_is_in_migration_order`) initially failed because the two draft `.sql` files were first created directly under `database/` — fixed by relocating them to `database/drafts/` (§S.3); not a defect in the invariant, a correction to where drafts belong. |
+| Real-Postgres concurrency regression | `tests/test_dispatch_transition_concurrency.py` + `tests/test_driver_assignment_concurrency.py` (existing, `MIGRATION_TEST_DATABASE_URL`-gated) run against this same QA target: **4 passed** — the live Dispatch Board assignment path's existing concurrency protection is unaffected by the new tables' presence. |
+
+### S.6 Reproducible procedures
+
+```bash
+# --- Install baseline schema (idempotent) ---
+QA_PW=$(docker exec calitrans-tms-qa-postgres printenv POSTGRES_PASSWORD)
+export DATABASE_URL="postgresql+psycopg2://calitrans_qa_user:${QA_PW}@127.0.0.1:5433/calitrans_qa"
+export CALITRANS_ALLOW_QA_DATA="YES_I_UNDERSTAND_QA_DATA_ONLY"
+export CALITRANS_QA_DATABASE_IDENTITY="127.0.0.1:5433/calitrans_qa"
+python scripts/run_migrations.py --database-url "$DATABASE_URL"
+
+# --- Backfill from a manifest (synthetic or, eventually, real) ---
+python scripts/backfill_owner_operator_enrollments.py \
+  --manifest docs/architecture/PHASE_10D_1_SYNTHETIC_BACKFILL_MANIFEST.csv \
+  --database-url "$DATABASE_URL"
+
+# --- QA-only rollback of the 10D-2 objects ---
+docker exec -i calitrans-tms-qa-postgres psql -U calitrans_qa_user -d calitrans_qa <<'SQL'
+drop trigger if exists trg_driver_enrollments_updated_at on driver_enrollments;
+drop function if exists set_driver_enrollments_updated_at();
+drop table if exists driver_vehicle_history;
+drop table if exists driver_enrollments;
+drop sequence if exists driver_number_seq;
+SQL
+
+# --- Backup ---
+docker exec calitrans-tms-qa-postgres pg_dump -U calitrans_qa_user -d calitrans_qa -Fc > calitrans_qa_backup.dump
+
+# --- Restore ---
+cat calitrans_qa_backup.dump | docker exec -i calitrans-tms-qa-postgres pg_restore \
+  -U calitrans_qa_user -d calitrans_qa --clean --if-exists --no-owner --no-privileges
+
+# --- Full reset (destroys everything in this disposable instance only) ---
+docker rm -f calitrans-tms-qa-postgres && docker volume rm calitrans-tms-qa-postgres-data
+# then re-provision per SR.2/R.7, then re-run the two commands at the top of this block.
+```
+
+### S.7 Remaining blockers
+
+None for 10D-2's own scope. Carried forward, unchanged, not reopened here: 10D-3/10D-4's drafted migrations await their own subphase's execution; `compliance_item_types`/`driver_assignments` remain unexecuted by design this subphase; the real (non-synthetic) CaliTrans driver manifest is still required only before real-data migration (owner decision 5), not before 10D-2's QA work, which is now complete.
+
+### S.8 PASS/HOLD for Phase 10D-2
+
+**Note on naming:** this addendum's QA execution work *is* "Phase 10D-2" scope (identity/enrollment + vehicle-history foundation) already completed against QA — the subphase label in the roadmap (`PHASE_10D_DRIVER_EQUIPMENT_PLAN.md`'s Task 4 table) should be read as satisfied by this addendum, pending the real-manifest/production gates in `BUSINESS_REQUIREMENTS.md` §13.4 before any real-data application. **PASS to continue into 10D-3 (vehicle/compliance) drafting-to-execution, using the same container and the same reproducible procedures.**
+
 ### R.8 PASS/HOLD — supersedes §Q
 
 **PASS for proceeding to Phase 10D-1C.** The environment is provisioned, loopback-isolated, confirmed distinct from every running production/dev/unrelated resource, the existing safety guard is confirmed working against it (positive and negative), the `btree_gist`/`EXCLUDE` design is confirmed feasible (no fallback needed), all four required concurrency properties (overlap rejection, non-overlapping acceptance, one-outstanding-per-load, scheduling-capacity release) are confirmed under genuine concurrent transactions with no deadlock, and cleanup left the instance in an empty, artifact-free state. Nothing in this addendum touched production, the shared local dev Supabase stack, any other unrelated container/volume, PR #19, or migrated any real business data — and no permanent application schema change was made (the spike used self-contained throwaway tables only).

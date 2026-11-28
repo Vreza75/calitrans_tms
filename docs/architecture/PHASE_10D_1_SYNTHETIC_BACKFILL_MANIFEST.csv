@@ -1,0 +1,10 @@
+drivers_id,driver_name,calitrans_driver_number,relationship_status,operational_availability,enrollment_started_at,enrollment_started_at_unknown,enrollment_ended_at,enrollment_ended_at_unknown,current_truck_identifier,duplicate_or_ambiguous_name,exception_notes,owner_verified
+1,SYNTHETIC-CALITRANS-QA::phase10d-1c Driver Available,47,active,active,,TRUE,,FALSE,QA-TRACTOR-01,FALSE,,TRUE
+2,SYNTHETIC-CALITRANS-QA::phase10d-1c Driver Assigned,12,active,active,,TRUE,,FALSE,QA-TRACTOR-02,FALSE,,TRUE
+3,SYNTHETIC-CALITRANS-QA::phase10d-1c Driver Incomplete,88,active,active,,TRUE,,FALSE,,FALSE,,TRUE
+10,SYNTHETIC-CALITRANS-QA::phase10d-1c Driver Inactive,5,active,inactive,2024-03-01,FALSE,,FALSE,QA-TRACTOR-04,FALSE,on leave,TRUE
+11,SYNTHETIC-CALITRANS-QA::phase10d-1c Driver Historical Known End,3,historical,,2022-01-10,FALSE,2023-06-30,FALSE,QA-TRACTOR-05,FALSE,left company - end date on file,TRUE
+12,SYNTHETIC-CALITRANS-QA::phase10d-1c Driver Historical Unknown End,9,historical,,,TRUE,,TRUE,QA-TRACTOR-06,FALSE,left company - exact dates not recorded historically,TRUE
+13,SYNTHETIC-CALITRANS-QA::phase10d-1c Driver Ambiguous Name,21,active,active,2023-05-01,FALSE,,FALSE,QA-TRACTOR-07,TRUE,duplicate name with drivers_id 14 - needs disambiguation,FALSE
+14,SYNTHETIC-CALITRANS-QA::phase10d-1c Driver Ambiguous Name,22,active,active,2023-06-01,FALSE,,FALSE,QA-TRACTOR-08,TRUE,duplicate name with drivers_id 13 - needs disambiguation,FALSE
+15,SYNTHETIC-CALITRANS-QA::phase10d-1c Driver Unknown Status,,unknown,,,TRUE,,FALSE,QA-TRACTOR-09,FALSE,legacy status blank/unrecognized - needs human classification before any enrollment status can be assigned,FALSE

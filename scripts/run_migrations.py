@@ -54,6 +54,14 @@ DATABASE_DIR = REPO_ROOT / "database"
 #   domain_events_migration.sql              - independent, no FKs (Phase 9 durable realtime domain events)
 #   operations_ai_feedback_idempotency_migration.sql - ALTERs operations_ai_feedback
 #                                               (needs operations_email_workflow_migration.sql)
+#   owner_operator_identity_enrollment_migration.sql - FK -> drivers, app_users
+#                                               (Phase 10D-2; needs schema.sql and
+#                                               app_users_migration.sql only)
+# Phase 10D-3 (owner_operator_compliance_migration.sql) and 10D-4
+# (owner_operator_assignment_migration.sql) are drafted under database/
+# but deliberately NOT listed here yet - 10D-1C executes only the
+# identity/enrollment group, per that subphase's scope. Add them once
+# each subphase is actually approved to run.
 MIGRATION_ORDER = [
     "schema.sql",
     "portpro_style_migration.sql",
@@ -76,6 +84,7 @@ MIGRATION_ORDER = [
     "load_query_indexes_migration.sql",
     "domain_events_migration.sql",
     "operations_ai_feedback_idempotency_migration.sql",
+    "owner_operator_identity_enrollment_migration.sql",
 ]
 
 
