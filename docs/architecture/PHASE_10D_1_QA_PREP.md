@@ -1,0 +1,426 @@
+# Phase 10D-1 — QA Safety, Source Verification, and Migration Preparation
+
+Bounded preparation pass for subphase 10D-1 (`PHASE_10D_DRIVER_EQUIPMENT_PLAN.md`'s Task 4). **Planning and read-only discovery only** — no SQL executed, no database accessed or modified, no migration run, no application code changed, no Streamlit code deleted, nothing committed or pushed, PR #19 untouched, no work past 10D-1 begun. Architecture decisions already approved in principle (`BUSINESS_REQUIREMENTS.md` §12, `PHASE_10D_DRIVER_EQUIPMENT_PLAN.md`'s "Resolved decisions"/"Architecture review dispositions") are carried forward unchanged except where this pass's findings (E-01 through E-05) found concrete evidence of a defect — those corrections are made directly in the plan doc, not reopened here as a debate.
+
+---
+
+## A. Verified repository baseline
+
+```
+Repo root:      C:/GitHub/calitrans_tms_postgres_upgrade_clean
+Branch:         master
+Remote:         https://github.com/Vreza75/calitrans_tms.git
+origin/master:  978ce8abdd69dac47fa155cb29b4147542bb5371  (2026-11-23 08:49:10 -0600)
+Local HEAD:     978ce8a  — matches origin/master exactly, confirmed by `git fetch` + `git rev-parse`.
+```
+The reported base (`978ce8a`, Phase 10C merged, PR #26) is **confirmed accurate**, not assumed. `git status --short` shows only this session's own planning-doc edits (all under `docs/architecture/`, all `??` untracked, none destructive) — no other uncommitted work exists anywhere in the tree to preserve or lose. PR #19 was not touched by any command in this pass (no `git` command referenced it).
+
+---
+
+## B. E-01 through E-05 dispositions
+
+All five are corrected directly in `PHASE_10D_DRIVER_EQUIPMENT_PLAN.md` (schema/flag/constraint changes, not a rewrite of the surrounding design). Summary:
+
+- **E-01 (concurrency design):** extended the global lock order to include the `loads` row as position 0 — verified against the actual `apply_transition` source, which already locks it first; the design composes with that existing lock rather than duplicating it. Added the missing-row/concurrent-first-insert race case for `driver_compliance_items` (no row exists yet to lock, so a new partial unique index — `uq_driver_compliance_items_one_current` — is the only mechanism that can serialize two concurrent "create the first record" attempts) and an `is_current` column to make "current item" a direct lookup instead of a derived inference. See plan §2.3, §2.4b.
+- **E-02 (flag semantics):** replaced the single `OWNER_OPERATOR_SAFEGUARDS_ENABLED` boolean with four independent flags (`WORKSPACE_VISIBLE`, `FEATURES_ENABLED`, `ELIGIBILITY_ENFORCED`, `MAINTENANCE_MODE`), each with explicit pre-/post-real-data safety semantics. Key correction: the overlap constraint has **no** flag at all (a database `EXCLUDE`/unique constraint can't be toggled by application config); only the eligibility hard-block is genuinely flag-gated post-activation. See plan §2.14.
+- **E-03 (vehicle backfill):** added `started_at_unknown`/`ended_at_unknown` boolean markers to both `driver_enrollments` and `driver_vehicle_history` (disambiguating "unknown" from "still current," which a bare null cannot do across two meanings), and fixed the backfill rule so an `Ended` enrollment's vehicle-history row is backfilled as already-ended too, never left reading as "current." See plan §2.1, §2.2, §2.13.
+- **E-04 (outstanding assignment policy):** tightened the default from "multiple simultaneous `Proposed` offers allowed" to "at most one outstanding (`Proposed` or `Accepted`) assignment per load" — **explicitly not finalized**, a recommended default pending the owner's confirmation (see §J below). See plan §2.4, §2.4d.
+- **E-05 (compliance ownership):** removed `INSPECTION` from the person-level `compliance_item_types` seed list (it duplicated `driver_vehicle_history`'s own registration/inspection fields) and deferred `INSURANCE` entirely (ownership — person/vehicle/company-policy — is unclassified; seeding it would have silently encoded an unmade decision). Added `driver_vehicle_history.suitability_status` (defaults `Pending Verification`, same "never defaults to valid" principle as compliance items) so a replacement truck cannot inherit the prior truck's verified status. See plan §2.2, §2.3.
+
+---
+
+## C. Complete assignment write-path inventory
+
+Read-only source audit, `git grep` across the full repository. **No code modified.**
+
+| Path | Classification | Notes |
+|---|---|---|
+| `api/routers/loads.py::assign_driver_endpoint` / `transition_load_endpoint` → `application/loads/commands.py::transition_load` → `services/dispatch_transition_service.py::apply_transition` | **Canonical — requires migration (10D-4 integration target).** The only driver-assignment write path `api/routers/loads.py` ever calls (verified by reading the full router file). Already has `FOR UPDATE` row locking and `expected_driver`/`expected_truck` optimistic concurrency. | 10D-4 extends this exact function — see plan §2.11. |
+| `application/dispatch/commands.py::update_dispatch_assignment` (called only from `pages_app/dispatch_board.py`'s "Save Status Update" button, driver/truck/chassis-only branch) | **Requires migration — newly confirmed in this pass, not accounted for by the second-session plan.** Writes via `db_client.py::update_row_fields`'s single conditional `UPDATE`, no preceding row lock. Does not call `apply_transition`. | **Recommended disposition (not implemented, requires sign-off — see §J):** converge onto `apply_transition`, mirroring the precedent this function's own docstring documents (Phase 5B already did the same convergence for status transitions). Must happen before `OWNER_OPERATOR_ELIGIBILITY_ENFORCED` is ever turned on, or this button bypasses the safeguard. |
+| `application/dispatch/commands.py::apply_legacy_status_update` (called only from `pages_app/dispatch_board.py::_render_legacy_status_tab`) | **Requires migration or explicit retirement decision.** Same write mechanism as above, documented in its own docstring as a pre-Phase-5B gap "not fixed here." Lower traffic (pre-dispatch-stage loads only) but still live. | Flagged for the same decision as the row above — see §J. Not resolved in this pass. |
+| `application/dispatch/commands.py::save_dispatch_progress`, `mark_load_ready_for_billing`, `log_dispatch_communication` | **Read-only with respect to this finding / confirmed dead-end.** None write `"Driver Name"`/`"Truck Assigned"` — `save_dispatch_progress` writes location/ETA/live-load-status fields; `mark_load_ready_for_billing` writes `Status` only; `log_dispatch_communication` writes to `dispatch_messages`, not `loads`. | No action needed. |
+| `pages_app/admin.py::_upsert_driver` | **Confirmed dead** (Task 1 #3, prior audit, re-confirmed: no import site anywhere). Writes driver *record* fields (license, DOB, truck attributes), not assignments. | Out of scope for the assignment-specific finding; tracked separately in `TECH_DEBT.md` #1. |
+| `pages_app/orders_management.py`, `pages_app/port_houston_integration.py`, `pages_app/active_status.py`, `pages_app/dashboard.py`, `services/tms_data_service.py`, `services/profittools_export.py`, `services/load_matching_service.py`, `services/dispatch_card_view_model.py`, `services/customer_status_email_service.py`, `services/workflow_status.py`, `repositories/load_repo.py`, `repositories/load_query_repo.py` (all appeared in the broad `"Driver Name"`/`driver_name` grep) | **Read-only.** Every one of these reads `driver_name`/`"Driver Name"` (display, matching, export, status derivation) — none issues an `UPDATE`/`INSERT` touching it. Verified by inspecting each match, not assumed from the filename alone. | No action needed. |
+| `scripts/sample_data.py` | **Read-only with respect to live assignment data; writes only synthetic QA rows.** Inserts fictional driver profiles tagged `SYNTHETIC-CALITRANS-QA::<dataset>` under its own three-factor safety gate — not a production write path. | No action needed; this is the existing QA data-seeding tool 10D-1/10D-6 reuse, not a gap. |
+| `admin_pages.py::render_drivers_admin` | **Canonical for driver-record creation (not assignment)** — writes via `application/admin/commands.py::create_driver`, the narrow 5-field path already flagged for supersession in Task 3. Does not touch `"Driver Name"`/`"Truck Assigned"` on `loads`. | Unrelated to the assignment-write-path finding; tracked in Task 3/`TECH_DEBT.md` #1-#2. |
+| Workers (`workers/processor.py`), bulk imports, administrative scripts (`scripts/*.py` beyond `sample_data.py`/`run_migrations.py`/`verify_schema.py`) | **No driver-assignment write path found.** Grepped for `"Driver Name"`/`"Truck Assigned"`/`driver_name=`/`truck_assigned` across `workers/`, `scripts/`; no match beyond `sample_data.py` (synthetic-only, above) and `run_migrations.py`/`verify_schema.py` (schema tooling, not row-data writes). | No unresolved path found here. If a future script is added that writes these columns, it must route through the canonical command, not a direct `execute()`. |
+
+**Bottom line:** three live write paths touch `loads."Driver Name"`/`"Truck Assigned"` (one Next.js-facing, two Streamlit-facing), not one. This is a correction to the prior plan draft, which had flagged the second/third paths as "not fully confirmed" rather than stating them as fact. See §J for the required owner decision on paths #2/#3.
+
+---
+
+## D. QA database isolation assessment
+
+**Read-only discovery only — no database contents accessed, no SQL executed.**
+
+The repository already has a mature, two-layer QA/disposable-database safety system. Nothing new needs to be built; 10D-1 reuses it.
+
+**Layer 1 — connection-time guard (`db_client.py::_enforce_qa_database_safety`, wired into `get_engine()`):**
+- Opt-in via `CALITRANS_ALLOW_QA_DATA=YES_I_UNDERSTAND_QA_DATA_ONLY` — a no-op (zero behavior change) when unset, which is every normal production/dev run.
+- Requires a second, independent env var, `CALITRANS_QA_DATABASE_IDENTITY`, to exactly match the target's `host[:port]/database` string (no credentials in this value) — a `qa`/`test`/`dev`-shaped name alone is not sufficient.
+- Loopback-host-only allowlist (`127.0.0.1`, `[::1]`) — rejects any remote host even with a QA-shaped database name.
+- Rejects query-string/libpq-environment-variable connection-target overrides (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGSERVICE`, `PGSERVICEFILE`, and in-URL `host=`/`hostaddr=`/`port=`/`dbname=`/`service=` query params) — closes DNS-rebinding-style and multi-host/unix-socket bypass attempts.
+- Pins the validated loopback address as `hostaddr` on the created `Engine` so a later environment change cannot retroactively redirect an already-built connection.
+- Covered by 60+ existing tests in `tests/test_database_url_safety.py` — this is a hardened, already-adversarially-tested mechanism, not something to second-guess or duplicate.
+
+**Layer 2 — data-seeding guard (`scripts/sample_data.py::assert_safe_target`):** independent three-factor check (exact `ALLOW_VALUE` acknowledgement, exact identity match, dataset-name allowlist regex) before any write; every seeded row tagged `SYNTHETIC-CALITRANS-QA::<dataset>`. Documented in `docs/SAMPLE_DATA_GUIDE.md`.
+
+**Layer 3 — real-Postgres concurrency test convention (`MIGRATION_TEST_DATABASE_URL`):** `tests/test_dispatch_transition_concurrency.py` and `tests/test_driver_assignment_concurrency.py` already exist and already exercise genuine two-thread concurrency against a real disposable Postgres, gated by this env var. Its own fixture refuses to run if the value equals the app's configured `DATABASE_URL` — a weaker, single-factor check than Layer 1's. **Observation (not a 10D defect, a pre-existing property):** this convention does not itself set `CALITRANS_ALLOW_QA_DATA`/`CALITRANS_QA_DATABASE_IDENTITY`, so Layer 1's guard is a no-op for these specific tests today. **Recommendation for 10D's own concurrency tests (§H):** additionally set the Layer 1 env vars alongside `MIGRATION_TEST_DATABASE_URL`, for defense-in-depth, rather than relying on the single self-check alone — a small, additive improvement to the existing pattern, not a new mechanism.
+
+**What target currently exists, per documentation:** `docs/SAMPLE_DATA_GUIDE.md`/`TESTING_MATRIX.md` reference `127.0.0.1:5433/calitrans_qa` as the project's standing disposable QA Postgres target. **This pass did not connect to it or verify it is currently running** (explicitly restricted) — only that the documentation describes it and that the guard code correctly validates a connection string shaped like it.
+
+**What provisioning mechanism exists:** **none, found by this audit.** No `docker-compose.yml` or equivalent exists anywhere in the repository (confirmed by glob — zero matches). The `127.0.0.1:5433/calitrans_qa` target is assumed already running on whatever machine runs these tests/scripts; nothing in this repo can stand it up automatically. This matches `TESTING_MATRIX.md`'s own prior finding ("no documented provisioning/teardown runbook for the QA Postgres instance itself").
+
+**Explicit, important boundary restated:** the developer's current local/dev database, whatever it is, **must not be assumed disposable**. Only a target that (a) a human has independently confirmed is disposable, (b) is loopback-only, and (c) is positively acknowledged via both `CALITRANS_ALLOW_QA_DATA` and `CALITRANS_QA_DATABASE_IDENTITY` passes Layer 1's guard — and even then, Layer 1 being satisfied is a necessary, not sufficient, confirmation that the *human* intends that specific database to be written to by this phase's feasibility spike or tests.
+
+**Isolation verdict for 10D-1: not yet independently confirmed — requires a human to either (a) confirm `127.0.0.1:5433/calitrans_qa` is currently running, accessible, and genuinely disposable, or (b) stand up a fresh disposable Postgres instance meeting the same criteria.** Neither action is taken by this planning pass. If (b) is needed, exact requirements: PostgreSQL (version to be confirmed by whoever provisions it — see §E's version-check SQL), loopback-bound (`127.0.0.1` or `::1`), a database name containing one of `dev`/`development`/`test`/`testing`/`qa`/`sandbox`/`scratch`/`disposable` (per `scripts/sample_data.py::SAFE_NAME_TOKENS`), **not** a generic name like `postgres`, with credentials distinct from any production credential set, and `btree_gist`-capable (superuser or an equivalent extension-creation grant on that instance). **Request for separate authorization:** if no such instance currently exists and reachable, authorization is needed to provision one (locally or via an ephemeral cloud instance) before 10D-1's feasibility spike (§E) can actually run.
+
+---
+
+## E. PostgreSQL feasibility spike procedure (prepared, not executed)
+
+**This SQL is not run by this pass.** It is provided for a human to execute, by hand or via a reviewed script, against the QA target confirmed/provisioned per §D — after separate authorization, per the task's own restriction.
+
+```sql
+-- Spike 1: PostgreSQL version.
+select version();
+
+-- Spike 2: btree_gist availability and extension-creation permission.
+select * from pg_available_extensions where name = 'btree_gist';
+create extension if not exists btree_gist;
+select * from pg_extension where extname = 'btree_gist';  -- confirm it actually landed
+
+-- Spike 3: minimal EXCLUDE-constraint behavior, isolated from the real schema
+-- (a throwaway table, not driver_assignments itself - this spike only proves
+-- the mechanism works on this Postgres instance, independent of 10D's actual
+-- migration).
+create table if not exists _spike_assignments (
+    id bigserial primary key,
+    resource_key text not null,
+    window_range tstzrange not null,
+    status text not null default 'Proposed',
+    constraint _spike_no_overlap
+        exclude using gist (resource_key with =, window_range with &&)
+        where (status in ('Proposed','Accepted'))
+);
+
+-- Spike 4: concurrent overlapping assignment rejection.
+-- Run as two separate, genuinely concurrent sessions/transactions (not
+-- sequential in one psql session) - e.g. two terminals, or a script opening
+-- two connections:
+--   Session A:
+begin;
+insert into _spike_assignments (resource_key, window_range)
+values ('driver-1', tstzrange('2026-12-01 08:00+00', '2026-12-01 10:00+00'));
+-- (hold open, do not commit yet)
+--   Session B, started while A is still open:
+insert into _spike_assignments (resource_key, window_range)
+values ('driver-1', tstzrange('2026-12-01 09:00+00', '2026-12-01 11:00+00'));
+-- Expected: Session B either blocks until A commits/rolls back, then raises
+-- a unique_violation/exclusion_violation on commit; or raises immediately
+-- depending on lock timing. Either way, exactly one of A/B must succeed.
+--   Session A:
+commit;
+
+-- Spike 5: adjacent non-overlapping assignment acceptance (must succeed, not
+-- be falsely rejected by an off-by-one range-boundary mistake).
+insert into _spike_assignments (resource_key, window_range)
+values ('driver-1', tstzrange('2026-12-01 10:00+00', '2026-12-01 12:00+00'));
+-- Expected: succeeds - tstzrange's default [) bounds make 10:00 the start of
+-- this window and the end of the prior one, which do not overlap.
+
+-- Spike 6: invalid time-range rejection (mirrors the planned
+-- `check (planned_ends_at > planned_starts_at)` constraint - test it
+-- directly, not just the EXCLUDE behavior).
+create table if not exists _spike_range_check (
+    id bigserial primary key,
+    starts_at timestamptz not null,
+    ends_at timestamptz not null,
+    check (ends_at > starts_at)
+);
+insert into _spike_range_check (starts_at, ends_at)
+values ('2026-12-01 10:00+00', '2026-12-01 09:00+00');  -- expected: raises check_violation
+insert into _spike_range_check (starts_at, ends_at)
+values ('2026-12-01 10:00+00', '2026-12-01 10:00+00');  -- expected: raises check_violation (zero-length window)
+
+-- Spike 7: one-outstanding-assignment-per-load constraint - SUBJECT TO E-04'S
+-- OWNER APPROVAL (§J). Do not treat a passing result here as authorization
+-- to build this constraint for real - it only proves the mechanism works if
+-- and when the business confirms the policy.
+alter table _spike_assignments add column load_key text;
+update _spike_assignments set load_key = 'LOAD-1';
+create unique index _spike_one_outstanding_per_load
+    on _spike_assignments (load_key)
+    where status in ('Proposed', 'Accepted');
+-- Then repeat spike 4's two-session pattern with the same load_key and two
+-- different resource_key values, to prove a second concurrent *load*-level
+-- outstanding assignment is rejected even for a different driver.
+
+-- Cleanup (run after the spike, same disposable target only):
+drop table if exists _spike_assignments;
+drop table if exists _spike_range_check;
+-- Leave btree_gist installed if it was newly created and the result was
+-- positive - 10D-2 onward will need it. Document whether it was already
+-- present or newly created by this spike, either way.
+```
+
+**If `btree_gist` is unavailable** (spike 2 fails — extension not permitted on the hosting project): the equivalent concurrency-protection design is `SELECT ... FOR UPDATE` on the `driver_enrollments` row (already position 1 in the lock order, §2.4b) plus an application-level range-overlap query (`SELECT ... WHERE enrollment_id = :id AND status IN ('Proposed','Accepted') AND tstzrange(planned_starts_at, planned_ends_at) && tstzrange(:new_start, :new_end)`) run **inside** that same lock, before the insert — since the enrollment row is already exclusively locked by resource-1 of the existing order, no second assignment attempt for that same enrollment can be mid-flight concurrently, making the overlap check race-free by construction rather than by a database constraint. Test plan for this fallback: the same spike-4-style two-session test, but asserting the *second* session blocks on the enrollment lock (not the insert itself) and then, after the first commits, correctly sees the first's row and raises an application-level conflict — proving the equivalence the review required, not just asserting it.
+
+---
+
+## F. Driver backfill manifest template
+
+Blank template created: `docs/architecture/PHASE_10D_1_BACKFILL_MANIFEST_TEMPLATE.csv`. Columns, and who fills each:
+
+| Column | Filled by | Notes |
+|---|---|---|
+| `drivers_id` | A separately-authorized **read-only** export (`select id, driver_name, status from drivers order by id` run against the actual current application database, by someone with that access — not run by this planning pass) | Needed to tie the manifest back to real rows at migration time. |
+| `driver_name` | Same export as above | Cross-checked against `duplicate_or_ambiguous_name` below. |
+| `calitrans_driver_number` | **CaliTrans (the owner/dispatcher), not invented.** | The actual, real-world number already in use for this driver — per `BUSINESS_REQUIREMENTS.md` §2.1/RESOLVED-1, never guessed from row order. |
+| `relationship_status` | CaliTrans | Plain-language current status (e.g. "active," "on leave," "left company 2026"), mapped by 10D-2's migration script into `driver_enrollments.status`/`availability` per the table in plan §2.13 — not pre-coded into this column itself, so the owner doesn't need to know the schema's internal vocabulary. |
+| `operational_availability` | CaliTrans | Whether currently dispatchable, independent of the above (a driver "on leave" is still enrolled but unavailable). |
+| `enrollment_started_at` / `enrollment_started_at_unknown` | CaliTrans, from records if available | Leave the date blank and set `_unknown` to `TRUE` if genuinely not known — never leave both blank (ambiguous). |
+| `enrollment_ended_at` / `enrollment_ended_at_unknown` | CaliTrans, only for a driver who has left | Same unknown-marker convention. |
+| `current_truck_identifier` | CaliTrans | Truck number/VIN as currently on file informally. |
+| `duplicate_or_ambiguous_name` | Filled in during review if two rows share a name | Per D-05 — flagged for disambiguation, never silently merged. |
+| `exception_notes` | Whoever reviews the completed manifest | Free text for anything that doesn't fit the mapping cleanly. |
+| `owner_verified` | CaliTrans (owner), set to `TRUE` only after reviewing the completed row | **10D-2's migration must not run against any row where this is not `TRUE`** — this is the human-review gate the plan's §2.13 refers to. |
+
+**Sequence initialization (so new numbers cannot collide with historical/backfilled ones):** `driver_number_seq` is created with its starting value set to `(max(calitrans_driver_number) across every owner-verified manifest row) + 1`, computed once the manifest is complete — **not** `1` and **not** guessed in advance of having the real numbers. If any manifest row's `calitrans_driver_number` is later found to be wrong after the sequence is already initialized, correcting it is a disclosed forward-correction (per plan §2.14), not a sequence reset.
+
+---
+
+## G. Revised migration specification (non-destructive; not drafted as an executable file)
+
+Consolidates the schema shape across `PHASE_10D_DRIVER_EQUIPMENT_PLAN.md` §2.1-§2.4 as corrected by E-01/E-03/E-04/E-05, for review as one spec. **No `.sql` file is created by this pass.**
+
+**Database objects (additive only):**
+- New tables: `driver_enrollments`, `driver_vehicle_history`, `compliance_item_types`, `driver_compliance_items`, `driver_compliance_alerts`, `driver_assignments`, `assignment_rejection_log`.
+- New sequence: `driver_number_seq` (initialized per §F above, not at `1`).
+- New extension (conditional on §E's spike result): `btree_gist`.
+- No column on any existing table (`drivers`, `loads`, etc.) is dropped, retyped, or renamed.
+
+**Foreign keys:** `driver_enrollments.driver_id → drivers.id`; `driver_vehicle_history.enrollment_id → driver_enrollments.id`; `driver_compliance_items.driver_id → drivers.id`, `.item_type → compliance_item_types.item_type`, `.supersedes_item_id → driver_compliance_items.id` (self-referential), `.verified_by → app_users.id`; `driver_compliance_alerts.compliance_item_id → driver_compliance_items.id`, `.acknowledged_by → app_users.id`; `driver_assignments.enrollment_id → driver_enrollments.id`, `.load_id → loads.id`; `assignment_rejection_log.enrollment_id → driver_enrollments.id`, `.attempted_load_id → loads.id`, `.conflicting_assignment_id → driver_assignments.id` (nullable), `.actor_id → app_users.id`.
+
+**Unique constraints:** `driver_enrollments.driver_number` (table-wide); `uq_driver_enrollments_one_active (driver_id) where status='Active'`; `uq_driver_vehicle_history_one_current (enrollment_id) where ended_at is null`; `uq_driver_compliance_items_one_current (driver_id, item_type) where is_current`; `driver_assignments_no_overlap` (`EXCLUDE` constraint, or its fallback per §E); `uq_driver_assignments_one_outstanding_per_load (load_id) where status in ('Proposed','Accepted')` — **pending §J's E-04 confirmation**; `driver_compliance_alerts (compliance_item_id, threshold_days)`.
+
+**`CHECK` constraints:** `driver_enrollments`: `status in ('Active','Ended')`, `availability in ('Active','Inactive')`, `started_at is null or ended_at is null or ended_at >= started_at`. `driver_vehicle_history`: `suitability_status in ('Pending Verification','Verified','Rejected')`. `driver_compliance_items`: `status in ('Pending Verification','Verified','Rejected','Expired')`. `driver_assignments`: `status in ('Proposed','Accepted','Declined','Cancelled','Completed','Released')`, `planned_ends_at > planned_starts_at`.
+
+**Indexes (beyond the unique ones above):** none additionally required at this phase's scale (10-25 owner-operators) — flag for revisit only if query plans against real QA data show a need.
+
+**Transaction boundaries:** every multi-statement write (backfill batch, `create_assignment`, `end_enrollment`, renewal, etc.) runs inside one `db_client.transaction()` block, matching the existing `apply_transition` convention — never auto-committed statement-by-statement.
+
+**Backfill manifest validation:** 10D-2's migration script refuses to insert any row where the manifest's `owner_verified` column is not `TRUE` (§F) — a partial, honest backfill (some drivers resolved, some still pending) is acceptable; a silent guess is not.
+
+**Idempotency:** every `CREATE TABLE`/`CREATE INDEX`/`CREATE EXTENSION` uses `IF NOT EXISTS`; the backfill insert loop checks for an existing `driver_enrollments` row for a given `driver_id` before inserting (keyed by the manifest's `drivers_id`), so a second run against the same target is a no-op, consistent with every existing migration file's own convention (`database/*.sql` already uses this pattern throughout).
+
+**Migration ordering:** appended to the end of `scripts/run_migrations.py::MIGRATION_ORDER` as a new filename once drafted (future pass) — no reordering of existing entries needed since every new table only references `drivers`/`loads`/`app_users`, all of which already exist earlier in that list.
+
+**QA-only rollback:** `DROP TABLE IF EXISTS` for all seven new tables (reverse FK order), `DROP SEQUENCE IF EXISTS driver_number_seq`, `DROP EXTENSION IF EXISTS btree_gist` (only if newly created by this phase, not if it pre-existed for another reason) — QA target only, per plan §2.14.
+
+**Production-compatible recovery:** per plan §2.14's four-flag model and priority-ordered recovery list — not a drop, ever, once real records exist.
+
+**Required backup/restore verification:** confirm (not newly build) that the production Postgres backup/restore drill `PRODUCTION_READINESS.md` already requires covers these new tables once they exist — a configuration/scope check on an existing process, not a new mechanism.
+
+---
+
+## H. Real PostgreSQL concurrency test matrix
+
+Extends the existing `MIGRATION_TEST_DATABASE_URL` convention (`tests/test_dispatch_transition_concurrency.py`, `tests/test_driver_assignment_concurrency.py` are the templates). **Recommendation from §D:** also set `CALITRANS_ALLOW_QA_DATA`/`CALITRANS_QA_DATABASE_IDENTITY` in these tests' fixtures for the additional Layer-1 guard, not relying solely on the existing single self-check.
+
+| # | Test | What it proves |
+|---|---|---|
+| 1 | Two concurrent overlapping `create_assignment` calls for the same enrollment | Exactly one succeeds; the `EXCLUDE` constraint (or fallback, §E) fires under real concurrency, not just a mock. |
+| 2 | Adjacent, non-overlapping assignments for the same enrollment, submitted concurrently | Both succeed — no false-positive rejection from an off-by-one range boundary. |
+| 3 | `create_assignment` concurrent with `verify_compliance_item`/`reject_compliance_item` on the same driver's relevant item | Serializes correctly per §2.4b's lock order; no stale eligibility result wins. |
+| 4 | `create_assignment` concurrent with the compliance-expiration scheduled job on the same item | Same as #3, different writer. |
+| 5 | `create_assignment` concurrent with a `compliance_item_types.is_mandatory_for_dispatch` flip | Same lock-order protection, resource 3. |
+| 6 | `create_assignment` concurrent with `end_enrollment` on the same enrollment | Whichever wins the enrollment lock is authoritative; the loser either aborts cleanly (enrollment ended) or is correctly seen by the termination check (assignment exists, termination blocked). |
+| 7 | `create_assignment` concurrent with `replace_truck`/`set_availability` on the same enrollment | No deadlock; both serialize through the same first-lock position. |
+| 8 | Two concurrent **first-ever** `upsert_compliance_item` inserts for the same `(driver_id, item_type)` with no prior row | `uq_driver_compliance_items_one_current` rejects exactly one — the missing-row race case with no row to lock (§2.4b resource 2a). |
+| 9 | Existing `apply_transition` concurrency test suite (`tests/test_dispatch_transition_concurrency.py`) re-run unmodified after 10D-4's integration | Still green — the existing `loads`-row-lock protection is unaffected by the new logic composed inside it. |
+| 10 | Existing `update_dispatch_assignment` concurrency test suite (`tests/test_driver_assignment_concurrency.py`) re-run after any convergence onto `apply_transition` (§J decision) | Still green, or superseded by an equivalent new test if the function itself is retired. |
+| 11 | Two concurrent "propose this load to a driver" attempts for the same `load_id`, different drivers — **subject to E-04's confirmation (§J)** | If the one-outstanding-per-load policy is approved: the second is rejected by `uq_driver_assignments_one_outstanding_per_load`. If the owner instead confirms simultaneous offers are wanted, this test is replaced by one asserting both succeed and only a subsequent double-*accept* is rejected. |
+| 12 | A rejected overlap/conflict's audit row (`assignment_rejection_log`) is queryable from a fresh connection after the conflicting transaction rolls back | Proves the rollback-survives-audit design (§11.8) under real transaction rollback, not a mocked exception path. |
+
+---
+
+## I. Regulatory verification dependencies (unchanged from the prior pass, restated)
+
+- `BUSINESS_REQUIREMENTS.md` §3.5, §4.7, §9.7 — outside this document's authority. §4.7 specifically gates which `compliance_item_types` rows (now `CDL`/`TWIC`/`MEDICAL_CERT` only, per E-05) may ever be flipped to `is_mandatory_for_dispatch = true`.
+- **New, from E-05:** `INSURANCE`'s ownership classification (person/vehicle/company-policy) is itself unresolved and is not seeded into `compliance_item_types` at all until classified — a business/regulatory question, not an engineering one.
+
+---
+
+## J. Owner decisions — resolved 2026-11-28, and what's still a pure execution gate
+
+Items 1, 2, and 5 below are **resolved** (owner decisions, this date). Items 3 and 4 are **execution gates**, addressed directly by this pass's §K-M below — they are confirmations/authorizations to verify and act on, not open design questions.
+
+1. ~~E-04 confirmation~~ — **Resolved:** one outstanding `Proposed`/`Accepted` assignment per load, approved as final.
+2. ~~Write-path convergence~~ — **Resolved, disposition changed:** `update_dispatch_assignment`/`apply_legacy_status_update` are to be **retired** (not converged/rebuilt) after dependency verification — confirmed done, neither has a caller outside `pages_app/dispatch_board.py`.
+3. **QA environment** — addressed in this pass's §K (verification executed, see result).
+4. **Feasibility spike execution** — authorized by the owner against a verified disposable QA target only; addressed in this pass's §L.
+5. ~~Backfill manifest completion~~ — **Resolved, scope narrowed:** synthetic manifests are sufficient for all 10D-1 through 10D-6 engineering/QA work (owner decision 5). The real manifest is required only before real-data migration — no longer a blocker for this subphase's execution.
+6. Everything already resolved in `BUSINESS_REQUIREMENTS.md` §12/§13 and the plan's "Resolved decisions"/"Architecture review dispositions" stands unchanged.
+
+---
+
+## K-M. 10D-1A/1B execution — 2026-11-28, owner-authorized attempt
+
+This document's original A-J content stands as the design/preparation record. This addendum is the actual execution attempt, run under the owner's decisions 1-7.
+
+### K. QA environment verification (executed before any SQL, per the task's own stop condition)
+
+| Check | Command (read-only) | Result |
+|---|---|---|
+| QA-pointing env vars | `env \| grep -iE "DATABASE_URL\|CALITRANS\|MIGRATION_TEST"` | **None set.** No `CALITRANS_ALLOW_QA_DATA`, no `CALITRANS_QA_DATABASE_IDENTITY`, no `DATABASE_URL`, no `MIGRATION_TEST_DATABASE_URL` in this session. |
+| Documented QA target reachability | TCP probe of `127.0.0.1:5433` (loopback only, no credentials, no query) | **Connection refused — nothing listening.** The documented `127.0.0.1:5433/calitrans_qa` target (`docs/SAMPLE_DATA_GUIDE.md`, `TESTING_MATRIX.md`) is not currently running in this environment. |
+| Containerized alternative | `docker ps -a` (inspection only) | Docker Desktop is installed (`29.5.3`) but its daemon is **not running** — cannot even enumerate containers, let alone confirm a disposable Postgres exists in one. |
+| Local secrets/config inspection | attempted `.env`/`.streamlit/secrets.toml` existence check | **Blocked by the harness's own permission system** before it ran — correctly treated as secrets-adjacent. Not bypassed. This means a differently-configured local target *could* exist that this check can't rule out, but nothing in the explicitly-permitted checks above found one. |
+
+**Verdict: QA environment cannot be safely verified — no disposable PostgreSQL target is currently reachable or configured.** Per this task's own instruction, stopping here. **No SQL was executed. No `CREATE EXTENSION`, no spike tables, no concurrency tests ran.**
+
+### L. Feasibility test results — NOT RUN (blocked by K)
+
+### M. Concurrency test results — NOT RUN (blocked by K)
+
+### N. Cleanup verification — N/A, nothing was created against any database. `docs/architecture/PHASE_10D_1_QA_PREP.md` §E's spike SQL remains exactly as prepared, unexecuted.
+
+### O. Owner-decision design corrections applied this pass (independent of the blocked execution)
+
+All recorded directly in `PHASE_10D_DRIVER_EQUIPMENT_PLAN.md` and `BUSINESS_REQUIREMENTS.md`:
+- Decisions 1, 2, 5, 6, 7 resolved (§J above); decision 3/4 are the execution gate this addendum hit.
+- `driver_vehicle_history`'s `uq_driver_vehicle_history_one_current` index corrected — it previously keyed only on `ended_at is null`, which could not distinguish a genuinely-current row from a backfilled historical row with an unknown end date (both have `ended_at = null`). Fixed to `where ended_at is null and not ended_at_unknown`, plus a `CHECK` preventing the nonsensical combination of a known `ended_at` and `ended_at_unknown=true`. Same `CHECK` pattern added to `driver_enrollments`.
+- Production rollback priority reordered (`PHASE_10D_DRIVER_EQUIPMENT_PLAN.md` §2.14): scoped per-record action, then `MAINTENANCE_MODE`, then compatible rollback, then forward correction, then backup/restore — with `ELIGIBILITY_ENFORCED=false` moved to **last resort**, since it is a blanket compliance bypass, not a scoped fix. This directly satisfies "production rollback must not silently bypass mandatory compliance restrictions."
+- New §2.3a (eligibility rechecked at proposal/acceptance/dispatch-release/reassignment) — `accept_assignment` now participates in the §2.4b lock chain at resources 1-3, not only resource 4.
+- All stale `OWNER_OPERATOR_SAFEGUARDS_ENABLED` references (single-flag model) reconciled to the four-flag model across `PHASE_10D_DRIVER_EQUIPMENT_PLAN.md`, `DEFINITION_OF_DONE.md`, `PRODUCTION_READINESS.md`, `ROADMAP.md`, `TESTING_MATRIX.md`. Stale `compliance_item_types` seed-list mention (still listing `INSURANCE`/`INSPECTION`) corrected to match the person-level-only (`CDL`/`TWIC`/`MEDICAL_CERT`) seed list.
+
+### P. Remaining blockers
+
+1. **No verified disposable QA Postgres target exists in this environment right now.** Options, for the owner to choose: (a) confirm a target exists elsewhere (a different machine/environment this session has no access to) and run §E's prepared spike there under the same safety discipline; (b) authorize standing up a fresh disposable instance — e.g. start Docker Desktop's daemon and run a throwaway `postgres` container bound to loopback only, with a `qa`/`test`/`disposable`-shaped database name — which this session can do once explicitly authorized, since decision 3 ("use existing") didn't anticipate none being reachable; (c) run the spike manually, outside this session, following §E's exact prepared commands.
+2. Everything else from the original §J is resolved or no longer blocking (see §J above).
+
+### Q. PASS/HOLD for proceeding to migration development (as of the 10D-1A/1B attempt, superseded below)
+
+**HOLD** at the time of this addendum. See the 2026-11-28 provisioning addendum (§R onward) for the resolution — a dedicated disposable environment was provisioned and the blocked execution was completed.
+
+---
+
+## R. Provisioning addendum — dedicated disposable QA Postgres (2026-11-28, owner-authorized)
+
+Executed under explicit owner authorization to provision `calitrans-tms-qa-postgres` via Docker Desktop, reusing existing QA safety mechanisms, after the prior addendum's HOLD.
+
+### R.1 Pre-provisioning inventory (read-only, before touching anything)
+
+`docker ps -a` / `docker volume ls` / `docker network ls` were run first. Findings:
+- **A live local Supabase dev stack for this exact project is running:** `supabase_db_calitrans_tms_postgres_upgrade_clean` (Postgres 17.11.0.018, port `64322`) plus its Studio/Kong/REST/Realtime/pg_meta sidecars. **Not touched, not connected to, not referenced by any command in this addendum** — this is the "existing development database" the constraints exclude.
+- Several other unrelated Supabase stacks (`victor-ai-os`, `sb2`, `victor-pr24-disposable`, `victor-topic-disposable`, `victor-security-20261123-9eba6028-*`) — untouched.
+- Two pre-existing, already-**stopped** containers near the target port/name space: `calitrans-postgres-scratch` (`postgres:16`, previously mapped `0.0.0.0:5433`, i.e. not loopback-restricted) and `calitrans_test_pg` (`postgres:16-alpine`, port `55433`). **Neither started, modified, nor removed** — the task specified a new, distinctly-named container (`calitrans-tms-qa-postgres`), not reuse of these. Their continued existence (stopped) is noted, not acted on, per "do not modify or delete unrelated resources."
+- Port `5433` on loopback was confirmed free (prior turn's TCP probe: connection refused) before binding it.
+- Orphaned volumes (`supabase_db_calitrans-qa-supabase`, etc., with no matching running container) were observed and left untouched — out of scope, not created by this session.
+
+### R.2 Provisioned environment
+
+```
+Container:  calitrans-tms-qa-postgres
+Image:      postgres:17 (official, matches the live dev Supabase stack's major version, 17.x)
+Port bind:  127.0.0.1:5433 -> 5432/tcp   (confirmed via `docker port` and `docker ps` — loopback only, not 0.0.0.0)
+Database:   calitrans_qa
+User:       calitrans_qa_user
+Password:   generated at creation time (random, synthetic), not written to any file or committed anywhere
+Volume:     calitrans-tms-qa-postgres-data (dedicated, created fresh — not a reused/shared volume)
+```
+
+### R.3 Safety-guard confirmation against the real, live target
+
+Ran the repository's **existing, unmodified** `db_client.py` guard directly (no application code changed):
+```
+$ export DATABASE_URL="postgresql+psycopg2://calitrans_qa_user:<redacted>@127.0.0.1:5433/calitrans_qa"
+$ export CALITRANS_ALLOW_QA_DATA="YES_I_UNDERSTAND_QA_DATA_ONLY"
+$ export CALITRANS_QA_DATABASE_IDENTITY="127.0.0.1:5433/calitrans_qa"
+$ python -c "import db_client; ..."
+GUARD_PASS_REAL_CONNECTION: calitrans_qa
+database_identity(): 127.0.0.1:5433/calitrans_qa
+```
+Negative control — mismatched identity, same real connection string:
+```
+GUARD_CORRECTLY_REJECTED_MISMATCH: CALITRANS_ALLOW_QA_DATA is set but CALITRANS_QA_DATABASE_IDENTITY does not match the resolved target. Refusing to connec[t...]
+```
+**Confirmed: the existing guard accepts the real provisioned target when correctly acknowledged, and rejects it when the identity doesn't match — against a live connection, not a mock.**
+
+### R.4 Feasibility spike — executed, actual results
+
+```sql
+create extension if not exists btree_gist;
+-- -> CREATE EXTENSION; pg_extension confirms btree_gist 1.7 installed.
+```
+A throwaway table mirroring `driver_assignments`' real constraints (`_spike_assignments`: `EXCLUDE USING gist (enrollment_key WITH =, window_range WITH &&) WHERE (status IN ('Proposed','Accepted'))`, plus `_spike_one_outstanding_per_load` partial unique index on `load_key`, plus a `_spike_range_check` table for the time-range `CHECK`) was created successfully. **`btree_gist`/`EXCLUDE` is confirmed feasible on this target — the fallback design in plan §2.4b/§E is not needed.**
+
+Invalid time range (`ends_at < starts_at`): correctly rejected —
+```
+ERROR: new row for relation "_spike_range_check" violates check constraint "_spike_range_check_check"
+```
+
+### R.5 Concurrency test results (real, two-session, not sequential/mocked)
+
+| Test | Setup | Result |
+|---|---|---|
+| Overlap rejection under genuine concurrency | Session A: `BEGIN; INSERT (driver-9, load-X, 08:00-10:00, Proposed); SELECT pg_sleep(2); COMMIT;` held open. Session B started 0.5s later: `INSERT (driver-9, load-Y, 09:00-11:00, Proposed)` — overlapping window, same driver. | Session B **blocked for 1.77 real wall-clock seconds** (proving it waited on A's open transaction, not an instant single-session check), then received `conflicting key value violates exclusion constraint "_spike_no_overlap"` and rolled back. **No deadlock.** |
+| Non-overlapping acceptance under genuine concurrency | Session C: same pattern, `driver-10`/`load-N1`/08:00-10:00, held open 1.5s. Session D started 0.3s later: `driver-10`/`load-N2`/10:00-12:00 (adjacent, non-overlapping). | **Both committed successfully.** No false-positive rejection from the range boundary. |
+| One-outstanding-per-load under genuine concurrency, independent of time-window overlap | Session E: `driver-11`/`load-SHARED`/08:00-10:00, held open 1.5s. Session F started 0.3s later: `driver-12`/`load-SHARED`/14:00-16:00 — **different driver, non-overlapping time window**, same load. | Session F **rejected**: `duplicate key value violates unique constraint "_spike_one_outstanding_per_load"`. Confirms this constraint fires on `load_key` + outstanding status alone, independent of the time-window overlap check — exactly the E-04/owner-decision-1 policy. |
+| Scheduling-capacity release | Sequential (same session, deterministic): insert `driver-1`/`load-A` (Proposed) → second driver for `load-A` rejected (one-outstanding) → `UPDATE ... SET status='Cancelled'` on the first → a new assignment for `load-A` (different driver, overlapping time window vs. the cancelled one) → **succeeds**. | Confirms cancelling/declining an assignment releases the load's scheduling capacity for reassignment — the constraints correctly scope to `status IN ('Proposed','Accepted')` only, not all rows ever created for that load. |
+
+**No deadlock occurred in any test.** Every session completed (committed or cleanly rolled back) without hanging.
+
+### R.6 Cleanup verification
+
+```sql
+drop table if exists _spike_assignments;
+drop table if exists _spike_range_check;
+select table_name from information_schema.tables where table_name like '_spike_%';  -- 0 rows
+select count(*) from information_schema.tables where table_schema = 'public';        -- 0
+```
+**Confirmed: zero test artifacts remain in `calitrans_qa`.** The database is otherwise empty — no application schema was ever applied (none was needed; the spike used self-contained throwaway tables, per the original §E design). `btree_gist` was deliberately **left installed** (not a test artifact — it's needed for 10D-2 onward's real migration). Local host-side temp files (the generated password, session logs) were deleted after use; nothing was committed.
+
+**Unrelated resources re-verified unchanged after provisioning:** the same 17 pre-existing `victor*`/`supabase*` containers are still present, untouched, in the same states as the pre-provisioning inventory (§R.1).
+
+### R.7 Reusable QA startup / shutdown / reset commands
+
+```bash
+# Start (if the container already exists and is stopped):
+docker start calitrans-tms-qa-postgres
+
+# Stop (container and its data persist; nothing is lost):
+docker stop calitrans-tms-qa-postgres
+
+# Verify it's up and reachable before running anything against it:
+docker exec calitrans-tms-qa-postgres pg_isready -U calitrans_qa_user -d calitrans_qa
+docker port calitrans-tms-qa-postgres   # must show 127.0.0.1:5433 only - never 0.0.0.0
+
+# Run SQL against it (unix socket inside the container, no password needed):
+docker exec -i calitrans-tms-qa-postgres psql -U calitrans_qa_user -d calitrans_qa
+
+# Full reset (destroys all data in this QA instance only - confirmed synthetic/empty
+# at every point this session touched it; never run against anything else):
+docker rm -f calitrans-tms-qa-postgres
+docker volume rm calitrans-tms-qa-postgres-data
+docker volume create calitrans-tms-qa-postgres-data
+docker run -d --name calitrans-tms-qa-postgres \
+  -p 127.0.0.1:5433:5432 \
+  -e POSTGRES_USER=calitrans_qa_user \
+  -e POSTGRES_PASSWORD="<generate a fresh synthetic value, do not reuse a prior one>" \
+  -e POSTGRES_DB=calitrans_qa \
+  -v calitrans-tms-qa-postgres-data:/var/lib/postgresql/data \
+  postgres:17
+
+# Connect the app's own tooling (e.g. scripts/run_migrations.py, scripts/sample_data.py)
+# to this instance for 10D-1C onward - the existing guard requires BOTH:
+export DATABASE_URL="postgresql+psycopg2://calitrans_qa_user:<password>@127.0.0.1:5433/calitrans_qa"
+export CALITRANS_ALLOW_QA_DATA="YES_I_UNDERSTAND_QA_DATA_ONLY"
+export CALITRANS_QA_DATABASE_IDENTITY="127.0.0.1:5433/calitrans_qa"
+```
+The password set at creation time was not persisted to any file or document (consistent with `docs/SAMPLE_DATA_GUIDE.md`'s existing convention of never writing credentials into docs). If it's lost, use the reset sequence above rather than guessing — this is a disposable instance by design.
+
+### R.8 PASS/HOLD — supersedes §Q
+
+**PASS for proceeding to Phase 10D-1C.** The environment is provisioned, loopback-isolated, confirmed distinct from every running production/dev/unrelated resource, the existing safety guard is confirmed working against it (positive and negative), the `btree_gist`/`EXCLUDE` design is confirmed feasible (no fallback needed), all four required concurrency properties (overlap rejection, non-overlapping acceptance, one-outstanding-per-load, scheduling-capacity release) are confirmed under genuine concurrent transactions with no deadlock, and cleanup left the instance in an empty, artifact-free state. Nothing in this addendum touched production, the shared local dev Supabase stack, any other unrelated container/volume, PR #19, or migrated any real business data — and no permanent application schema change was made (the spike used self-contained throwaway tables only).
