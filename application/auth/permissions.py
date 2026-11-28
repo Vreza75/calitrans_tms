@@ -148,6 +148,22 @@ class Permission(str, Enum):
 
     USER_ADMIN = "user:admin"
 
+    # Phase 10D-2: owner-operator identity/enrollment. Distinct from
+    # MASTER_DATA_EDIT (full driver-record CRUD, manager/admin only) -
+    # DRIVER_OPERATIONAL_EDIT is deliberately narrower (contact info,
+    # availability toggle, never status/truck/enrollment) and deliberately
+    # granted to dispatcher, per the approved Phase 10D permission matrix
+    # (docs/architecture/PHASE_10D_DRIVER_EQUIPMENT_PLAN.md Sec2.7) - a real
+    # capability expansion versus the pre-10D system, not an oversight.
+    DRIVER_OPERATIONAL_VIEW = "driver:operational_view"
+    DRIVER_OPERATIONAL_EDIT = "driver:operational_edit"
+    # Enrollment create/end/truck-replacement: management-only, kept
+    # separate from DRIVER_OPERATIONAL_EDIT so a dispatcher-granted actor
+    # has no code path capable of ending an enrollment or swapping a
+    # truck, by construction (no parameter accepts it), not by a runtime
+    # field check that could be bypassed or forgotten.
+    DRIVER_ENROLLMENT_MANAGE = "driver_enrollment:manage"
+
 
 _ALL_PERMISSIONS = frozenset(Permission)
 
@@ -246,6 +262,8 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.WORK_ITEM_MANAGE,
             Permission.TASK_CREATE,
             Permission.TASK_EDIT,
+            Permission.DRIVER_OPERATIONAL_VIEW,
+            Permission.DRIVER_OPERATIONAL_EDIT,
         }
     ),
     Role.ACCOUNTING: frozenset(
@@ -254,6 +272,7 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.DOCUMENT_ATTACH,
             Permission.BILLING_VIEW,
             Permission.BILLING_EDIT,
+            Permission.DRIVER_OPERATIONAL_VIEW,
         }
     ),
     Role.MANAGER: frozenset(
@@ -274,6 +293,9 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.BILLING_EDIT,
             Permission.TASK_CREATE,
             Permission.TASK_EDIT,
+            Permission.DRIVER_OPERATIONAL_VIEW,
+            Permission.DRIVER_OPERATIONAL_EDIT,
+            Permission.DRIVER_ENROLLMENT_MANAGE,
         }
     ),
     Role.ADMIN: _ALL_PERMISSIONS,

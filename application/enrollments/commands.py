@@ -1,0 +1,234 @@
+from __future__ import annotations
+
+"""Phase 10D-2 enrollment lifecycle commands. DRIVER_ENROLLMENT_MANAGE
+(manager/admin only) for create/end/replace-truck; DRIVER_OPERATIONAL_EDIT
+(dispatcher+) for the availability toggle only - this is the structural
+separation the approved permission matrix requires: a dispatcher-granted
+caller has no parameter, in any function here, capable of ending an
+enrollment or touching a truck record.
+
+Known, deliberate gap (documented, not silently dropped): end_enrollment
+does not yet check for outstanding assignments before allowing
+termination, because driver_assignments does not exist in this
+subphase's schema (Phase 10D-4, not executed) - see
+docs/architecture/PHASE_10D_DRIVER_EQUIPMENT_PLAN.md Sec11.9. Add that
+check when 10D-4's migration lands, not before."""
+
+from sqlalchemy import text
+
+import db_client
+from application.auth.models import AuthenticatedActor
+from application.auth.permissions import Permission, require_permission
+from application.enrollments.models import CreateEnrollmentResult, ReplaceTruckResult
+from application.exceptions import ConflictError, NotFoundError, ValidationError
+
+_AVAILABILITY_VALUES = {"Active", "Inactive"}
+
+
+def create_enrollment(
+    *,
+    actor: AuthenticatedActor,
+    driver_id: int,
+    driver_number: int | None = None,
+    started_at: str | None = None,
+    started_at_unknown: bool = False,
+) -> CreateEnrollmentResult:
+    """New or re-enrollment - the DB's one-active-enrollment partial
+    unique index is the authoritative guard (translated to a clean
+    ConflictError here), not an application-level pre-check that could
+    race against a concurrent call."""
+    require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
+
+    if started_at is None and not started_at_unknown:
+        raise ValidationError("started_at is required unless started_at_unknown is True.")
+
+    with db_client.transaction() as conn:
+        exists = conn.execute(text("select 1 from drivers where id = :id"), {"id": driver_id}).first()
+        if exists is None:
+            raise NotFoundError(f"Driver {driver_id} not found.")
+
+        try:
+            enrollment_id, assigned_number = conn.execute(
+                text(
+                    """
+                    insert into driver_enrollments
+                        (driver_id, driver_number, started_at, started_at_unknown)
+                    values
+                        (:driver_id, coalesce(:driver_number, nextval('driver_number_seq')),
+                         :started_at, :started_at_unknown)
+                    returning id, driver_number
+                    """
+                ),
+                {
+                    "driver_id": driver_id,
+                    "driver_number": driver_number,
+                    "started_at": started_at,
+                    "started_at_unknown": started_at_unknown,
+                },
+            ).one()
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc)
+            if "uq_driver_enrollments_one_active" in message:
+                raise ConflictError(f"Driver {driver_id} already has an active enrollment.") from exc
+            if "driver_enrollments_driver_number_key" in message:
+                raise ConflictError(f"Driver number {driver_number} is already in use.") from exc
+            raise
+
+    return CreateEnrollmentResult(enrollment_id=enrollment_id, driver_number=assigned_number)
+
+
+def end_enrollment(
+    *,
+    actor: AuthenticatedActor,
+    enrollment_id: int,
+    expected_version: int,
+    ended_at: str | None = None,
+    ended_at_unknown: bool = False,
+) -> None:
+    """Ends the enrollment AND its current vehicle-history row (if any)
+    in the same transaction - E-03: an Ended enrollment must never be
+    left pointing at a row that still reads as current."""
+    require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
+
+    if ended_at is None and not ended_at_unknown:
+        raise ValidationError("ended_at is required unless ended_at_unknown is True.")
+
+    with db_client.transaction() as conn:
+        row = conn.execute(
+            text("select version, status from driver_enrollments where id = :id for update"),
+            {"id": enrollment_id},
+        ).first()
+        if row is None:
+            raise NotFoundError(f"Enrollment {enrollment_id} not found.")
+        if row.version != expected_version:
+            raise ConflictError("This enrollment was changed by someone else. Refresh and try again.")
+        if row.status == "Ended":
+            raise ValidationError(f"Enrollment {enrollment_id} is already Ended.")
+
+        conn.execute(
+            text(
+                """
+                update driver_enrollments
+                set status = 'Ended', ended_at = :ended_at, ended_at_unknown = :ended_at_unknown,
+                    version = version + 1
+                where id = :id
+                """
+            ),
+            {"id": enrollment_id, "ended_at": ended_at, "ended_at_unknown": ended_at_unknown},
+        )
+
+        conn.execute(
+            text(
+                """
+                update driver_vehicle_history
+                set ended_at = :ended_at, ended_at_unknown = :ended_at_unknown
+                where enrollment_id = :id and ended_at is null and not ended_at_unknown
+                """
+            ),
+            {"id": enrollment_id, "ended_at": ended_at, "ended_at_unknown": ended_at_unknown},
+        )
+
+
+def set_driver_availability(
+    *, actor: AuthenticatedActor, enrollment_id: int, expected_version: int, availability: str
+) -> None:
+    """Day-to-day Active/Inactive toggle - does not touch status/
+    driver_number/ended_at. Dispatcher-reachable."""
+    require_permission(actor, Permission.DRIVER_OPERATIONAL_EDIT)
+
+    if availability not in _AVAILABILITY_VALUES:
+        raise ValidationError(f"availability must be one of {sorted(_AVAILABILITY_VALUES)}.")
+
+    with db_client.transaction() as conn:
+        row = conn.execute(
+            text("select version, status from driver_enrollments where id = :id for update"),
+            {"id": enrollment_id},
+        ).first()
+        if row is None:
+            raise NotFoundError(f"Enrollment {enrollment_id} not found.")
+        if row.version != expected_version:
+            raise ConflictError("This enrollment was changed by someone else. Refresh and try again.")
+        if row.status != "Active":
+            raise ValidationError("Cannot change availability on an Ended enrollment.")
+
+        conn.execute(
+            text("update driver_enrollments set availability = :availability, version = version + 1 where id = :id"),
+            {"id": enrollment_id, "availability": availability},
+        )
+
+
+def replace_truck(
+    *,
+    actor: AuthenticatedActor,
+    enrollment_id: int,
+    expected_enrollment_version: int,
+    truck_number: str | None = None,
+    vin: str | None = None,
+    license_plate: str | None = None,
+    truck_year: int | None = None,
+    truck_make: str | None = None,
+    truck_weight: float | None = None,
+    truck_value: float | None = None,
+    registration_number: str | None = None,
+    registration_expires_on: str | None = None,
+    last_inspection_on: str | None = None,
+    inspection_result: str | None = None,
+) -> ReplaceTruckResult:
+    """Ends the current vehicle-history row (if one exists - the first
+    truck for a brand-new enrollment has none) and starts a new one,
+    suitability_status always 'Pending Verification' - a replacement
+    truck never inherits the prior truck's verified status (E-05).
+    `expected_enrollment_version` guards against replacing a truck on an
+    enrollment that was concurrently ended - the enrollment row is locked
+    and its version checked, but not itself modified or incremented."""
+    require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
+
+    with db_client.transaction() as conn:
+        enrollment = conn.execute(
+            text("select version, status from driver_enrollments where id = :id for update"),
+            {"id": enrollment_id},
+        ).first()
+        if enrollment is None:
+            raise NotFoundError(f"Enrollment {enrollment_id} not found.")
+        if enrollment.version != expected_enrollment_version:
+            raise ConflictError("This enrollment was changed by someone else. Refresh and try again.")
+        if enrollment.status != "Active":
+            raise ValidationError("Cannot assign a vehicle to an Ended enrollment.")
+
+        ended_id = conn.execute(
+            text(
+                """
+                update driver_vehicle_history
+                set ended_at = now(), ended_at_unknown = false
+                where enrollment_id = :id and ended_at is null and not ended_at_unknown
+                returning id
+                """
+            ),
+            {"id": enrollment_id},
+        ).scalar_one_or_none()
+
+        new_id = conn.execute(
+            text(
+                """
+                insert into driver_vehicle_history
+                    (enrollment_id, truck_number, vin, license_plate, truck_year, truck_make,
+                     truck_weight, truck_value, registration_number, registration_expires_on,
+                     last_inspection_on, inspection_result)
+                values
+                    (:enrollment_id, :truck_number, :vin, :license_plate, :truck_year, :truck_make,
+                     :truck_weight, :truck_value, :registration_number, :registration_expires_on,
+                     :last_inspection_on, :inspection_result)
+                returning id
+                """
+            ),
+            {
+                "enrollment_id": enrollment_id, "truck_number": truck_number, "vin": vin,
+                "license_plate": license_plate, "truck_year": truck_year, "truck_make": truck_make,
+                "truck_weight": truck_weight, "truck_value": truck_value,
+                "registration_number": registration_number,
+                "registration_expires_on": registration_expires_on,
+                "last_inspection_on": last_inspection_on, "inspection_result": inspection_result,
+            },
+        ).scalar_one()
+
+    return ReplaceTruckResult(new_vehicle_history_id=new_id, ended_vehicle_history_id=ended_id)

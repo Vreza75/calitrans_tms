@@ -529,3 +529,19 @@ None for 10D-2's own scope. Carried forward, unchanged, not reopened here: 10D-3
 ### R.8 PASS/HOLD — supersedes §Q
 
 **PASS for proceeding to Phase 10D-1C.** The environment is provisioned, loopback-isolated, confirmed distinct from every running production/dev/unrelated resource, the existing safety guard is confirmed working against it (positive and negative), the `btree_gist`/`EXCLUDE` design is confirmed feasible (no fallback needed), all four required concurrency properties (overlap rejection, non-overlapping acceptance, one-outstanding-per-load, scheduling-capacity release) are confirmed under genuine concurrent transactions with no deadlock, and cleanup left the instance in an empty, artifact-free state. Nothing in this addendum touched production, the shared local dev Supabase stack, any other unrelated container/volume, PR #19, or migrated any real business data — and no permanent application schema change was made (the spike used self-contained throwaway tables only).
+
+---
+
+## T. Phase 10D-2 application layer (2026-11-28, on branch phase-10d-owner-operator-management)
+
+Implements the remaining 10D-2 scope on top of the database foundation in §S: `application/drivers/{models,queries,commands}.py` (create_driver atomic with its first enrollment, update_driver_profile/update_driver_contact with explicit write allowlists, get_driver_detail/list_drivers), `application/enrollments/{models,queries,commands}.py` (create_enrollment, end_enrollment - also ends the current vehicle row, set_driver_availability, replace_truck - preserves enrollment number/history, never inherits suitability), three new `Permission` values (`DRIVER_OPERATIONAL_VIEW`/`EDIT`, `DRIVER_ENROLLMENT_MANAGE`) wired into `ROLE_PERMISSIONS`, `api/routers/drivers.py` (extended) + `api/routers/enrollments.py` (new), `api/schemas/drivers.py`/`enrollments.py`.
+
+**Deviations (documented, not silent):**
+- `end_enrollment` does not yet check for outstanding assignments (driver_assignments doesn't exist until 10D-4) - flagged in the command's own docstring.
+- Sensitive driver/vehicle fields (DOB, license, registration/inspection) are gated by `MASTER_DATA_EDIT` rather than the plan's forward-referenced `DRIVER_COMPLIANCE_VIEW_SENSITIVE` (10D-3 scope, doesn't exist yet) - same practical effect (manager/admin only).
+- `services/driver_roster_service.py::list_active_drivers()` gained only `driver_id` (not `current_enrollment_id`) - a join to `driver_enrollments` in this production-critical, always-on query would break the live Dispatch Board dropdown in every environment the 10D-2 migration hasn't reached (i.e. everywhere but this QA target).
+- No `web/lib/api/generated.ts` regeneration - explicitly frontend-workspace scope, excluded by this task's constraints; 10D-5 picks this up.
+
+**Tests:** `tests/integration/test_owner_operator_enrollment_application.py` (9 tests, real QA Postgres via `MIGRATION_TEST_DATABASE_URL`) - atomic driver+enrollment creation, unique/non-reused driver numbers (including after an end/re-enroll cycle), one-active-enrollment, ended enrollment ends its vehicle record and blocks further vehicle changes, truck replacement preserves the enrollment number and prior history without inheriting suitability, stale optimistic-concurrency writes rejected, dispatcher correctly blocked from enrollment-management/profile actions but allowed availability toggles (and blocked on an Ended enrollment), `motive_password` absent from every driver-detail field. Existing real-Postgres concurrency tests (`test_dispatch_transition_concurrency.py`, `test_driver_assignment_concurrency.py`) re-verified passing against the same target. Fixed two pre-existing tests whose exact-shape assertions the additive `driver_id` field and three new permissions legitimately changed (`test_api_drivers.py`, `test_permissions.py`). Full suite: **1616 passed, 121 skipped**.
+
+**PASS for 10D-2 completion.**
