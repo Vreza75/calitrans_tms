@@ -75,6 +75,91 @@ def _make_driver(qa_db, truck_number="OLD"):
                           truck_number=truck_number)
 
 
+def test_driver_http_eligibility_summaries_and_role_projections(qa_db, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    import db_client
+    from api.main import app
+    from application.drivers.commands import create_driver
+    from application.compliance.commands import verify_vehicle_suitability, upsert_compliance_item, verify_compliance_item
+
+    def create(name, truck):
+        return create_driver(actor=_manager(), driver_name=name, enrollment_started_at_unknown=True, truck_number=truck)
+
+    unconfigured = create('Synthetic Unconfigured', 'A')
+    no_vehicle = create('Synthetic No Vehicle', None)
+    pending = create('Synthetic Pending', 'B')
+    rejected = create('Synthetic Rejected', 'C')
+    for driver, decision in ((unconfigured, 'Verified'), (rejected, 'Rejected')):
+        verify_vehicle_suitability(actor=_manager(), vehicle_history_id=driver.vehicle_history_id,
+                                   expected_version=1, decision=decision)
+    monkeypatch.delenv('API_AUTH_DEV_MODE', raising=False)
+    monkeypatch.setenv('API_AUTH_TOKENS', json.dumps([
+        {'token': role, 'actor': f'{role}@example.test', 'role': role}
+        for role in ('dispatcher', 'manager', 'admin', 'accounting')
+    ]))
+    client = TestClient(app)
+    expected = {unconfigured.driver_id: 'unconfigured', no_vehicle.driver_id: 'ineligible:NO_CURRENT_VEHICLE',
+                pending.driver_id: 'ineligible:VEHICLE_UNVERIFIED', rejected.driver_id: 'ineligible:VEHICLE_REJECTED'}
+    for role in ('dispatcher', 'manager', 'admin', 'accounting'):
+        headers = {'Authorization': f'Bearer {role}'}
+        roster_response = client.get('/api/v1/drivers', headers=headers)
+        assert roster_response.status_code == 200
+        roster = {row['driver_id']: row for row in roster_response.json()}
+        assert set(roster) == set(expected)
+        for driver_id, summary in expected.items():
+            response = client.get(f'/api/v1/drivers/{driver_id}', headers=headers)
+            assert response.status_code == 200
+            detail = response.json()
+            assert detail['eligibility_summary'] == ('restricted' if role == 'accounting' else summary)
+            assert roster[driver_id]['eligibility_summary'] == detail['eligibility_summary']
+            assert ('driver_license' in detail) == (role in ('manager', 'admin'))
+            assert ('vehicle_vin' in roster[driver_id]) == (role in ('manager', 'admin'))
+
+    # Synthetic QA-only configuration: verify both an explicitly approved
+    # empty set and a mandatory requirement on the actual HTTP routes.
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text('update compliance_requirement_configuration set approved=true'))
+    headers = {'Authorization': 'Bearer dispatcher'}
+    assert client.get(f'/api/v1/drivers/{unconfigured.driver_id}', headers=headers).json()['eligibility_summary'] == 'eligible'
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text("update compliance_item_types set is_mandatory_for_dispatch=true where item_type='CDL'"))
+        conn.execute(text('update compliance_requirement_configuration set approved=true'))
+    assert client.get(f'/api/v1/drivers/{unconfigured.driver_id}', headers=headers).json()['eligibility_summary'] == 'ineligible:CDL'
+    missing_roster = {r['driver_id']: r['eligibility_summary'] for r in client.get('/api/v1/drivers', headers=headers).json()}
+    assert missing_roster[unconfigured.driver_id] == 'ineligible:CDL'
+    for role in ('dispatcher', 'manager', 'admin', 'accounting'):
+        role_headers = {'Authorization': f'Bearer {role}'}
+        summary = 'restricted' if role == 'accounting' else 'ineligible:CDL'
+        assert client.get(f'/api/v1/drivers/{unconfigured.driver_id}', headers=role_headers).json()['eligibility_summary'] == summary
+        assert {r['driver_id']: r['eligibility_summary'] for r in client.get('/api/v1/drivers', headers=role_headers).json()}[unconfigured.driver_id] == summary
+    item = upsert_compliance_item(actor=_manager(), driver_id=unconfigured.driver_id, item_type='CDL', expires_on='2099-01-01')
+    verify_compliance_item(actor=_manager(), item_id=item.item_id, expected_version=1, decision='Verified')
+    assert client.get(f'/api/v1/drivers/{unconfigured.driver_id}', headers=headers).json()['eligibility_summary'] == 'eligible'
+    roster = {r['driver_id']: r['eligibility_summary'] for r in client.get('/api/v1/drivers', headers=headers).json()}
+    assert roster[unconfigured.driver_id] == 'eligible'
+    assert roster[no_vehicle.driver_id] == 'ineligible:NO_CURRENT_VEHICLE'
+    assert roster[pending.driver_id] == 'ineligible:VEHICLE_UNVERIFIED'
+    assert roster[rejected.driver_id] == 'ineligible:VEHICLE_REJECTED'
+    for role in ('dispatcher', 'manager', 'admin', 'accounting'):
+        role_headers = {'Authorization': f'Bearer {role}'}
+        summary = 'restricted' if role == 'accounting' else 'eligible'
+        assert client.get(f'/api/v1/drivers/{unconfigured.driver_id}', headers=role_headers).json()['eligibility_summary'] == summary
+        assert {r['driver_id']: r['eligibility_summary'] for r in client.get('/api/v1/drivers', headers=role_headers).json()}[unconfigured.driver_id] == summary
+
+    # Defensive projection contract: even a result with no reason or item
+    # categories must not turn either HTTP endpoint into a 500.
+    import api.routers.drivers as driver_router
+    from application.compliance.models import EligibilityResult
+    for decision, summary in (('INELIGIBLE', 'ineligible'), ('UNCONFIGURED', 'unconfigured')):
+        monkeypatch.setattr(driver_router, 'get_dispatch_eligibility', lambda driver_id: EligibilityResult(
+            eligible=False, decision=decision, blocking_item_types=[], blocking_reasons=[]))
+        response = client.get(f'/api/v1/drivers/{unconfigured.driver_id}', headers=headers)
+        assert response.status_code == 200 and response.json()['eligibility_summary'] == summary
+        response = client.get('/api/v1/drivers', headers=headers)
+        assert response.status_code == 200 and all(r['eligibility_summary'] == summary for r in response.json())
+
+
 def test_vehicle_configuration_and_replacement_eligibility(qa_db):
     import db_client
     from application.compliance.commands import verify_vehicle_suitability

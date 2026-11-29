@@ -30,18 +30,24 @@ def list_active_drivers_endpoint() -> list[DriverOut]:
 
 
 def _eligibility_summary(driver_id: int) -> str:
-    """"eligible" or "ineligible:<item_type>" (plan Sec2.8) - a single
-    category name, no identifiers/dates. A standalone (unlocked) read,
-    correct for this display projection - see get_dispatch_eligibility's
-    own docstring on why this is not the transactional check."""
+    """Project the authoritative decision and one non-sensitive reason."""
     result = get_dispatch_eligibility(driver_id)
-    if result.eligible:
+    if result.decision == "ELIGIBLE":
         return "eligible"
-    return f"ineligible:{result.blocking_item_types[0]}"
+    if result.decision == "UNCONFIGURED":
+        return "unconfigured"
+    for reason in result.blocking_reasons:
+        if reason.code != "REQUIREMENTS_UNCONFIGURED":
+            return f"ineligible:{reason.item_type or reason.code}"
+    return "ineligible"
 
 
 def _project(detail, actor: AuthenticatedActor):
-    eligibility_summary = _eligibility_summary(detail.driver_id)
+    eligibility_summary = (
+        _eligibility_summary(detail.driver_id)
+        if has_permission(actor, Permission.DRIVER_COMPLIANCE_VIEW_SUMMARY)
+        else "restricted"
+    )
     if has_permission(actor, Permission.DRIVER_COMPLIANCE_VIEW_SENSITIVE):
         return DriverSensitiveOut.from_domain(detail, eligibility_summary=eligibility_summary)
     return DriverOperationalOut.from_domain(detail, eligibility_summary=eligibility_summary)

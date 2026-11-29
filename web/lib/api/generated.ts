@@ -1265,9 +1265,9 @@ export interface components {
          * DriverOperationalOut
          * @description DRIVER_OPERATIONAL_VIEW shape - no DOB, no license number, no
          *     vehicle registration/inspection detail, never motive_password.
-         *     eligibility_summary (10D-3) is "eligible" or "ineligible:<item_type>"
-         *     (plan Sec2.8) - a category name only, no identifiers or dates, so
-         *     it is safe at this view tier.
+         *     eligibility_summary is eligible, unconfigured, ineligible with an
+         *     optional category, or restricted for roles without compliance-summary
+         *     permission. It never contains identifiers or dates.
          */
         DriverOperationalOut: {
             /** Driver Id */
