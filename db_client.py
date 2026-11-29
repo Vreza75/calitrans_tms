@@ -376,6 +376,14 @@ def _enforce_qa_database_safety(database_url: str) -> str | None:
     return effective_host
 
 
+def require_disposable_qa_target(database_url: str) -> str:
+    """Fail closed before opening a connection for destructive QA work."""
+    if os.environ.get(_QA_ALLOW_ENV_VAR) != _QA_ALLOW_VALUE:
+        raise RuntimeError(f"{_QA_ALLOW_ENV_VAR} must be explicitly acknowledged.")
+    _enforce_qa_database_safety(database_url)
+    return database_identity(database_url)
+
+
 def _engine_cache_key(database_url: str, validated_qa_host: str | None) -> tuple[str, str]:
     """The cache key must encode which connection *policy* an engine was
     built under, not just the URL string - a bare-URL key let an engine

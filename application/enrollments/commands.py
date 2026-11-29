@@ -32,6 +32,7 @@ from application.auth.models import AuthenticatedActor
 from application.auth.permissions import Permission, require_permission
 from application.enrollments.models import CreateEnrollmentResult, ReplaceTruckResult
 from application.exceptions import ConflictError, NotFoundError, ValidationError
+from application.enrollments.persistence import lock_driver_number_allocation, sync_roster_projection
 
 _AVAILABILITY_VALUES = {"Active", "Inactive"}
 
@@ -54,6 +55,7 @@ def create_enrollment(
         raise ValidationError("started_at is required unless started_at_unknown is True.")
 
     with db_client.transaction() as conn:
+        lock_driver_number_allocation(conn)
         exists = conn.execute(text("select 1 from drivers where id = :id"), {"id": driver_id}).first()
         if exists is None:
             raise NotFoundError(f"Driver {driver_id} not found.")
@@ -80,7 +82,7 @@ def create_enrollment(
                 raise ConflictError(f"Driver {driver_id} already has an active enrollment.") from exc
             raise
 
-        conn.execute(text("update drivers set status = 'Active' where id = :id"), {"id": driver_id})
+        sync_roster_projection(conn, driver_id)
 
     return CreateEnrollmentResult(enrollment_id=enrollment_id, driver_number=assigned_number)
 
@@ -136,7 +138,7 @@ def end_enrollment(
             {"id": enrollment_id, "ended_at": ended_at, "ended_at_unknown": ended_at_unknown},
         )
 
-        conn.execute(text("update drivers set status = 'Historical' where id = :id"), {"id": row.driver_id})
+        sync_roster_projection(conn, row.driver_id)
 
 
 def set_driver_availability(
@@ -166,10 +168,7 @@ def set_driver_availability(
             text("update driver_enrollments set availability = :availability, version = version + 1 where id = :id"),
             {"id": enrollment_id, "availability": availability},
         )
-        conn.execute(
-            text("update drivers set status = :availability where id = :driver_id"),
-            {"availability": availability, "driver_id": row.driver_id},
-        )
+        sync_roster_projection(conn, row.driver_id)
 
 
 def replace_truck(
@@ -249,10 +248,7 @@ def replace_truck(
             {"id": enrollment_id},
         ).scalar_one()
 
-        conn.execute(
-            text("update drivers set truck_number = :truck_number where id = :driver_id"),
-            {"truck_number": truck_number, "driver_id": enrollment.driver_id},
-        )
+        sync_roster_projection(conn, enrollment.driver_id)
 
     return ReplaceTruckResult(
         new_vehicle_history_id=new_id, ended_vehicle_history_id=ended_id, new_enrollment_version=new_version

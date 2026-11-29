@@ -44,5 +44,5 @@ def list_active_drivers() -> pd.DataFrame:
     only where the new schema is known to exist."""
     return read_df(
         "select id as driver_id, driver_name, phone, truck_number from drivers "
-        "where status = 'Active' order by driver_name"
+        "where status = 'Active' and nullif(btrim(truck_number), '') is not null order by driver_name"
     )

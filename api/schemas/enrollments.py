@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from application.enrollments.models import EnrollmentRecord, VehicleRecord
 
@@ -47,6 +47,8 @@ class VehicleRecordOut(BaseModel):
 
 class CreateEnrollmentIn(BaseModel):
     """No driver_number field - see DriverCreateIn's docstring."""
+
+    model_config = ConfigDict(extra="forbid")
 
     started_at: str | None = None
     started_at_unknown: bool = False

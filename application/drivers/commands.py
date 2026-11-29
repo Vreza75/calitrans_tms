@@ -31,6 +31,7 @@ from application.auth.models import AuthenticatedActor
 from application.auth.permissions import Permission, require_permission
 from application.drivers.models import CreateDriverResult
 from application.exceptions import ConflictError, NotFoundError, ValidationError
+from application.enrollments.persistence import lock_driver_number_allocation, sync_roster_projection
 
 
 def create_driver(
@@ -75,6 +76,7 @@ def create_driver(
     )
 
     with db_client.transaction() as conn:
+        lock_driver_number_allocation(conn)
         driver_id = conn.execute(
             text(
                 "insert into drivers (driver_name, phone, email, carrier_id, truck_number) "
@@ -137,6 +139,8 @@ def create_driver(
                     "inspection_result": inspection_result,
                 },
             ).scalar_one()
+
+        sync_roster_projection(conn, driver_id)
 
     return CreateDriverResult(
         driver_id=driver_id,

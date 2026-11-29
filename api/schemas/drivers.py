@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from application.drivers.models import ActiveDriver, DriverDetail
 
@@ -92,6 +92,8 @@ class DriverCreateIn(BaseModel):
     """No driver_number field - Codex findings #1/#2: normal creation
     always assigns via nextval('driver_number_seq'); explicit numbering
     is reserved for the backfill script only, not this API."""
+
+    model_config = ConfigDict(extra="forbid")
 
     driver_name: str
     phone: str = ""

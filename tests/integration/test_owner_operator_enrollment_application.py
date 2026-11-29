@@ -18,17 +18,10 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def qa_db(monkeypatch):
-    import config
     import db_client
 
     url = MIGRATION_TEST_DATABASE_URL
-    configured = None
-    try:
-        configured = config.get_secret("DATABASE_URL")
-    except Exception:
-        configured = None
-    if configured and configured.strip() == url.strip():
-        pytest.fail("MIGRATION_TEST_DATABASE_URL is identical to the app's configured DATABASE_URL - refusing to run.")
+    db_client.require_disposable_qa_target(url)
 
     original_get_secret = db_client.get_secret
 
@@ -40,9 +33,12 @@ def qa_db(monkeypatch):
     monkeypatch.setattr(db_client, "get_secret", _forced_get_secret)
     db_client._ENGINE_CACHE.pop(url, None)
 
-    from scripts.run_migrations import run as run_migrations
+    from scripts import run_migrations as migrations
 
-    assert run_migrations(url) == 0
+    # Migrations use the same validated, loopback-pinned engine.
+    monkeypatch.setattr(migrations, "create_engine", lambda url, **kwargs: db_client.get_engine(url))
+
+    assert migrations.run(url) == 0
 
     with db_client.get_engine(url).begin() as conn:
         conn.execute(
@@ -65,6 +61,120 @@ def _dispatcher():
     from application.auth.models import AuthenticatedActor, Role
 
     return AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+
+
+def test_backfill_workflow_and_roster_lifecycle(qa_db, tmp_path):
+    import csv
+    import db_client
+    from scripts.backfill_owner_operator_enrollments import run
+    from application.drivers.queries import list_active_drivers
+    from application.enrollments.commands import end_enrollment, create_enrollment, replace_truck
+
+    with db_client.get_engine(qa_db).begin() as conn:
+        driver = conn.execute(text("insert into drivers (driver_name, status, truck_number, vin, truck_make) "
+                                   "values ('Synthetic Backfill', 'Active', 'OLD', 'VIN-QA', 'QA MAKE') returning id")).scalar_one()
+    path = tmp_path / 'manifest.csv'
+    row = {'drivers_id': driver, 'calitrans_driver_number': 100, 'relationship_status': 'active',
+           'operational_availability': 'inactive', 'enrollment_started_at_unknown': 'TRUE',
+           'current_truck_identifier': 'OLD', 'owner_verified': 'TRUE'}
+    with path.open('w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=list(row)); writer.writeheader(); writer.writerow(row)
+    assert run(path, qa_db)['applied'] == [driver]
+    assert run(path, qa_db)['skipped_already_backfilled'] == [driver]
+    assert not any(d.driver_id == driver for d in list_active_drivers())
+    with db_client.get_engine(qa_db).connect() as conn:
+        enrollment = conn.execute(text('select id from driver_enrollments where driver_id=:id'), {'id': driver}).scalar_one()
+        vehicle = conn.execute(text('select vin, truck_make from driver_vehicle_history where enrollment_id=:id'), {'id': enrollment}).one()
+        assert tuple(vehicle) == ('VIN-QA', 'QA MAKE')
+    end_enrollment(actor=_manager(), enrollment_id=enrollment, expected_version=1, ended_at_unknown=True)
+    new = create_enrollment(actor=_manager(), driver_id=driver, started_at_unknown=True)
+    assert not any(d.driver_id == driver for d in list_active_drivers())
+    replace_truck(actor=_manager(), enrollment_id=new.enrollment_id, expected_enrollment_version=1, truck_number='NEW')
+    assert any(d.driver_id == driver and d.truck_number == 'NEW' for d in list_active_drivers())
+
+
+def test_concurrent_truck_replacement_conflicts(qa_db):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from application.drivers.commands import create_driver
+    from application.enrollments.commands import replace_truck
+    from application.exceptions import ConflictError
+    d = create_driver(actor=_manager(), driver_name='Synthetic Race', enrollment_started_at_unknown=True, truck_number='OLD')
+    barrier = Barrier(2)
+    def replace(truck):
+        barrier.wait(timeout=10)
+        try:
+            replace_truck(actor=_manager(), enrollment_id=d.enrollment_id, expected_enrollment_version=1, truck_number=truck)
+            return 'ok'
+        except ConflictError:
+            return 'conflict'
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(replace, ['A', 'B'])) == ['conflict', 'ok']
+
+
+def test_actual_backfill_concurrent_with_number_allocation(qa_db, tmp_path, monkeypatch):
+    import csv
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from threading import Event
+    import db_client
+    from application.drivers.commands import create_driver
+    import application.enrollments.persistence as persistence
+    from scripts.backfill_owner_operator_enrollments import run
+    with db_client.get_engine(qa_db).begin() as conn:
+        driver = conn.execute(text("insert into drivers (driver_name) values ('Synthetic Manifest Race') returning id")).scalar_one()
+    path = tmp_path / 'race.csv'
+    row = {'drivers_id': driver, 'calitrans_driver_number': 500, 'relationship_status': 'active',
+           'operational_availability': 'active', 'enrollment_started_at_unknown': 'TRUE',
+           'current_truck_identifier': 'QA', 'owner_verified': 'TRUE'}
+    with path.open('w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=list(row)); writer.writeheader(); writer.writerow(row)
+    acquired, release = Event(), Event()
+    real_lock = persistence.lock_driver_number_allocation
+    def paused_lock(conn):
+        real_lock(conn)
+        acquired.set()
+        assert release.wait(timeout=10)
+    monkeypatch.setattr(persistence, 'lock_driver_number_allocation', paused_lock)
+    def backfill():
+        return run(path, qa_db)
+    def create():
+        return create_driver(actor=_manager(), driver_name='Synthetic Allocator', enrollment_started_at_unknown=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(backfill)
+        assert acquired.wait(timeout=10)
+        b = pool.submit(create)
+        try:
+            with pytest.raises(TimeoutError):
+                b.result(timeout=0.5)
+        finally:
+            release.set()
+        assert a.result(timeout=20)['applied'] == [driver]
+        assert b.result(timeout=20).driver_number > 500
+    later = create_driver(actor=_manager(), driver_name='Synthetic After', enrollment_started_at_unknown=True)
+    assert later.driver_number > 500
+
+
+def test_actual_backfill_rolls_back_on_database_conflict(qa_db, tmp_path):
+    import csv
+    import db_client
+    from scripts.backfill_owner_operator_enrollments import run
+    from application.drivers.commands import create_driver
+    existing = create_driver(actor=_manager(), driver_name='Synthetic Existing', enrollment_started_at_unknown=True)
+    with db_client.get_engine(qa_db).begin() as conn:
+        ids = [conn.execute(text("insert into drivers (driver_name) values (:name) returning id"),
+                            {'name': f'Synthetic Conflict {i}'}).scalar_one() for i in range(2)]
+    rows = [{'drivers_id': driver, 'calitrans_driver_number': number, 'relationship_status': 'active',
+             'operational_availability': 'active', 'enrollment_started_at_unknown': 'TRUE', 'owner_verified': 'TRUE'}
+            for driver, number in zip(ids, [999, existing.driver_number])]
+    path = tmp_path / 'conflict.csv'
+    with path.open('w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
+    from sqlalchemy.exc import IntegrityError
+    with pytest.raises(IntegrityError):
+        run(path, qa_db)
+    with db_client.get_engine(qa_db).connect() as conn:
+        assert conn.execute(text('select count(*) from driver_enrollments where driver_id in (:a, :b)'),
+                            {'a': ids[0], 'b': ids[1]}).scalar_one() == 0
 
 
 def test_create_driver_is_atomic_with_its_first_enrollment(qa_db):

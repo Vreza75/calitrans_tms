@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import os
 import sys
 from pathlib import Path
 
@@ -52,34 +51,12 @@ from sqlalchemy import text
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-_QA_ALLOW_ENV_VAR = "CALITRANS_ALLOW_QA_DATA"
-_QA_ALLOW_VALUE = "YES_I_UNDERSTAND_QA_DATA_ONLY"
-_QA_IDENTITY_ENV_VAR = "CALITRANS_QA_DATABASE_IDENTITY"
-
-
 def _require_verified_qa_target(database_url: str) -> str:
     """Fail-closed identity check, before any connection. Returns the
     resolved identity string on success; raises RuntimeError otherwise."""
     import db_client
 
-    allow_value = os.environ.get(_QA_ALLOW_ENV_VAR, "")
-    if allow_value != _QA_ALLOW_VALUE:
-        raise RuntimeError(
-            f"Refusing to run: {_QA_ALLOW_ENV_VAR} must be explicitly set to the exact "
-            f"acknowledgement value before this script will touch any database."
-        )
-
-    expected_identity = os.environ.get(_QA_IDENTITY_ENV_VAR, "")
-    if not expected_identity:
-        raise RuntimeError(f"Refusing to run: {_QA_IDENTITY_ENV_VAR} must be set.")
-
-    resolved_identity = db_client.database_identity(database_url)
-    if resolved_identity != expected_identity:
-        raise RuntimeError(
-            f"Refusing to run: resolved target identity {resolved_identity!r} does not match "
-            f"the acknowledged {_QA_IDENTITY_ENV_VAR}={expected_identity!r}."
-        )
-    return resolved_identity
+    return db_client.require_disposable_qa_target(database_url)
 
 
 def _parse_bool(value: str) -> bool:
@@ -104,7 +81,9 @@ def _validate_row(row: dict) -> tuple[dict | None, str | None]:
         return None, f"unrecognized relationship_status {relationship_status!r}"
 
     availability_raw = (row.get("operational_availability") or "").strip().lower()
-    availability = "Inactive" if availability_raw == "inactive" else "Active"
+    if availability_raw not in {"active", "inactive"} and not (enrollment_status == "Ended" and not availability_raw):
+        return None, f"unrecognized operational_availability {availability_raw!r}"
+    availability = "Inactive" if availability_raw == "inactive" or enrollment_status == "Ended" else "Active"
 
     driver_number_raw = (row.get("calitrans_driver_number") or "").strip()
     if not driver_number_raw:
@@ -146,6 +125,7 @@ def _validate_row(row: dict) -> tuple[dict | None, str | None]:
 
 def run(manifest_path: Path, database_url: str) -> dict:
     import db_client
+    from application.enrollments.persistence import lock_driver_number_allocation, sync_roster_projection
 
     _require_verified_qa_target(database_url)
 
@@ -175,11 +155,15 @@ def run(manifest_path: Path, database_url: str) -> dict:
     if invalid:
         raise ValueError(f"Manifest rejected - {len(invalid)} owner_verified row(s) failed validation: {invalid}")
 
+    if not to_apply:
+        return {"applied": [], "skipped_unverified": skipped_unverified, "skipped_already_backfilled": [], "errors": []}
+
     engine = db_client.get_engine(database_url)
     result = {"applied": [], "skipped_unverified": skipped_unverified, "skipped_already_backfilled": [], "errors": []}
-    max_driver_number = 0
+    max_driver_number = max(fields["driver_number"] for fields in to_apply)
 
     with engine.begin() as conn:
+        lock_driver_number_allocation(conn)
         for fields in to_apply:
             drivers_id = fields["drivers_id"]
 
@@ -190,8 +174,6 @@ def run(manifest_path: Path, database_url: str) -> dict:
             if already is not None:
                 result["skipped_already_backfilled"].append(drivers_id)
                 continue
-
-            max_driver_number = max(max_driver_number, fields["driver_number"])
 
             enrollment_id = conn.execute(
                 text(
@@ -260,6 +242,7 @@ def run(manifest_path: Path, database_url: str) -> dict:
             )
 
             result["applied"].append(drivers_id)
+            sync_roster_projection(conn, drivers_id)
 
         if max_driver_number:
             # Codex findings #1/#2: forward-only. Never regress the
@@ -269,7 +252,8 @@ def run(manifest_path: Path, database_url: str) -> dict:
             conn.execute(
                 text(
                     "select setval('driver_number_seq', "
-                    "greatest(:n, (select last_value from driver_number_seq)))"
+                    "greatest(:n, (select last_value from driver_number_seq), "
+                    "coalesce((select max(driver_number) from driver_enrollments), 0)))"
                 ),
                 {"n": max_driver_number},
             )

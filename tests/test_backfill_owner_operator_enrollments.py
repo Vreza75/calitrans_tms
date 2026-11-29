@@ -122,3 +122,13 @@ def test_passes_when_allow_value_and_resolved_identity_both_match(monkeypatch):
     monkeypatch.setenv("CALITRANS_QA_DATABASE_IDENTITY", "127.0.0.1:5433/calitrans_qa")
 
     assert _require_verified_qa_target("postgresql://u:p@127.0.0.1:5433/calitrans_qa") == "127.0.0.1:5433/calitrans_qa"
+
+
+def test_guard_rejects_routing_override_before_connection(monkeypatch):
+    monkeypatch.setenv("CALITRANS_ALLOW_QA_DATA", "YES_I_UNDERSTAND_QA_DATA_ONLY")
+    monkeypatch.setenv("CALITRANS_QA_DATABASE_IDENTITY", "127.0.0.1:5433/calitrans_qa")
+    with pytest.raises(RuntimeError):
+        _require_verified_qa_target("postgresql://u:p@127.0.0.1:5433/calitrans_qa?host=example.com")
+    monkeypatch.setenv("PGHOSTADDR", "192.0.2.1")
+    with pytest.raises(RuntimeError):
+        _require_verified_qa_target("postgresql://u:p@127.0.0.1:5433/calitrans_qa")
