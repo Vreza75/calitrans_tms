@@ -17,6 +17,10 @@ Applies to every phase in `docs/architecture/ROADMAP.md`. A phase is not "done" 
 - [ ] If `web/lib/api/generated.ts` consumers changed: `npm run api:generate` re-run, diff reviewed, not hand-edited.
 - [ ] Phase plan doc written/updated under `docs/architecture/PHASE_*_PLAN.md`, including an "obsolete Streamlit UI eligible for retirement" section if the phase has a Streamlit counterpart.
 - [ ] Human approval obtained before broad refactoring or any schema-changing work, per CLAUDE.md `#Required Development Workflow`.
+- [ ] A database-generated identity/numbering column (a sequence, `bigserial`, etc.) is never accepted as caller input on a create endpoint/command — the request schema has no such field at all (`extra="forbid"` on the Pydantic model, not just "ignored if present"). If more than one process can allocate from the same generator (e.g. a live API path and an offline backfill/batch script), they share one explicit lock (advisory or row-level) so a collision is structurally impossible, not just untested — verified by a real concurrency test, not code inspection (origin: Phase 10D-2 Codex findings #1/#2, `PHASE_10D_1_QA_PREP.md` §U).
+- [ ] Any script or worker capable of connecting to a database fails closed on the database's *actually-resolved* identity (e.g. `db_client.database_identity()`), not a raw configured-URL string comparison, before opening any connection — a routing override (DNS, a `host=` query param, a `PGHOST*` env var) must not be able to defeat the guard (origin: finding #7).
+- [ ] A migration/backfill/batch script validates its entire input before writing anything — one invalid record rejects the whole batch; it never partially applies the valid records and reports the bad one in an errors list (origin: finding #6).
+- [ ] A denormalized or legacy projection of an authoritative write (a read-model column, a superseded-but-still-read table) is synchronized through one shared helper, called in the same transaction as the authoritative write — not reimplemented inline, with drifting logic, at each call site (origin: finding #5).
 
 ## Web/Next.js phases additionally
 
