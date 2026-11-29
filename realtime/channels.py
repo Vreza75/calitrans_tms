@@ -74,6 +74,10 @@ ALLOWED_METADATA_KEYS = {
     "document_type",
     "status",
     "outcome",
+    # Phase 10D-4: assignment.status_changed (plan Sec2.10) - bare ids only,
+    # no driver name/identifiers/dates.
+    "assignment_id",
+    "enrollment_id",
 }
 
 

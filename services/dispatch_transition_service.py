@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from sqlalchemy import text
 
 from db_client import DispatchDatabaseClient, transaction
 from services.dispatch_stages import CANCELLED_STATUS, COMPLETION_STATUS, validate_transition
 from services.workflow_constants import normalize_service_flow
+
+if TYPE_CHECKING:
+    from application.auth.models import AuthenticatedActor
 
 
 def _load_row_for_update(load_id: int, *, conn) -> dict | None:
@@ -24,6 +29,7 @@ def _load_row_for_update(load_id: int, *, conn) -> dict | None:
             """
             select id as _row_id, type as "TYPE", status as "Status",
                    driver_name as "Driver Name", truck_assigned as "Truck Assigned",
+                   chassis as "Chassis",
                    port as "Port", warehouse as "Warehouse",
                    empty_return_location, dispatcher_notes as "Dispatcher Notes",
                    coalesce(closeout_stage, 'Not Started') as closeout_stage
@@ -79,13 +85,44 @@ def apply_transition(
     note: str = "",
     driver: str | None = None,
     truck: str | None = None,
+    chassis: str | None = None,
     override: bool = False,
     override_reason: str = "",
     actor_display_name: str = "dispatcher",
     expected_driver: str | None = None,
     expected_truck: str | None = None,
+    actor: AuthenticatedActor | None = None,
+    driver_id: int | None = None,
+    planned_starts_at: str | None = None,
+    planned_ends_at: str | None = None,
+    appointment_at: str | None = None,
 ) -> dict:
     """Validate and apply an operational status transition for one load.
+
+    Phase 10D-4 additions (plan Sec2.11), all additive and backward
+    compatible - a caller that never passes `driver_id`/`actor` gets
+    byte-identical behavior to every prior phase:
+
+    `chassis` is a plain passthrough, written/audited the same way as
+    driver/truck - it carries no owner-operator safeguard logic at all
+    (chassis/container tracking is Phase 10G, RESOLVED-7); it exists
+    here only so pages_app/dispatch_board.py's retired
+    update_dispatch_assignment call site has a replacement that doesn't
+    lose its third field.
+
+    `driver_id`/`planned_starts_at`/`planned_ends_at`/`appointment_at`
+    (with `actor`, required together with `driver_id` to attempt this
+    path at all) resolve the driver to their current enrollment and
+    attempt application.assignments.commands.create_assignment INSIDE
+    this same transaction, before any loads/status write - an
+    ineligible driver or an overlapping/already-outstanding window
+    raises (ValidationError/ConflictError), rolling back this entire
+    call, no row written, exactly as Sec2.11 requires. Only attempted
+    when application.assignments.flags.owner_operator_features_enabled()
+    is true - the flag defaults off, so this is inert in every
+    environment until explicitly turned on. `driver_id` without `actor`
+    (or vice versa) is a caller error, not a silent no-op - see the
+    ValidationError raised below.
 
     This is the only function allowed to change loads.status going
     forward. Driver/truck assignment (when provided) is written and
@@ -210,11 +247,32 @@ def apply_transition(
                 "closeout_stage": closeout_stage,
             }
 
+        if driver_id is not None or actor is not None:
+            if driver_id is None or actor is None:
+                raise ValueError("driver_id and actor must both be supplied together, or neither.")
+            from application.assignments import flags as _owner_operator_flags
+
+            if _owner_operator_flags.owner_operator_features_enabled():
+                from application.assignments.commands import create_assignment
+
+                create_assignment(
+                    actor=actor,
+                    driver_id=driver_id,
+                    load_id=load_id,
+                    planned_starts_at=planned_starts_at,
+                    planned_ends_at=planned_ends_at,
+                    appointment_at=appointment_at,
+                    conn=conn,
+                )
+
         assignment_updates = {}
         if driver and driver.strip() and driver.strip() != existing_driver:
             assignment_updates["Driver Name"] = driver.strip()
         if truck and truck.strip() and truck.strip() != existing_truck:
             assignment_updates["Truck Assigned"] = truck.strip()
+        existing_chassis = str(row.get("Chassis", "") or "").strip()
+        if chassis is not None and chassis.strip() != existing_chassis:
+            assignment_updates["Chassis"] = chassis.strip()
 
         status_updates: dict = {"Status": effective_new_status}
         final_note = note.strip()
@@ -232,6 +290,8 @@ def apply_transition(
                 parts.append(f"Driver assigned: {assignment_updates['Driver Name']}")
             if "Truck Assigned" in assignment_updates:
                 parts.append(f"Truck assigned: {assignment_updates['Truck Assigned']}")
+            if "Chassis" in assignment_updates:
+                parts.append(f"Chassis assigned: {assignment_updates['Chassis']}")
             _insert_assignment_audit(
                 load_id, current_status, "; ".join(parts), conn=conn, actor_display_name=actor_display_name
             )
@@ -242,6 +302,14 @@ def apply_transition(
         if should_set_closeout:
             closeout_stage = "POD Needed"
             _set_closeout_stage(load_id, closeout_stage, conn=conn)
+
+        if effective_new_status == COMPLETION_STATUS and current_status != COMPLETION_STATUS:
+            from application.assignments import flags as _owner_operator_flags
+
+            if _owner_operator_flags.owner_operator_features_enabled():
+                from application.assignments.commands import complete_assignment_for_load
+
+                complete_assignment_for_load(conn=conn, load_id=load_id, actor_display_name=actor_display_name)
 
         _emit_load_status_changed_event(
             load_id, old_status=current_status, new_status=effective_new_status, conn=conn, actor=actor_display_name

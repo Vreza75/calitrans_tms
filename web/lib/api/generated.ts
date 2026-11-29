@@ -823,6 +823,108 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loads/{load_id}/assignments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Load Assignments Endpoint */
+        get: operations["list_load_assignments_endpoint_api_v1_loads__load_id__assignments_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/enrollments/{enrollment_id}/assignments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Enrollment Assignments Endpoint */
+        get: operations["list_enrollment_assignments_endpoint_api_v1_enrollments__enrollment_id__assignments_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assignments/{assignment_id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Accept Assignment Endpoint */
+        post: operations["accept_assignment_endpoint_api_v1_assignments__assignment_id__accept_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assignments/{assignment_id}/decline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Decline Assignment Endpoint */
+        post: operations["decline_assignment_endpoint_api_v1_assignments__assignment_id__decline_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assignments/{assignment_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Assignment Endpoint */
+        post: operations["cancel_assignment_endpoint_api_v1_assignments__assignment_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assignments/{assignment_id}/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Release Assignment Endpoint */
+        post: operations["release_assignment_endpoint_api_v1_assignments__assignment_id__release_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/attachments/{attachment_ref}/content": {
         parameters: {
             query?: never;
@@ -978,6 +1080,61 @@ export interface components {
             expected_driver?: string | null;
             /** Expected Truck */
             expected_truck?: string | null;
+            /** Driver Id */
+            driver_id?: number | null;
+            /** Planned Starts At */
+            planned_starts_at?: string | null;
+            /** Planned Ends At */
+            planned_ends_at?: string | null;
+            /** Appointment At */
+            appointment_at?: string | null;
+            /** Chassis */
+            chassis?: string | null;
+        };
+        /** AssignmentOut */
+        AssignmentOut: {
+            /** Id */
+            id: number;
+            /** Enrollment Id */
+            enrollment_id: number;
+            /** Load Id */
+            load_id: number;
+            /** Planned Starts At */
+            planned_starts_at: string;
+            /** Planned Ends At */
+            planned_ends_at: string;
+            /** Appointment At */
+            appointment_at: string | null;
+            /** Actual Start At */
+            actual_start_at: string | null;
+            /** Actual End At */
+            actual_end_at: string | null;
+            /** Status */
+            status: string;
+            /** Decline Reason */
+            decline_reason: string | null;
+            /** Version */
+            version: number;
+            /** Created At */
+            created_at: string;
+            /** Responded At */
+            responded_at: string | null;
+        };
+        /** AssignmentTransitionOut */
+        AssignmentTransitionOut: {
+            /** Assignment Id */
+            assignment_id: number;
+            /** Status */
+            status: string;
+            /** Version */
+            version: number;
+            /** Changed */
+            changed: boolean;
+        };
+        /** AssignmentVersionIn */
+        AssignmentVersionIn: {
+            /** Expected Version */
+            expected_version: number;
         };
         /**
          * AttachmentMetaOut
@@ -1169,6 +1326,13 @@ export interface components {
              * @default
              */
             review_status: string;
+        };
+        /** DeclineAssignmentIn */
+        DeclineAssignmentIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Decline Reason */
+            decline_reason: string;
         };
         /**
          * DocumentUploadOut
@@ -1986,6 +2150,16 @@ export interface components {
              * @default
              */
             override_reason: string;
+            /** Chassis */
+            chassis?: string | null;
+            /** Driver Id */
+            driver_id?: number | null;
+            /** Planned Starts At */
+            planned_starts_at?: string | null;
+            /** Planned Ends At */
+            planned_ends_at?: string | null;
+            /** Appointment At */
+            appointment_at?: string | null;
         };
         /** TransitionResultOut */
         TransitionResultOut: {
@@ -4019,6 +4193,220 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EligibilityOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_load_assignments_endpoint_api_v1_loads__load_id__assignments_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                load_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignmentOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_enrollment_assignments_endpoint_api_v1_enrollments__enrollment_id__assignments_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                enrollment_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignmentOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    accept_assignment_endpoint_api_v1_assignments__assignment_id__accept_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                assignment_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignmentVersionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignmentTransitionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decline_assignment_endpoint_api_v1_assignments__assignment_id__decline_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                assignment_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeclineAssignmentIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignmentTransitionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_assignment_endpoint_api_v1_assignments__assignment_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                assignment_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignmentVersionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignmentTransitionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    release_assignment_endpoint_api_v1_assignments__assignment_id__release_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                assignment_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignmentVersionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignmentTransitionOut"];
                 };
             };
             /** @description Validation Error */

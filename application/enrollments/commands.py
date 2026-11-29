@@ -97,7 +97,17 @@ def end_enrollment(
 ) -> None:
     """Ends the enrollment AND its current vehicle-history row (if any)
     in the same transaction, and sets the legacy drivers.status to
-    'Historical' (Codex finding #5)."""
+    'Historical' (Codex finding #5).
+
+    Phase 10D-4 addition (plan Sec2.4/Sec11.9): blocked while the
+    enrollment has any driver_assignments row in Proposed/Accepted -
+    the blocking load ids are listed in the error so a manager/admin
+    knows exactly what to resolve (decline/cancel/complete each) before
+    retrying. Checked under this same enrollment row lock (resource 1),
+    so a concurrent create_assignment either wins the race and leaves a
+    row this check then sees, or loses it to this termination - see
+    application/assignments/commands.py's module docstring for the
+    shared lock order both sides respect."""
     require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
 
     if ended_at is None and not ended_at_unknown:
@@ -114,6 +124,20 @@ def end_enrollment(
             raise ConflictError("This enrollment was changed by someone else. Refresh and try again.")
         if row.status == "Ended":
             raise ValidationError(f"Enrollment {enrollment_id} is already Ended.")
+
+        blocking_loads = conn.execute(
+            text(
+                "select load_id from driver_assignments "
+                "where enrollment_id = :id and status in ('Proposed','Accepted') order by load_id"
+            ),
+            {"id": enrollment_id},
+        ).fetchall()
+        if blocking_loads:
+            load_ids = [r.load_id for r in blocking_loads]
+            raise ValidationError(
+                f"Cannot end enrollment {enrollment_id}: outstanding assignment(s) for load(s) {load_ids}. "
+                "Resolve (decline, cancel, or complete) every outstanding assignment first."
+            )
 
         conn.execute(
             text(

@@ -61,8 +61,14 @@ DATABASE_DIR = REPO_ROOT / "database"
 #                                               driver_vehicle_history (needs
 #                                               owner_operator_identity_enrollment_migration.sql;
 #                                               Phase 10D-3)
-# Phase 10D-4 (owner_operator_assignment_migration.sql, under database/drafts/)
-# is deliberately NOT listed here yet - not approved to run in this pass.
+#   owner_operator_eligibility_configuration_migration.sql - independent
+#                                               reference singleton + trigger on
+#                                               compliance_item_types (Phase 10D-3 fix)
+#   owner_operator_assignment_migration.sql  - FK -> driver_enrollments, loads,
+#                                               app_users; CREATE EXTENSION
+#                                               btree_gist (confirmed feasible,
+#                                               PHASE_10D_1_QA_PREP.md Sec R.4;
+#                                               Phase 10D-4)
 MIGRATION_ORDER = [
     "schema.sql",
     "portpro_style_migration.sql",
@@ -88,6 +94,7 @@ MIGRATION_ORDER = [
     "owner_operator_identity_enrollment_migration.sql",
     "owner_operator_compliance_migration.sql",
     "owner_operator_eligibility_configuration_migration.sql",
+    "owner_operator_assignment_migration.sql",
 ]
 
 

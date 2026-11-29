@@ -68,10 +68,15 @@ def transition_load(
     note: str = "",
     driver: str | None = None,
     truck: str | None = None,
+    chassis: str | None = None,
     override: bool = False,
     override_reason: str = "",
     expected_driver: str | None = None,
     expected_truck: str | None = None,
+    driver_id: int | None = None,
+    planned_starts_at: str | None = None,
+    planned_ends_at: str | None = None,
+    appointment_at: str | None = None,
 ) -> TransitionResult:
     """Status transition + optional driver/truck assignment. The one
     canonical application command wrapping
@@ -119,7 +124,15 @@ def transition_load(
     api/schemas/loads.py::AssignDriverIn) to enable optimistic
     concurrency: apply_transition rejects the write with a conflict
     result (surfaced here as ConflictError/409) if someone else's
-    assignment write already landed on this load since."""
+    assignment write already landed on this load since.
+
+    Phase 10D-4: `driver_id` (with the required `planned_starts_at`/
+    `planned_ends_at` window - no default, Sec2.11 finding #8) attempts
+    application/assignments/commands.py::create_assignment inside
+    apply_transition's own transaction, gated behind
+    application.assignments.flags.owner_operator_features_enabled()
+    (default off - inert for every existing caller that never passes
+    driver_id). `chassis` is a plain passthrough, no safeguard logic."""
     require_permission(actor, Permission.DISPATCH_TRANSITION)
 
     if driver and driver.strip() and not (truck and truck.strip()):
@@ -133,11 +146,17 @@ def transition_load(
         note=note,
         driver=driver,
         truck=truck,
+        chassis=chassis,
         override=override,
         override_reason=override_reason,
         actor_display_name=actor.actor,
         expected_driver=expected_driver,
         expected_truck=expected_truck,
+        actor=actor if driver_id is not None else None,
+        driver_id=driver_id,
+        planned_starts_at=planned_starts_at,
+        planned_ends_at=planned_ends_at,
+        appointment_at=appointment_at,
     )
 
     if not result.get("ok"):

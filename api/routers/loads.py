@@ -195,8 +195,13 @@ def transition_load_endpoint(
         note=payload.note,
         driver=payload.driver,
         truck=payload.truck,
+        chassis=payload.chassis,
         override=payload.override,
         override_reason=payload.override_reason,
+        driver_id=payload.driver_id,
+        planned_starts_at=payload.planned_starts_at,
+        planned_ends_at=payload.planned_ends_at,
+        appointment_at=payload.appointment_at,
     )
     return TransitionResultOut(**result.__dict__)
 
@@ -228,6 +233,11 @@ def assign_driver_endpoint(
         truck=payload.truck,
         expected_driver=payload.expected_driver,
         expected_truck=payload.expected_truck,
+        driver_id=payload.driver_id,
+        planned_starts_at=payload.planned_starts_at,
+        planned_ends_at=payload.planned_ends_at,
+        appointment_at=payload.appointment_at,
+        chassis=payload.chassis,
     )
     return TransitionResultOut(**result.__dict__)
 
