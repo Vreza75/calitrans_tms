@@ -695,6 +695,134 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/compliance/item-types": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Item Types Endpoint */
+        get: operations["list_item_types_endpoint_api_v1_compliance_item_types_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/drivers/{driver_id}/compliance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Driver Compliance Endpoint */
+        get: operations["list_driver_compliance_endpoint_api_v1_drivers__driver_id__compliance_get"];
+        put?: never;
+        /** Upsert Driver Compliance Endpoint */
+        post: operations["upsert_driver_compliance_endpoint_api_v1_drivers__driver_id__compliance_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/drivers/{driver_id}/compliance/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Driver Compliance History Endpoint
+         * @description Full renewal/document history (current + superseded cycles) -
+         *     dates and identifiers, so DRIVER_COMPLIANCE_VIEW_SENSITIVE only.
+         */
+        get: operations["list_driver_compliance_history_endpoint_api_v1_drivers__driver_id__compliance_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compliance/{item_id}/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify Compliance Item Endpoint */
+        post: operations["verify_compliance_item_endpoint_api_v1_compliance__item_id__verify_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vehicle-history/{vehicle_history_id}/suitability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify Vehicle Suitability Endpoint */
+        post: operations["verify_vehicle_suitability_endpoint_api_v1_vehicle_history__vehicle_history_id__suitability_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compliance/item-types/{item_type}/mandatory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set Item Type Mandatory Endpoint */
+        post: operations["set_item_type_mandatory_endpoint_api_v1_compliance_item_types__item_type__mandatory_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/drivers/{driver_id}/eligibility": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Driver Eligibility Endpoint
+         * @description blocking_item_types is category names only, no dates/identifiers -
+         *     safe at the DRIVER_COMPLIANCE_VIEW_SUMMARY tier (plan Sec2.8).
+         */
+        get: operations["get_driver_eligibility_endpoint_api_v1_drivers__driver_id__eligibility_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/attachments/{attachment_ref}/content": {
         parameters: {
             query?: never;
@@ -922,6 +1050,61 @@ export interface components {
             /** Last Message At */
             last_message_at: string | null;
         };
+        /**
+         * ComplianceItemDetailOut
+         * @description DRIVER_COMPLIANCE_VIEW_SENSITIVE shape - full row.
+         */
+        ComplianceItemDetailOut: {
+            /** Id */
+            id: number;
+            /** Driver Id */
+            driver_id: number;
+            /** Item Type */
+            item_type: string;
+            /** Identifier */
+            identifier: string | null;
+            /** Issued On */
+            issued_on: string | null;
+            /** Expires On */
+            expires_on: string | null;
+            /** Supersedes Item Id */
+            supersedes_item_id: number | null;
+            /** Status */
+            status: string;
+            /** Is Current */
+            is_current: boolean;
+            /** Verified By */
+            verified_by: number | null;
+            /** Verified At */
+            verified_at: string | null;
+            /** Version */
+            version: number;
+        };
+        /**
+         * ComplianceItemSummaryOut
+         * @description DRIVER_COMPLIANCE_VIEW_SUMMARY shape (plan Sec2.8) - item_type and
+         *     a collapsed eligible/not boolean only. No identifier, no dates, no
+         *     documents.
+         */
+        ComplianceItemSummaryOut: {
+            /** Item Type */
+            item_type: string;
+            /** Is Current */
+            is_current: boolean;
+            /** Eligible */
+            eligible: boolean;
+        };
+        /** ComplianceItemTypeOut */
+        ComplianceItemTypeOut: {
+            /** Item Type */
+            item_type: string;
+            /** Display Name */
+            display_name: string;
+            /** Is Mandatory For Dispatch */
+            is_mandatory_for_dispatch: boolean;
+            /** Description */
+            description: string | null;
+        };
         /** ConversationMessageOut */
         ConversationMessageOut: {
             /** Id */
@@ -1082,6 +1265,9 @@ export interface components {
          * DriverOperationalOut
          * @description DRIVER_OPERATIONAL_VIEW shape - no DOB, no license number, no
          *     vehicle registration/inspection detail, never motive_password.
+         *     eligibility_summary (10D-3) is "eligible" or "ineligible:<item_type>"
+         *     (plan Sec2.8) - a category name only, no identifiers or dates, so
+         *     it is safe at this view tier.
          */
         DriverOperationalOut: {
             /** Driver Id */
@@ -1106,6 +1292,8 @@ export interface components {
             vehicle_truck_number: string | null;
             /** Updated At */
             updated_at: string | null;
+            /** Eligibility Summary */
+            eligibility_summary: string;
         };
         /** DriverOut */
         DriverOut: {
@@ -1143,10 +1331,11 @@ export interface components {
         };
         /**
          * DriverSensitiveOut
-         * @description Superset - requires MASTER_DATA_EDIT (manager/admin). Deviation,
-         *     documented: the plan's DRIVER_COMPLIANCE_VIEW_SENSITIVE permission
-         *     does not exist yet (10D-3 scope) - MASTER_DATA_EDIT gates these
-         *     fields for now, same practical effect (manager/admin only).
+         * @description Superset - requires DRIVER_COMPLIANCE_VIEW_SENSITIVE (manager/
+         *     admin), per the approved Phase 10D permission matrix (plan Sec2.7/
+         *     Sec2.8). Prior to 10D-3 this was gated by MASTER_DATA_EDIT as a
+         *     documented stand-in with the same practical effect - corrected here
+         *     now that the real permission exists.
          */
         DriverSensitiveOut: {
             /** Driver Id */
@@ -1171,6 +1360,8 @@ export interface components {
             vehicle_truck_number: string | null;
             /** Updated At */
             updated_at: string | null;
+            /** Eligibility Summary */
+            eligibility_summary: string;
             /** Carrier Id */
             carrier_id: number | null;
             /** Driver License */
@@ -1205,6 +1396,13 @@ export interface components {
             vehicle_inspection_result: string | null;
             /** Vehicle Suitability Status */
             vehicle_suitability_status: string | null;
+        };
+        /** EligibilityOut */
+        EligibilityOut: {
+            /** Eligible */
+            eligible: boolean;
+            /** Blocking Item Types */
+            blocking_item_types: string[];
         };
         /** EndEnrollmentIn */
         EndEnrollmentIn: {
@@ -1737,6 +1935,13 @@ export interface components {
             /** Availability */
             availability: string;
         };
+        /** SetItemTypeMandatoryIn */
+        SetItemTypeMandatoryIn: {
+            /** Expected Is Mandatory */
+            expected_is_mandatory: boolean;
+            /** Is Mandatory */
+            is_mandatory: boolean;
+        };
         /** SortMetaOut */
         SortMetaOut: {
             /** Sort By */
@@ -1835,6 +2040,24 @@ export interface components {
             /** Updated Fields */
             updated_fields: string[];
         };
+        /** UpsertComplianceItemIn */
+        UpsertComplianceItemIn: {
+            /** Item Type */
+            item_type: string;
+            /** Identifier */
+            identifier?: string | null;
+            /** Issued On */
+            issued_on?: string | null;
+            /** Expires On */
+            expires_on?: string | null;
+        };
+        /** UpsertComplianceItemOut */
+        UpsertComplianceItemOut: {
+            /** Item Id */
+            item_id: number;
+            /** Supersedes Item Id */
+            supersedes_item_id: number | null;
+        };
         /** ValidationError */
         ValidationError: {
             /** Location */
@@ -1847,6 +2070,34 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
+        };
+        /** VerifyComplianceItemIn */
+        VerifyComplianceItemIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Decision */
+            decision: string;
+        };
+        /** VerifyComplianceItemOut */
+        VerifyComplianceItemOut: {
+            /** Item Id */
+            item_id: number;
+            /** New Version */
+            new_version: number;
+        };
+        /** VerifySuitabilityIn */
+        VerifySuitabilityIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Decision */
+            decision: string;
+        };
+        /** VerifySuitabilityOut */
+        VerifySuitabilityOut: {
+            /** Vehicle History Id */
+            vehicle_history_id: number;
+            /** New Version */
+            new_version: number;
         };
         /** WorkItemDetailOut */
         WorkItemDetailOut: {
@@ -3472,6 +3723,288 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReplaceTruckOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_item_types_endpoint_api_v1_compliance_item_types_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComplianceItemTypeOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_driver_compliance_endpoint_api_v1_drivers__driver_id__compliance_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComplianceItemSummaryOut"][] | components["schemas"]["ComplianceItemDetailOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_driver_compliance_endpoint_api_v1_drivers__driver_id__compliance_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertComplianceItemIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpsertComplianceItemOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_driver_compliance_history_endpoint_api_v1_drivers__driver_id__compliance_history_get: {
+        parameters: {
+            query?: {
+                item_type?: string | null;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComplianceItemDetailOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    verify_compliance_item_endpoint_api_v1_compliance__item_id__verify_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                item_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VerifyComplianceItemIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VerifyComplianceItemOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    verify_vehicle_suitability_endpoint_api_v1_vehicle_history__vehicle_history_id__suitability_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                vehicle_history_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VerifySuitabilityIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VerifySuitabilityOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_item_type_mandatory_endpoint_api_v1_compliance_item_types__item_type__mandatory_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                item_type: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetItemTypeMandatoryIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_driver_eligibility_endpoint_api_v1_drivers__driver_id__eligibility_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EligibilityOut"];
                 };
             };
             /** @description Validation Error */

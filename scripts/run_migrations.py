@@ -57,11 +57,12 @@ DATABASE_DIR = REPO_ROOT / "database"
 #   owner_operator_identity_enrollment_migration.sql - FK -> drivers, app_users
 #                                               (Phase 10D-2; needs schema.sql and
 #                                               app_users_migration.sql only)
-# Phase 10D-3 (owner_operator_compliance_migration.sql) and 10D-4
-# (owner_operator_assignment_migration.sql) are drafted under database/
-# but deliberately NOT listed here yet - 10D-1C executes only the
-# identity/enrollment group, per that subphase's scope. Add them once
-# each subphase is actually approved to run.
+#   owner_operator_compliance_migration.sql  - FK -> drivers, app_users; ALTERs
+#                                               driver_vehicle_history (needs
+#                                               owner_operator_identity_enrollment_migration.sql;
+#                                               Phase 10D-3)
+# Phase 10D-4 (owner_operator_assignment_migration.sql, under database/drafts/)
+# is deliberately NOT listed here yet - not approved to run in this pass.
 MIGRATION_ORDER = [
     "schema.sql",
     "portpro_style_migration.sql",
@@ -85,6 +86,7 @@ MIGRATION_ORDER = [
     "domain_events_migration.sql",
     "operations_ai_feedback_idempotency_migration.sql",
     "owner_operator_identity_enrollment_migration.sql",
+    "owner_operator_compliance_migration.sql",
 ]
 
 

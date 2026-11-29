@@ -18,7 +18,10 @@ class DriverOut(BaseModel):
 
 class DriverOperationalOut(BaseModel):
     """DRIVER_OPERATIONAL_VIEW shape - no DOB, no license number, no
-    vehicle registration/inspection detail, never motive_password."""
+    vehicle registration/inspection detail, never motive_password.
+    eligibility_summary (10D-3) is "eligible" or "ineligible:<item_type>"
+    (plan Sec2.8) - a category name only, no identifiers or dates, so
+    it is safe at this view tier."""
 
     driver_id: int
     driver_name: str
@@ -31,23 +34,25 @@ class DriverOperationalOut(BaseModel):
     enrollment_version: int | None
     vehicle_truck_number: str | None
     updated_at: str | None
+    eligibility_summary: str
 
     @classmethod
-    def from_domain(cls, d: DriverDetail) -> "DriverOperationalOut":
+    def from_domain(cls, d: DriverDetail, *, eligibility_summary: str) -> "DriverOperationalOut":
         return cls(
             driver_id=d.driver_id, driver_name=d.driver_name, phone=d.phone, email=d.email,
             enrollment_id=d.enrollment_id, driver_number=d.driver_number,
             enrollment_status=d.enrollment_status, availability=d.availability,
             enrollment_version=d.enrollment_version, vehicle_truck_number=d.vehicle_truck_number,
-            updated_at=d.updated_at,
+            updated_at=d.updated_at, eligibility_summary=eligibility_summary,
         )
 
 
 class DriverSensitiveOut(DriverOperationalOut):
-    """Superset - requires MASTER_DATA_EDIT (manager/admin). Deviation,
-    documented: the plan's DRIVER_COMPLIANCE_VIEW_SENSITIVE permission
-    does not exist yet (10D-3 scope) - MASTER_DATA_EDIT gates these
-    fields for now, same practical effect (manager/admin only)."""
+    """Superset - requires DRIVER_COMPLIANCE_VIEW_SENSITIVE (manager/
+    admin), per the approved Phase 10D permission matrix (plan Sec2.7/
+    Sec2.8). Prior to 10D-3 this was gated by MASTER_DATA_EDIT as a
+    documented stand-in with the same practical effect - corrected here
+    now that the real permission exists."""
 
     carrier_id: int | None
     driver_license: str | None
@@ -68,13 +73,14 @@ class DriverSensitiveOut(DriverOperationalOut):
     vehicle_suitability_status: str | None
 
     @classmethod
-    def from_domain(cls, d: DriverDetail) -> "DriverSensitiveOut":
+    def from_domain(cls, d: DriverDetail, *, eligibility_summary: str) -> "DriverSensitiveOut":
         return cls(
             driver_id=d.driver_id, driver_name=d.driver_name, phone=d.phone, email=d.email,
             enrollment_id=d.enrollment_id, driver_number=d.driver_number,
             enrollment_status=d.enrollment_status, availability=d.availability,
             enrollment_version=d.enrollment_version, vehicle_truck_number=d.vehicle_truck_number,
-            updated_at=d.updated_at, carrier_id=d.carrier_id, driver_license=d.driver_license,
+            updated_at=d.updated_at, eligibility_summary=eligibility_summary,
+            carrier_id=d.carrier_id, driver_license=d.driver_license,
             dob=d.dob, dashcam_number=d.dashcam_number, connector_type=d.connector_type,
             motive_id=d.motive_id, vehicle_vin=d.vehicle_vin,
             vehicle_license_plate=d.vehicle_license_plate, vehicle_truck_year=d.vehicle_truck_year,

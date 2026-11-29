@@ -14,6 +14,7 @@ from api.schemas.drivers import (
 )
 from application.auth.models import AuthenticatedActor
 from application.auth.permissions import Permission, has_permission, require_permission
+from application.compliance.queries import get_dispatch_eligibility
 from application.drivers.commands import create_driver, update_driver_contact, update_driver_profile
 from application.drivers.queries import get_driver_detail, list_active_drivers, list_drivers
 from application.exceptions import NotFoundError
@@ -28,10 +29,22 @@ def list_active_drivers_endpoint() -> list[DriverOut]:
     return [DriverOut.from_domain(driver) for driver in list_active_drivers()]
 
 
+def _eligibility_summary(driver_id: int) -> str:
+    """"eligible" or "ineligible:<item_type>" (plan Sec2.8) - a single
+    category name, no identifiers/dates. A standalone (unlocked) read,
+    correct for this display projection - see get_dispatch_eligibility's
+    own docstring on why this is not the transactional check."""
+    result = get_dispatch_eligibility(driver_id)
+    if result.eligible:
+        return "eligible"
+    return f"ineligible:{result.blocking_item_types[0]}"
+
+
 def _project(detail, actor: AuthenticatedActor):
-    if has_permission(actor, Permission.MASTER_DATA_EDIT):
-        return DriverSensitiveOut.from_domain(detail)
-    return DriverOperationalOut.from_domain(detail)
+    eligibility_summary = _eligibility_summary(detail.driver_id)
+    if has_permission(actor, Permission.DRIVER_COMPLIANCE_VIEW_SENSITIVE):
+        return DriverSensitiveOut.from_domain(detail, eligibility_summary=eligibility_summary)
+    return DriverOperationalOut.from_domain(detail, eligibility_summary=eligibility_summary)
 
 
 @router.get("", response_model=list[DriverOperationalOut] | list[DriverSensitiveOut])

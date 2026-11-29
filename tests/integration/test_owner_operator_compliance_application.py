@@ -1,0 +1,326 @@
+"""Phase 10D-3 compliance/vehicle-suitability/eligibility safeguards,
+exercised against a real disposable PostgreSQL target. Same qa_db
+convention as tests/integration/test_owner_operator_enrollment_application.py
+(Phase 10D-2) - a separate file, separate fixture, same pattern; nothing
+here depends on or reruns that file's tests."""
+from __future__ import annotations
+
+import os
+
+import pytest
+from sqlalchemy import text
+
+MIGRATION_TEST_DATABASE_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL")
+
+pytestmark = pytest.mark.skipif(
+    not MIGRATION_TEST_DATABASE_URL,
+    reason="Requires MIGRATION_TEST_DATABASE_URL pointing at an empty, disposable PostgreSQL database.",
+)
+
+
+@pytest.fixture
+def qa_db(monkeypatch):
+    import db_client
+
+    url = MIGRATION_TEST_DATABASE_URL
+    db_client.require_disposable_qa_target(url)
+
+    original_get_secret = db_client.get_secret
+
+    def _forced_get_secret(name, default=None):
+        if name == "DATABASE_URL":
+            return url
+        return original_get_secret(name, default)
+
+    monkeypatch.setattr(db_client, "get_secret", _forced_get_secret)
+    db_client._ENGINE_CACHE.pop(url, None)
+
+    from scripts import run_migrations as migrations
+
+    monkeypatch.setattr(migrations, "create_engine", lambda url, **kwargs: db_client.get_engine(url))
+    assert migrations.run(url) == 0
+
+    with db_client.get_engine(url).begin() as conn:
+        conn.execute(
+            text(
+                "truncate table driver_compliance_alerts, driver_compliance_items, "
+                "driver_vehicle_history, driver_enrollments, drivers restart identity cascade"
+            )
+        )
+        conn.execute(text("alter sequence driver_number_seq restart with 1"))
+        conn.execute(text("update compliance_item_types set is_mandatory_for_dispatch = false"))
+
+    yield url
+
+    db_client._ENGINE_CACHE.pop(url, None)
+
+
+def _manager():
+    from application.auth.models import AuthenticatedActor, Role
+
+    return AuthenticatedActor(actor="manager@calitranscorp.com", role=Role.MANAGER)
+
+
+def _dispatcher():
+    from application.auth.models import AuthenticatedActor, Role
+
+    return AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+
+
+def _make_driver(qa_db, truck_number="OLD"):
+    from application.drivers.commands import create_driver
+
+    return create_driver(actor=_manager(), driver_name="Synthetic Compliance", enrollment_started_at_unknown=True,
+                          truck_number=truck_number)
+
+
+def test_upsert_compliance_item_starts_pending_verification_and_renewal_creates_new_row(qa_db):
+    from application.compliance.commands import upsert_compliance_item, verify_compliance_item
+    from application.compliance.queries import get_current_compliance_item, list_compliance_items
+
+    d = _make_driver(qa_db)
+    first = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="CDL",
+                                    identifier="CDL-1", expires_on="2027-01-01")
+    assert first.supersedes_item_id is None
+    current = get_current_compliance_item(d.driver_id, "CDL")
+    assert current.status == "Pending Verification"
+
+    verify_compliance_item(actor=_manager(), item_id=first.item_id, expected_version=1, decision="Verified")
+
+    renewal = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="CDL",
+                                      identifier="CDL-2", expires_on="2028-01-01")
+    assert renewal.supersedes_item_id == first.item_id
+    assert renewal.item_id != first.item_id
+
+    current = get_current_compliance_item(d.driver_id, "CDL")
+    assert current.id == renewal.item_id
+    assert current.status == "Pending Verification"
+
+    history = list_compliance_items(d.driver_id, item_type="CDL")
+    assert [h.id for h in history] == [renewal.item_id, first.item_id]
+    assert history[1].is_current is False
+    assert history[1].status == "Verified"
+
+
+def test_verify_compliance_item_rejects_stale_version_and_superseded_record(qa_db):
+    from application.compliance.commands import upsert_compliance_item, verify_compliance_item
+    from application.exceptions import ConflictError, ValidationError
+
+    d = _make_driver(qa_db)
+    first = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="TWIC")
+
+    with pytest.raises(ConflictError):
+        verify_compliance_item(actor=_manager(), item_id=first.item_id, expected_version=99, decision="Verified")
+
+    renewal = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="TWIC")
+    assert renewal.supersedes_item_id == first.item_id
+
+    with pytest.raises(ValidationError):
+        verify_compliance_item(actor=_manager(), item_id=first.item_id, expected_version=2, decision="Verified")
+
+
+def test_dispatcher_cannot_write_compliance_but_can_view_summary(qa_db):
+    from application.auth.permissions import Permission, require_permission
+    from application.compliance.commands import set_item_type_mandatory, upsert_compliance_item
+    from application.exceptions import AuthorizationError
+
+    d = _make_driver(qa_db)
+    require_permission(_dispatcher(), Permission.DRIVER_COMPLIANCE_VIEW_SUMMARY)
+
+    with pytest.raises(AuthorizationError):
+        upsert_compliance_item(actor=_dispatcher(), driver_id=d.driver_id, item_type="CDL")
+    with pytest.raises(AuthorizationError):
+        set_item_type_mandatory(actor=_dispatcher(), item_type="CDL", expected_is_mandatory=False, is_mandatory=True)
+
+
+def test_eligibility_blocks_only_on_mandatory_item_types(qa_db):
+    """Acceptance test 9 - a non-mandatory item type being expired never
+    blocks; a mandatory one missing/pending/rejected/expired always does.
+    Flips CDL's mandatory flag to true purely as a synthetic mechanism
+    test, not a business/regulatory assertion - flipped back to false
+    at the end of this test regardless of outcome."""
+    from application.compliance.commands import (
+        set_item_type_mandatory,
+        upsert_compliance_item,
+        verify_compliance_item,
+    )
+    from application.compliance.queries import get_dispatch_eligibility
+
+    d = _make_driver(qa_db)
+
+    # No mandatory types at all -> eligible by construction.
+    result = get_dispatch_eligibility(d.driver_id)
+    assert result.eligible is True
+
+    set_item_type_mandatory(actor=_manager(), item_type="CDL", expected_is_mandatory=False, is_mandatory=True)
+    try:
+        # Missing mandatory item -> ineligible.
+        result = get_dispatch_eligibility(d.driver_id)
+        assert result.eligible is False
+        assert result.blocking_item_types == ["CDL"]
+
+        # Pending Verification -> still ineligible.
+        cdl = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="CDL", expires_on="2099-01-01")
+        assert get_dispatch_eligibility(d.driver_id).eligible is False
+
+        # Verified, far future expiry -> eligible.
+        verify_compliance_item(actor=_manager(), item_id=cdl.item_id, expected_version=1, decision="Verified")
+        assert get_dispatch_eligibility(d.driver_id).eligible is True
+
+        # Verified but expired -> ineligible again.
+        expired = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="CDL", expires_on="2000-01-01")
+        verify_compliance_item(actor=_manager(), item_id=expired.item_id, expected_version=1, decision="Verified")
+        result = get_dispatch_eligibility(d.driver_id)
+        assert result.eligible is False
+        assert result.blocking_item_types == ["CDL"]
+
+        # A non-mandatory item type (TWIC) being expired/missing/rejected never blocks.
+        twic = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="TWIC", expires_on="2000-01-01")
+        verify_compliance_item(actor=_manager(), item_id=twic.item_id, expected_version=1, decision="Rejected")
+        # Re-verify CDL current (the expired one) to isolate the CDL-only block, confirm TWIC's
+        # own rejected/expired state contributes nothing extra to blocking_item_types.
+        assert get_dispatch_eligibility(d.driver_id).blocking_item_types == ["CDL"]
+    finally:
+        set_item_type_mandatory(actor=_manager(), item_type="CDL", expected_is_mandatory=True, is_mandatory=False)
+
+
+def test_concurrent_first_insert_compliance_item_one_wins_one_conflicts(qa_db, monkeypatch):
+    """Resource 2a (plan Sec2.4b) - two concurrent 'create the first
+    compliance record for this driver+item_type' calls. When neither row
+    exists yet, SELECT ... FOR UPDATE locks nothing (there is no row to
+    lock) - the real protection is the uq_driver_compliance_items_one_current
+    partial unique index at INSERT time, which only two INSERTs actually
+    in flight at once can exercise. This forces that overlap
+    deterministically (same technique as
+    tests/integration/test_owner_operator_enrollment_application.py::
+    test_actual_backfill_concurrent_with_number_allocation): the first
+    caller's read-then-insert window is held open past the second
+    caller's full insert+commit, so the second commits first and the
+    first's own INSERT then genuinely collides with it."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    import application.compliance.commands as commands_module
+    from application.compliance.commands import upsert_compliance_item
+    from application.exceptions import ConflictError
+
+    d = _make_driver(qa_db)
+    real_select = commands_module._select_current_for_update
+    first_entered = Event()
+    entry_lock = Lock()
+    release_paused = Event()
+
+    def paused_select(conn, driver_id, item_type):
+        row = real_select(conn, driver_id, item_type)
+        with entry_lock:
+            is_first = not first_entered.is_set()
+            first_entered.set()
+        if is_first:
+            assert release_paused.wait(timeout=10)
+        return row
+
+    monkeypatch.setattr(commands_module, "_select_current_for_update", paused_select)
+
+    def attempt(identifier):
+        try:
+            upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="MEDICAL_CERT", identifier=identifier)
+            return "ok"
+        except ConflictError:
+            return "conflict"
+        finally:
+            release_paused.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(attempt, ["A", "B"]))
+
+    assert results == ["conflict", "ok"]
+
+
+def test_concurrent_suitability_verify_and_truck_replacement_serialize(qa_db):
+    """Two different commands racing on the same current
+    driver_vehicle_history row: verify_vehicle_suitability's SELECT ...
+    FOR UPDATE and replace_truck's UPDATE ... WHERE ended_at is null
+    (application/enrollments/commands.py, certified 10D-2 code, unmodified)
+    serialize on the real row lock. Whichever acquires it first
+    determines a deterministic, always-clean outcome: either the verify
+    commits before the replacement ends the row (both succeed), or the
+    replacement ends the row first and the verify's lock-acquiring read
+    sees it already superseded and raises ValidationError (never a silent
+    double-write, never a raw database error)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from application.compliance.commands import verify_vehicle_suitability
+    from application.compliance.queries import list_compliance_items  # noqa: F401 - keeps import style consistent
+    from application.enrollments.commands import replace_truck
+    from application.enrollments.queries import get_current_vehicle, list_vehicle_history
+    from application.exceptions import ValidationError
+
+    d = _make_driver(qa_db, truck_number="OLD")
+    vehicle_history_id = get_current_vehicle(d.enrollment_id).id
+    barrier = Barrier(2)
+
+    def do_verify():
+        barrier.wait(timeout=10)
+        try:
+            verify_vehicle_suitability(actor=_manager(), vehicle_history_id=vehicle_history_id,
+                                        expected_version=1, decision="Verified")
+            return "ok"
+        except ValidationError:
+            return "rejected"
+
+    def do_replace():
+        barrier.wait(timeout=10)
+        replace_truck(actor=_manager(), enrollment_id=d.enrollment_id, expected_enrollment_version=1,
+                      truck_number="NEW")
+        return "ok"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        verify_future = pool.submit(do_verify)
+        replace_future = pool.submit(do_replace)
+        verify_outcome = verify_future.result(timeout=10)
+        replace_outcome = replace_future.result(timeout=10)
+
+    assert replace_outcome == "ok"
+    assert verify_outcome in ("ok", "rejected")
+
+    history = {v.id: v for v in list_vehicle_history(d.enrollment_id)}
+    old_row = history[vehicle_history_id]
+    assert old_row.ended_at is not None
+    if verify_outcome == "ok":
+        assert old_row.suitability_status == "Verified"
+    else:
+        assert old_row.suitability_status == "Pending Verification"
+
+
+def test_alert_sweep_is_idempotent_and_renewal_retriggers_thresholds(qa_db):
+    """Acceptance test 8 - running the sweep twice creates no duplicate
+    rows (unique(compliance_item_id, threshold_days)); a renewed item's
+    new row (new id) is independently alert-eligible even though the
+    prior cycle already triggered all three thresholds."""
+    from datetime import date, timedelta
+
+    from application.compliance.commands import run_compliance_alert_sweep, upsert_compliance_item
+    from application.compliance.queries import list_compliance_alerts
+
+    d = _make_driver(qa_db)
+    expires_soon = (date.today() + timedelta(days=10)).isoformat()
+    first = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="CDL", expires_on=expires_soon)
+
+    result_1 = run_compliance_alert_sweep()
+    assert result_1.alerts_created == 3  # 90, 60, and 30-day thresholds all already reached
+
+    result_2 = run_compliance_alert_sweep()
+    assert result_2.alerts_created == 0  # idempotent - nothing new
+
+    alerts_after_first_cycle = list_compliance_alerts(driver_id=d.driver_id, unacknowledged_only=False)
+    assert len(alerts_after_first_cycle) == 3
+    assert {a.compliance_item_id for a in alerts_after_first_cycle} == {first.item_id}
+
+    renewal = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="CDL", expires_on=expires_soon)
+    result_3 = run_compliance_alert_sweep()
+    assert result_3.alerts_created == 3  # the renewed row's own thresholds, independent of the old item id
+
+    alerts_after_renewal = list_compliance_alerts(driver_id=d.driver_id, unacknowledged_only=False)
+    assert len(alerts_after_renewal) == 6
+    assert {a.compliance_item_id for a in alerts_after_renewal} == {first.item_id, renewal.item_id}

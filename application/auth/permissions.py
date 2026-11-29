@@ -164,6 +164,23 @@ class Permission(str, Enum):
     # field check that could be bypassed or forgotten.
     DRIVER_ENROLLMENT_MANAGE = "driver_enrollment:manage"
 
+    # Phase 10D-3: compliance tracking, expiration alerting, vehicle-
+    # suitability verification. VIEW_SUMMARY (dispatcher+) is the
+    # collapsed eligible/not-eligible-by-category view with no
+    # identifiers or dates; VIEW_SENSITIVE (manager/admin) is the raw
+    # identifier/date/document view; VERIFY (manager/admin) is the one
+    # permission gating every compliance *write* in
+    # application/compliance/commands.py - entering/renewing a record,
+    # verifying/rejecting it, flipping a type's mandatory flag, and
+    # verifying a replacement truck's suitability are all the same
+    # "compliance approval" authority per the approved Phase 10D
+    # permission matrix (docs/architecture/PHASE_10D_DRIVER_EQUIPMENT_PLAN.md
+    # Sec2.7) - not split into narrower permissions this phase doesn't
+    # need.
+    DRIVER_COMPLIANCE_VIEW_SUMMARY = "driver_compliance:view_summary"
+    DRIVER_COMPLIANCE_VIEW_SENSITIVE = "driver_compliance:view_sensitive"
+    DRIVER_COMPLIANCE_VERIFY = "driver_compliance:verify"
+
 
 _ALL_PERMISSIONS = frozenset(Permission)
 
@@ -264,6 +281,7 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.TASK_EDIT,
             Permission.DRIVER_OPERATIONAL_VIEW,
             Permission.DRIVER_OPERATIONAL_EDIT,
+            Permission.DRIVER_COMPLIANCE_VIEW_SUMMARY,
         }
     ),
     Role.ACCOUNTING: frozenset(
@@ -296,6 +314,9 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.DRIVER_OPERATIONAL_VIEW,
             Permission.DRIVER_OPERATIONAL_EDIT,
             Permission.DRIVER_ENROLLMENT_MANAGE,
+            Permission.DRIVER_COMPLIANCE_VIEW_SUMMARY,
+            Permission.DRIVER_COMPLIANCE_VIEW_SENSITIVE,
+            Permission.DRIVER_COMPLIANCE_VERIFY,
         }
     ),
     Role.ADMIN: _ALL_PERMISSIONS,

@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+from datetime import date
+
+from pydantic import BaseModel, ConfigDict
+
+from application.compliance.models import (
+    ComplianceAlertRecord,
+    ComplianceItemRecord,
+    ComplianceItemType,
+    EligibilityResult,
+)
+
+
+class ComplianceItemTypeOut(BaseModel):
+    item_type: str
+    display_name: str
+    is_mandatory_for_dispatch: bool
+    description: str | None
+
+    @classmethod
+    def from_domain(cls, t: ComplianceItemType) -> "ComplianceItemTypeOut":
+        return cls(**t.__dict__)
+
+
+class ComplianceItemSummaryOut(BaseModel):
+    """DRIVER_COMPLIANCE_VIEW_SUMMARY shape (plan Sec2.8) - item_type and
+    a collapsed eligible/not boolean only. No identifier, no dates, no
+    documents."""
+
+    item_type: str
+    is_current: bool
+    eligible: bool
+
+    @classmethod
+    def from_domain(cls, item: ComplianceItemRecord) -> "ComplianceItemSummaryOut":
+        eligible = item.status == "Verified" and (
+            item.expires_on is None or item.expires_on >= str(date.today())
+        )
+        return cls(item_type=item.item_type, is_current=item.is_current, eligible=eligible)
+
+
+class ComplianceItemDetailOut(BaseModel):
+    """DRIVER_COMPLIANCE_VIEW_SENSITIVE shape - full row."""
+
+    id: int
+    driver_id: int
+    item_type: str
+    identifier: str | None
+    issued_on: str | None
+    expires_on: str | None
+    supersedes_item_id: int | None
+    status: str
+    is_current: bool
+    verified_by: int | None
+    verified_at: str | None
+    version: int
+
+    @classmethod
+    def from_domain(cls, item: ComplianceItemRecord) -> "ComplianceItemDetailOut":
+        return cls(**item.__dict__)
+
+
+class ComplianceAlertOut(BaseModel):
+    id: int
+    compliance_item_id: int
+    threshold_days: int
+    triggered_at: str
+    acknowledged_at: str | None
+    acknowledged_by: int | None
+
+    @classmethod
+    def from_domain(cls, alert: ComplianceAlertRecord) -> "ComplianceAlertOut":
+        return cls(**alert.__dict__)
+
+
+class EligibilityOut(BaseModel):
+    eligible: bool
+    blocking_item_types: list[str]
+
+    @classmethod
+    def from_domain(cls, result: EligibilityResult) -> "EligibilityOut":
+        return cls(eligible=result.eligible, blocking_item_types=result.blocking_item_types)
+
+
+class UpsertComplianceItemIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_type: str
+    identifier: str | None = None
+    issued_on: str | None = None
+    expires_on: str | None = None
+
+
+class UpsertComplianceItemOut(BaseModel):
+    item_id: int
+    supersedes_item_id: int | None
+
+
+class VerifyComplianceItemIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int
+    decision: str
+
+
+class VerifyComplianceItemOut(BaseModel):
+    item_id: int
+    new_version: int
+
+
+class VerifySuitabilityIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int
+    decision: str
+
+
+class VerifySuitabilityOut(BaseModel):
+    vehicle_history_id: int
+    new_version: int
+
+
+class SetItemTypeMandatoryIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_is_mandatory: bool
+    is_mandatory: bool
