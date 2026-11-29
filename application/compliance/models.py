@@ -57,12 +57,16 @@ class VerifySuitabilityResult:
 
 @dataclass(frozen=True)
 class EligibilityResult:
-    """get_dispatch_eligibility's return shape. blocking_item_types is
-    empty exactly when eligible is True - never both populated and
-    eligible, never eligible False with an empty list."""
-
     eligible: bool
     blocking_item_types: list[str]
+    decision: str
+    blocking_reasons: list["EligibilityBlockingReason"]
+
+
+@dataclass(frozen=True)
+class EligibilityBlockingReason:
+    code: str
+    item_type: str | None = None
 
 
 @dataclass(frozen=True)

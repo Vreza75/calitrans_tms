@@ -1397,12 +1397,26 @@ export interface components {
             /** Vehicle Suitability Status */
             vehicle_suitability_status: string | null;
         };
+        /** EligibilityBlockingReasonOut */
+        EligibilityBlockingReasonOut: {
+            /** Code */
+            code: string;
+            /** Item Type */
+            item_type: string | null;
+        };
         /** EligibilityOut */
         EligibilityOut: {
             /** Eligible */
             eligible: boolean;
             /** Blocking Item Types */
             blocking_item_types: string[];
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "ELIGIBLE" | "INELIGIBLE" | "UNCONFIGURED";
+            /** Blocking Reasons */
+            blocking_reasons: components["schemas"]["EligibilityBlockingReasonOut"][];
         };
         /** EndEnrollmentIn */
         EndEnrollmentIn: {

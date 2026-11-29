@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -74,13 +75,21 @@ class ComplianceAlertOut(BaseModel):
         return cls(**alert.__dict__)
 
 
+class EligibilityBlockingReasonOut(BaseModel):
+    code: str
+    item_type: str | None
+
+
 class EligibilityOut(BaseModel):
     eligible: bool
     blocking_item_types: list[str]
+    decision: Literal["ELIGIBLE", "INELIGIBLE", "UNCONFIGURED"]
+    blocking_reasons: list[EligibilityBlockingReasonOut]
 
     @classmethod
     def from_domain(cls, result: EligibilityResult) -> "EligibilityOut":
-        return cls(eligible=result.eligible, blocking_item_types=result.blocking_item_types)
+        return cls(eligible=result.eligible, blocking_item_types=result.blocking_item_types,
+                   decision=result.decision, blocking_reasons=[EligibilityBlockingReasonOut(**r.__dict__) for r in result.blocking_reasons])
 
 
 class UpsertComplianceItemIn(BaseModel):

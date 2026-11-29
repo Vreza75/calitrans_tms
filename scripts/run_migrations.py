@@ -87,6 +87,7 @@ MIGRATION_ORDER = [
     "operations_ai_feedback_idempotency_migration.sql",
     "owner_operator_identity_enrollment_migration.sql",
     "owner_operator_compliance_migration.sql",
+    "owner_operator_eligibility_configuration_migration.sql",
 ]
 
 

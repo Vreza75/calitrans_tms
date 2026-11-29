@@ -49,6 +49,7 @@ def qa_db(monkeypatch):
         )
         conn.execute(text("alter sequence driver_number_seq restart with 1"))
         conn.execute(text("update compliance_item_types set is_mandatory_for_dispatch = false"))
+        conn.execute(text("update compliance_requirement_configuration set approved = false"))
 
     yield url
 
@@ -72,6 +73,78 @@ def _make_driver(qa_db, truck_number="OLD"):
 
     return create_driver(actor=_manager(), driver_name="Synthetic Compliance", enrollment_started_at_unknown=True,
                           truck_number=truck_number)
+
+
+def test_vehicle_configuration_and_replacement_eligibility(qa_db):
+    import db_client
+    from application.compliance.commands import verify_vehicle_suitability
+    from application.compliance.queries import get_dispatch_eligibility
+    from application.enrollments.commands import end_enrollment, replace_truck
+    from application.drivers.commands import create_driver
+
+    no_vehicle = create_driver(actor=_manager(), driver_name='Synthetic No Truck', enrollment_started_at_unknown=True)
+    assert 'NO_CURRENT_VEHICLE' in {r.code for r in get_dispatch_eligibility(no_vehicle.driver_id).blocking_reasons}
+    end_enrollment(actor=_manager(), enrollment_id=no_vehicle.enrollment_id, expected_version=1, ended_at_unknown=True)
+    assert 'NO_ACTIVE_ENROLLMENT' in {r.code for r in get_dispatch_eligibility(no_vehicle.driver_id).blocking_reasons}
+
+    d = _make_driver(qa_db)
+    pending = get_dispatch_eligibility(d.driver_id)
+    assert not pending.eligible and pending.decision == 'INELIGIBLE'
+    assert {r.code for r in pending.blocking_reasons} == {'VEHICLE_UNVERIFIED', 'REQUIREMENTS_UNCONFIGURED'}
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=1, decision='Rejected')
+    assert 'VEHICLE_REJECTED' in {r.code for r in get_dispatch_eligibility(d.driver_id).blocking_reasons}
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision='Verified')
+    unconfigured = get_dispatch_eligibility(d.driver_id)
+    assert unconfigured.decision == 'UNCONFIGURED' and not unconfigured.eligible
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text('update compliance_requirement_configuration set approved=true'))
+        transactional = get_dispatch_eligibility(d.driver_id, conn=conn)
+    eligible = get_dispatch_eligibility(d.driver_id)
+    assert transactional == eligible
+    assert eligible.decision == 'ELIGIBLE' and eligible.eligible
+    replace_truck(actor=_manager(), enrollment_id=d.enrollment_id, expected_enrollment_version=1, truck_number='NEW')
+    assert 'VEHICLE_UNVERIFIED' in {r.code for r in get_dispatch_eligibility(d.driver_id).blocking_reasons}
+
+
+def test_rejected_expired_and_unverified_requirements_remain_visible_when_unconfigured(qa_db):
+    import db_client
+    from application.compliance.commands import verify_vehicle_suitability, upsert_compliance_item, verify_compliance_item
+    from application.compliance.queries import get_dispatch_eligibility
+    d = _make_driver(qa_db)
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=1, decision='Verified')
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text("update compliance_item_types set is_mandatory_for_dispatch=true where item_type in ('CDL', 'TWIC', 'MEDICAL_CERT')"))
+    missing = get_dispatch_eligibility(d.driver_id)
+    assert missing.decision == 'INELIGIBLE' and not missing.eligible
+    assert len([r for r in missing.blocking_reasons if r.code == 'COMPLIANCE_MISSING']) == 3
+    rejected = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type='CDL')
+    verify_compliance_item(actor=_manager(), item_id=rejected.item_id, expected_version=1, decision='Rejected')
+    upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type='TWIC')
+    expired = upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type='MEDICAL_CERT', expires_on='2000-01-01')
+    verify_compliance_item(actor=_manager(), item_id=expired.item_id, expected_version=1, decision='Verified')
+    codes = {r.code for r in get_dispatch_eligibility(d.driver_id).blocking_reasons}
+    assert {'COMPLIANCE_REJECTED', 'COMPLIANCE_UNVERIFIED', 'COMPLIANCE_EXPIRED', 'REQUIREMENTS_UNCONFIGURED'} <= codes
+
+
+def test_transactional_eligibility_locks_vehicle_against_replacement(qa_db):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    import db_client
+    from application.compliance.commands import verify_vehicle_suitability
+    from application.compliance.queries import get_dispatch_eligibility
+    from application.enrollments.commands import replace_truck
+    d = _make_driver(qa_db)
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=1, decision='Verified')
+    with db_client.get_engine(qa_db).begin() as conn:
+        before = get_dispatch_eligibility(d.driver_id, conn=conn)
+        assert 'VEHICLE_UNVERIFIED' not in {r.code for r in before.blocking_reasons}
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(replace_truck, actor=_manager(), enrollment_id=d.enrollment_id,
+                             expected_enrollment_version=1, truck_number='NEW')
+        with pytest.raises(TimeoutError):
+            future.result(timeout=0.5)
+    future.result(timeout=10)
+    pool.shutdown()
+    assert 'VEHICLE_UNVERIFIED' in {r.code for r in get_dispatch_eligibility(d.driver_id).blocking_reasons}
 
 
 def test_upsert_compliance_item_starts_pending_verification_and_renewal_creates_new_row(qa_db):
@@ -143,16 +216,26 @@ def test_eligibility_blocks_only_on_mandatory_item_types(qa_db):
         set_item_type_mandatory,
         upsert_compliance_item,
         verify_compliance_item,
+        verify_vehicle_suitability,
     )
     from application.compliance.queries import get_dispatch_eligibility
+    import db_client
 
     d = _make_driver(qa_db)
 
-    # No mandatory types at all -> eligible by construction.
+    # Empty requirements are unconfigured until explicitly approved in QA.
     result = get_dispatch_eligibility(d.driver_id)
-    assert result.eligible is True
+    assert result.eligible is False
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=1, decision="Verified")
+    assert get_dispatch_eligibility(d.driver_id).decision == "UNCONFIGURED"
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text("update compliance_requirement_configuration set approved=true"))
+    assert get_dispatch_eligibility(d.driver_id).eligible is True
 
     set_item_type_mandatory(actor=_manager(), item_type="CDL", expected_is_mandatory=False, is_mandatory=True)
+    assert 'REQUIREMENTS_UNCONFIGURED' in {r.code for r in get_dispatch_eligibility(d.driver_id).blocking_reasons}
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text("update compliance_requirement_configuration set approved=true"))
     try:
         # Missing mandatory item -> ineligible.
         result = get_dispatch_eligibility(d.driver_id)
@@ -291,6 +374,10 @@ def test_concurrent_suitability_verify_and_truck_replacement_serialize(qa_db):
         assert old_row.suitability_status == "Verified"
     else:
         assert old_row.suitability_status == "Pending Verification"
+    from application.compliance.queries import get_dispatch_eligibility
+    result = get_dispatch_eligibility(d.driver_id)
+    assert not result.eligible
+    assert 'VEHICLE_UNVERIFIED' in {r.code for r in result.blocking_reasons}
 
 
 def test_alert_sweep_is_idempotent_and_renewal_retriggers_thresholds(qa_db):

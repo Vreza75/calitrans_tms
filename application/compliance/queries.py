@@ -20,6 +20,7 @@ from application.compliance.models import (
     ComplianceAlertRecord,
     ComplianceItemRecord,
     ComplianceItemType,
+    EligibilityBlockingReason,
     EligibilityResult,
 )
 
@@ -112,58 +113,71 @@ def list_compliance_alerts(*, driver_id: int | None = None, unacknowledged_only:
 
 
 def get_dispatch_eligibility(driver_id: int, *, conn: Connection | None = None) -> EligibilityResult:
-    """Ineligible iff, for any item_type where compliance_item_types.
-    is_mandatory_for_dispatch = true, the driver's current item for that
-    type is missing, Pending Verification, Rejected, or past expires_on.
-    A non-mandatory item type being expired/missing never blocks (plan
-    Sec2.3, acceptance test 9).
+    """Evaluate under enrollment -> vehicle -> item -> type -> configuration locks.
 
-    Lock discipline (plan Sec2.4b resources 2/3): when `conn` is supplied
-    (the caller already holds the resource-1 driver_enrollments lock
-    inside its own transaction - 10D-4's create_assignment/
-    accept_assignment), the two reads below take FOR SHARE, serializing
-    against a concurrent verify_compliance_item/reject/mandatory-flag-flip
-    FOR UPDATE on the same rows until this transaction commits or rolls
-    back - the eligibility result computed here cannot be invalidated
-    mid-transaction. When `conn` is None (today's only caller - a
-    read-only display projection), no lock is taken; it is a
-    point-in-time value, not a transactional guarantee, and must not be
-    used as the eligibility check inside a future write path."""
-    owns_conn = conn is None
-    if owns_conn:
-        conn = db_client.get_engine(db_client.get_secret("DATABASE_URL")).connect()
-    lock = " for share" if not owns_conn else ""
-    try:
-        mandatory_types = [
-            r[0]
-            for r in conn.execute(
-                text(f"select item_type from compliance_item_types where is_mandatory_for_dispatch = true{lock}")
-            ).fetchall()
-        ]
-        if not mandatory_types:
-            return EligibilityResult(eligible=True, blocking_item_types=[])
+    A supplied connection must be in the caller's transaction; future write
+    callers retain these locks through their own commit. Standalone callers use
+    the same evaluator and release locks when the read transaction ends.
+    """
+    if conn is None:
+        with db_client.get_engine(db_client.get_secret("DATABASE_URL")).begin() as read_conn:
+            return get_dispatch_eligibility(driver_id, conn=read_conn)
 
-        current_rows = conn.execute(
-            text(
-                f"select item_type, status, expires_on from driver_compliance_items "
-                f"where driver_id = :driver_id and item_type = any(:types) and is_current{lock}"
-            ),
-            {"driver_id": driver_id, "types": mandatory_types},
-        ).fetchall()
-        current_by_type = {r.item_type: r for r in current_rows}
+    reasons: list[EligibilityBlockingReason] = []
+    enrollment = conn.execute(text(
+        "select id, availability from driver_enrollments where driver_id=:driver_id and status='Active' for share"
+    ), {"driver_id": driver_id}).first()
+    if enrollment is None:
+        reasons.append(EligibilityBlockingReason("NO_ACTIVE_ENROLLMENT"))
+    else:
+        if enrollment.availability != "Active":
+            reasons.append(EligibilityBlockingReason("DRIVER_INACTIVE"))
+        vehicle = conn.execute(text(
+            "select suitability_status from driver_vehicle_history where enrollment_id=:id "
+            "and ended_at is null and not ended_at_unknown for share"
+        ), {"id": enrollment.id}).first()
+        if vehicle is None:
+            reasons.append(EligibilityBlockingReason("NO_CURRENT_VEHICLE"))
+        elif vehicle.suitability_status != "Verified":
+            reasons.append(EligibilityBlockingReason(
+                "VEHICLE_REJECTED" if vehicle.suitability_status == "Rejected" else "VEHICLE_UNVERIFIED"
+            ))
 
-        today = date.today()
-        blocking = []
-        for item_type in mandatory_types:
-            row = current_by_type.get(item_type)
-            if row is None:
-                blocking.append(item_type)
-            elif row.status in ("Pending Verification", "Rejected"):
-                blocking.append(item_type)
-            elif row.expires_on is not None and row.expires_on < today:
-                blocking.append(item_type)
+    current_rows = conn.execute(text(
+        "select item_type, status, expires_on from driver_compliance_items "
+        "where driver_id=:driver_id and is_current order by item_type for share"
+    ), {"driver_id": driver_id}).fetchall()
+    # Protect against new or removed requirement types as well as updates to
+    # existing rows; row locks alone cannot lock a not-yet-inserted type.
+    conn.execute(text("lock table compliance_item_types in share mode"))
+    types = conn.execute(text(
+        "select item_type, is_mandatory_for_dispatch from compliance_item_types order by item_type for share"
+    )).fetchall()
+    configured = conn.execute(text(
+        "select approved from compliance_requirement_configuration where singleton for share"
+    )).scalar_one_or_none() is True
+    current_by_type = {r.item_type: r for r in current_rows}
+    blocking: list[str] = []
+    for item in types:
+        if not item.is_mandatory_for_dispatch:
+            continue
+        row = current_by_type.get(item.item_type)
+        code = None
+        if row is None:
+            code = "COMPLIANCE_MISSING"
+        elif row.status == "Rejected":
+            code = "COMPLIANCE_REJECTED"
+        elif row.status == "Expired" or (row.expires_on is not None and row.expires_on < date.today()):
+            code = "COMPLIANCE_EXPIRED"
+        elif row.status != "Verified":
+            code = "COMPLIANCE_UNVERIFIED"
+        if code:
+            blocking.append(item.item_type)
+            reasons.append(EligibilityBlockingReason(code, item.item_type))
 
-        return EligibilityResult(eligible=not blocking, blocking_item_types=sorted(blocking))
-    finally:
-        if owns_conn:
-            conn.close()
+    known_blockers = bool(reasons)
+    if not configured:
+        reasons.append(EligibilityBlockingReason("REQUIREMENTS_UNCONFIGURED"))
+    decision = "INELIGIBLE" if known_blockers else ("ELIGIBLE" if configured else "UNCONFIGURED")
+    return EligibilityResult(eligible=decision == "ELIGIBLE", blocking_item_types=sorted(blocking),
+                             decision=decision, blocking_reasons=reasons)

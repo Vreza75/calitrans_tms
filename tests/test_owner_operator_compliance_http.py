@@ -41,3 +41,21 @@ def test_upsert_compliance_item_missing_item_type_rejected(monkeypatch):
     from api.main import app
     response = TestClient(app).post('/api/v1/drivers/1/compliance', json={})
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize('role,expected', [('dispatcher', 200), ('manager', 200), ('admin', 200), ('accounting', 403)])
+def test_eligibility_role_projection(monkeypatch, role, expected):
+    import json
+    from application.compliance.models import EligibilityResult, EligibilityBlockingReason
+    import api.routers.compliance as router
+    from api.main import app
+    monkeypatch.delenv('API_AUTH_DEV_MODE', raising=False)
+    monkeypatch.setenv('API_AUTH_TOKENS', json.dumps([{'token': 'test', 'actor': 'qa@example.test', 'role': role}]))
+    monkeypatch.setattr(router, 'get_dispatch_eligibility', lambda driver_id: EligibilityResult(
+        eligible=False, decision='UNCONFIGURED', blocking_item_types=[],
+        blocking_reasons=[EligibilityBlockingReason('REQUIREMENTS_UNCONFIGURED')]))
+    response = TestClient(app).get('/api/v1/drivers/1/eligibility', headers={'Authorization': 'Bearer test'})
+    assert response.status_code == expected
+    if expected == 200:
+        assert response.json() == {'eligible': False, 'decision': 'UNCONFIGURED', 'blocking_item_types': [],
+                                   'blocking_reasons': [{'code': 'REQUIREMENTS_UNCONFIGURED', 'item_type': None}]}
