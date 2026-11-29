@@ -47,3 +47,4 @@ class CreateEnrollmentResult:
 class ReplaceTruckResult:
     new_vehicle_history_id: int
     ended_vehicle_history_id: int | None
+    new_enrollment_version: int

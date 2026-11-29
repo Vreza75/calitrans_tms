@@ -2,17 +2,28 @@ from __future__ import annotations
 
 """Phase 10D-2 enrollment lifecycle commands. DRIVER_ENROLLMENT_MANAGE
 (manager/admin only) for create/end/replace-truck; DRIVER_OPERATIONAL_EDIT
-(dispatcher+) for the availability toggle only - this is the structural
-separation the approved permission matrix requires: a dispatcher-granted
-caller has no parameter, in any function here, capable of ending an
-enrollment or touching a truck record.
+(dispatcher+) for the availability toggle only.
 
-Known, deliberate gap (documented, not silently dropped): end_enrollment
-does not yet check for outstanding assignments before allowing
-termination, because driver_assignments does not exist in this
-subphase's schema (Phase 10D-4, not executed) - see
-docs/architecture/PHASE_10D_DRIVER_EQUIPMENT_PLAN.md Sec11.9. Add that
-check when 10D-4's migration lands, not before."""
+Codex findings #1/#2: create_enrollment (new or re-enrollment) never
+accepts an explicit driver_number - always nextval('driver_number_seq').
+Explicit historical numbering is reserved for the backfill script only.
+
+Codex finding #3: every expected_version/expected_*_unknown-adjacent
+concurrency token here is a required parameter, not optional.
+
+Codex finding #4: replace_truck increments driver_enrollments.version
+atomically (in the same transaction as the vehicle-history swap) and
+returns the new version, so a caller's next write has the correct token
+without a separate read.
+
+Codex finding #5: end_enrollment/set_driver_availability/replace_truck
+each keep drivers.status/drivers.truck_number (the legacy roster
+projection GET /drivers/active still reads) synchronized in the same
+transaction as the authoritative write.
+
+Known, deliberate gap (unchanged from the prior pass, still documented):
+end_enrollment does not check for outstanding assignments -
+driver_assignments does not exist until Phase 10D-4."""
 
 from sqlalchemy import text
 
@@ -29,14 +40,14 @@ def create_enrollment(
     *,
     actor: AuthenticatedActor,
     driver_id: int,
-    driver_number: int | None = None,
     started_at: str | None = None,
     started_at_unknown: bool = False,
 ) -> CreateEnrollmentResult:
     """New or re-enrollment - the DB's one-active-enrollment partial
-    unique index is the authoritative guard (translated to a clean
-    ConflictError here), not an application-level pre-check that could
-    race against a concurrent call."""
+    unique index is the authoritative guard. Re-activates the legacy
+    drivers.status to 'Active' (Codex finding #5) - a returning driver's
+    roster row must stop reading as Historical/Inactive the moment a new
+    enrollment actually exists."""
     require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
 
     if started_at is None and not started_at_unknown:
@@ -54,25 +65,22 @@ def create_enrollment(
                     insert into driver_enrollments
                         (driver_id, driver_number, started_at, started_at_unknown)
                     values
-                        (:driver_id, coalesce(:driver_number, nextval('driver_number_seq')),
-                         :started_at, :started_at_unknown)
+                        (:driver_id, nextval('driver_number_seq'), :started_at, :started_at_unknown)
                     returning id, driver_number
                     """
                 ),
                 {
                     "driver_id": driver_id,
-                    "driver_number": driver_number,
                     "started_at": started_at,
                     "started_at_unknown": started_at_unknown,
                 },
             ).one()
         except Exception as exc:  # noqa: BLE001
-            message = str(exc)
-            if "uq_driver_enrollments_one_active" in message:
+            if "uq_driver_enrollments_one_active" in str(exc):
                 raise ConflictError(f"Driver {driver_id} already has an active enrollment.") from exc
-            if "driver_enrollments_driver_number_key" in message:
-                raise ConflictError(f"Driver number {driver_number} is already in use.") from exc
             raise
+
+        conn.execute(text("update drivers set status = 'Active' where id = :id"), {"id": driver_id})
 
     return CreateEnrollmentResult(enrollment_id=enrollment_id, driver_number=assigned_number)
 
@@ -86,8 +94,8 @@ def end_enrollment(
     ended_at_unknown: bool = False,
 ) -> None:
     """Ends the enrollment AND its current vehicle-history row (if any)
-    in the same transaction - E-03: an Ended enrollment must never be
-    left pointing at a row that still reads as current."""
+    in the same transaction, and sets the legacy drivers.status to
+    'Historical' (Codex finding #5)."""
     require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
 
     if ended_at is None and not ended_at_unknown:
@@ -95,7 +103,7 @@ def end_enrollment(
 
     with db_client.transaction() as conn:
         row = conn.execute(
-            text("select version, status from driver_enrollments where id = :id for update"),
+            text("select driver_id, version, status from driver_enrollments where id = :id for update"),
             {"id": enrollment_id},
         ).first()
         if row is None:
@@ -128,12 +136,15 @@ def end_enrollment(
             {"id": enrollment_id, "ended_at": ended_at, "ended_at_unknown": ended_at_unknown},
         )
 
+        conn.execute(text("update drivers set status = 'Historical' where id = :id"), {"id": row.driver_id})
+
 
 def set_driver_availability(
     *, actor: AuthenticatedActor, enrollment_id: int, expected_version: int, availability: str
 ) -> None:
-    """Day-to-day Active/Inactive toggle - does not touch status/
-    driver_number/ended_at. Dispatcher-reachable."""
+    """Day-to-day Active/Inactive toggle - mirrors onto legacy
+    drivers.status (Codex finding #5), since that is still the column
+    GET /drivers/active filters on."""
     require_permission(actor, Permission.DRIVER_OPERATIONAL_EDIT)
 
     if availability not in _AVAILABILITY_VALUES:
@@ -141,7 +152,7 @@ def set_driver_availability(
 
     with db_client.transaction() as conn:
         row = conn.execute(
-            text("select version, status from driver_enrollments where id = :id for update"),
+            text("select driver_id, version, status from driver_enrollments where id = :id for update"),
             {"id": enrollment_id},
         ).first()
         if row is None:
@@ -154,6 +165,10 @@ def set_driver_availability(
         conn.execute(
             text("update driver_enrollments set availability = :availability, version = version + 1 where id = :id"),
             {"id": enrollment_id, "availability": availability},
+        )
+        conn.execute(
+            text("update drivers set status = :availability where id = :driver_id"),
+            {"availability": availability, "driver_id": row.driver_id},
         )
 
 
@@ -174,18 +189,16 @@ def replace_truck(
     last_inspection_on: str | None = None,
     inspection_result: str | None = None,
 ) -> ReplaceTruckResult:
-    """Ends the current vehicle-history row (if one exists - the first
-    truck for a brand-new enrollment has none) and starts a new one,
-    suitability_status always 'Pending Verification' - a replacement
-    truck never inherits the prior truck's verified status (E-05).
-    `expected_enrollment_version` guards against replacing a truck on an
-    enrollment that was concurrently ended - the enrollment row is locked
-    and its version checked, but not itself modified or incremented."""
+    """Ends the current vehicle-history row (if one exists) and starts a
+    new one, suitability_status always 'Pending Verification'. Codex
+    finding #4: increments driver_enrollments.version atomically and
+    returns it. Codex finding #5: mirrors truck_number onto legacy
+    drivers.truck_number in the same transaction."""
     require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
 
     with db_client.transaction() as conn:
         enrollment = conn.execute(
-            text("select version, status from driver_enrollments where id = :id for update"),
+            text("select driver_id, version, status from driver_enrollments where id = :id for update"),
             {"id": enrollment_id},
         ).first()
         if enrollment is None:
@@ -231,4 +244,16 @@ def replace_truck(
             },
         ).scalar_one()
 
-    return ReplaceTruckResult(new_vehicle_history_id=new_id, ended_vehicle_history_id=ended_id)
+        new_version = conn.execute(
+            text("update driver_enrollments set version = version + 1 where id = :id returning version"),
+            {"id": enrollment_id},
+        ).scalar_one()
+
+        conn.execute(
+            text("update drivers set truck_number = :truck_number where id = :driver_id"),
+            {"truck_number": truck_number, "driver_id": enrollment.driver_id},
+        )
+
+    return ReplaceTruckResult(
+        new_vehicle_history_id=new_id, ended_vehicle_history_id=ended_id, new_enrollment_version=new_version
+    )

@@ -545,14 +545,150 @@ export interface paths {
         };
         /**
          * List Active Drivers Endpoint
-         * @description Active roster drivers for the Dispatch Board's assignment dropdown
-         *     (Phase 10B). Same readers as GET /loads/search (READ_LOADS) - seeing
-         *     which drivers are available is part of load visibility, not a
-         *     separate capability.
+         * @description Unaffected by Phase 10D-2 beyond the additive driver_id field -
+         *     same shape, same authorization, same consumers (Dispatch Board).
          */
         get: operations["list_active_drivers_endpoint_api_v1_drivers_active_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/drivers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Drivers Endpoint */
+        get: operations["list_drivers_endpoint_api_v1_drivers_get"];
+        put?: never;
+        /** Create Driver Endpoint */
+        post: operations["create_driver_endpoint_api_v1_drivers_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/drivers/{driver_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Driver Endpoint */
+        get: operations["get_driver_endpoint_api_v1_drivers__driver_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/drivers/{driver_id}/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Driver Profile Endpoint */
+        patch: operations["update_driver_profile_endpoint_api_v1_drivers__driver_id__profile_patch"];
+        trace?: never;
+    };
+    "/api/v1/drivers/{driver_id}/contact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Driver Contact Endpoint */
+        patch: operations["update_driver_contact_endpoint_api_v1_drivers__driver_id__contact_patch"];
+        trace?: never;
+    };
+    "/api/v1/drivers/{driver_id}/enrollments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Enrollment History Endpoint */
+        get: operations["list_enrollment_history_endpoint_api_v1_drivers__driver_id__enrollments_get"];
+        put?: never;
+        /** Create Enrollment Endpoint */
+        post: operations["create_enrollment_endpoint_api_v1_drivers__driver_id__enrollments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/enrollments/{enrollment_id}/end": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** End Enrollment Endpoint */
+        post: operations["end_enrollment_endpoint_api_v1_enrollments__enrollment_id__end_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/enrollments/{enrollment_id}/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set Availability Endpoint */
+        post: operations["set_availability_endpoint_api_v1_enrollments__enrollment_id__availability_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/enrollments/{enrollment_id}/replace-truck": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Replace Truck Endpoint */
+        post: operations["replace_truck_endpoint_api_v1_enrollments__enrollment_id__replace_truck_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -812,6 +948,26 @@ export interface components {
             /** Total Messages */
             total_messages: number;
         };
+        /**
+         * CreateEnrollmentIn
+         * @description No driver_number field - see DriverCreateIn's docstring.
+         */
+        CreateEnrollmentIn: {
+            /** Started At */
+            started_at?: string | null;
+            /**
+             * Started At Unknown
+             * @default false
+             */
+            started_at_unknown: boolean;
+        };
+        /** CreateEnrollmentOut */
+        CreateEnrollmentOut: {
+            /** Enrollment Id */
+            enrollment_id: number;
+            /** Driver Number */
+            driver_number: number;
+        };
         /** CreateLoadIn */
         CreateLoadIn: {
             /** Approved Fields */
@@ -851,6 +1007,106 @@ export interface components {
              */
             status: string;
         };
+        /** DriverContactUpdateIn */
+        DriverContactUpdateIn: {
+            /** Expected Updated At */
+            expected_updated_at: string;
+            /** Phone */
+            phone?: string | null;
+            /** Email */
+            email?: string | null;
+        };
+        /**
+         * DriverCreateIn
+         * @description No driver_number field - Codex findings #1/#2: normal creation
+         *     always assigns via nextval('driver_number_seq'); explicit numbering
+         *     is reserved for the backfill script only, not this API.
+         */
+        DriverCreateIn: {
+            /** Driver Name */
+            driver_name: string;
+            /**
+             * Phone
+             * @default
+             */
+            phone: string;
+            /**
+             * Email
+             * @default
+             */
+            email: string;
+            /** Carrier Id */
+            carrier_id?: number | null;
+            /** Enrollment Started At */
+            enrollment_started_at?: string | null;
+            /**
+             * Enrollment Started At Unknown
+             * @default false
+             */
+            enrollment_started_at_unknown: boolean;
+            /** Truck Number */
+            truck_number?: string | null;
+            /** Vin */
+            vin?: string | null;
+            /** License Plate */
+            license_plate?: string | null;
+            /** Truck Year */
+            truck_year?: number | null;
+            /** Truck Make */
+            truck_make?: string | null;
+            /** Truck Weight */
+            truck_weight?: number | null;
+            /** Truck Value */
+            truck_value?: number | null;
+            /** Registration Number */
+            registration_number?: string | null;
+            /** Registration Expires On */
+            registration_expires_on?: string | null;
+            /** Last Inspection On */
+            last_inspection_on?: string | null;
+            /** Inspection Result */
+            inspection_result?: string | null;
+        };
+        /** DriverCreateOut */
+        DriverCreateOut: {
+            /** Driver Id */
+            driver_id: number;
+            /** Enrollment Id */
+            enrollment_id: number;
+            /** Driver Number */
+            driver_number: number;
+            /** Vehicle History Id */
+            vehicle_history_id: number | null;
+        };
+        /**
+         * DriverOperationalOut
+         * @description DRIVER_OPERATIONAL_VIEW shape - no DOB, no license number, no
+         *     vehicle registration/inspection detail, never motive_password.
+         */
+        DriverOperationalOut: {
+            /** Driver Id */
+            driver_id: number;
+            /** Driver Name */
+            driver_name: string;
+            /** Phone */
+            phone: string;
+            /** Email */
+            email: string;
+            /** Enrollment Id */
+            enrollment_id: number | null;
+            /** Driver Number */
+            driver_number: number | null;
+            /** Enrollment Status */
+            enrollment_status: string | null;
+            /** Availability */
+            availability: string | null;
+            /** Enrollment Version */
+            enrollment_version: number | null;
+            /** Vehicle Truck Number */
+            vehicle_truck_number: string | null;
+            /** Updated At */
+            updated_at: string | null;
+        };
         /** DriverOut */
         DriverOut: {
             /** Driver Name */
@@ -859,6 +1115,131 @@ export interface components {
             phone: string;
             /** Truck Number */
             truck_number: string;
+            /** Driver Id */
+            driver_id?: number | null;
+        };
+        /**
+         * DriverProfileUpdateIn
+         * @description expected_updated_at is required (Codex finding #3) - no default,
+         *     a caller cannot omit the concurrency token.
+         */
+        DriverProfileUpdateIn: {
+            /** Expected Updated At */
+            expected_updated_at: string;
+            /** Driver Name */
+            driver_name?: string | null;
+            /** Driver License */
+            driver_license?: string | null;
+            /** Dob */
+            dob?: string | null;
+            /** Dashcam Number */
+            dashcam_number?: string | null;
+            /** Connector Type */
+            connector_type?: string | null;
+            /** Motive Id */
+            motive_id?: string | null;
+            /** Carrier Id */
+            carrier_id?: number | null;
+        };
+        /**
+         * DriverSensitiveOut
+         * @description Superset - requires MASTER_DATA_EDIT (manager/admin). Deviation,
+         *     documented: the plan's DRIVER_COMPLIANCE_VIEW_SENSITIVE permission
+         *     does not exist yet (10D-3 scope) - MASTER_DATA_EDIT gates these
+         *     fields for now, same practical effect (manager/admin only).
+         */
+        DriverSensitiveOut: {
+            /** Driver Id */
+            driver_id: number;
+            /** Driver Name */
+            driver_name: string;
+            /** Phone */
+            phone: string;
+            /** Email */
+            email: string;
+            /** Enrollment Id */
+            enrollment_id: number | null;
+            /** Driver Number */
+            driver_number: number | null;
+            /** Enrollment Status */
+            enrollment_status: string | null;
+            /** Availability */
+            availability: string | null;
+            /** Enrollment Version */
+            enrollment_version: number | null;
+            /** Vehicle Truck Number */
+            vehicle_truck_number: string | null;
+            /** Updated At */
+            updated_at: string | null;
+            /** Carrier Id */
+            carrier_id: number | null;
+            /** Driver License */
+            driver_license: string | null;
+            /** Dob */
+            dob: string | null;
+            /** Dashcam Number */
+            dashcam_number: string | null;
+            /** Connector Type */
+            connector_type: string | null;
+            /** Motive Id */
+            motive_id: string | null;
+            /** Vehicle Vin */
+            vehicle_vin: string | null;
+            /** Vehicle License Plate */
+            vehicle_license_plate: string | null;
+            /** Vehicle Truck Year */
+            vehicle_truck_year: number | null;
+            /** Vehicle Truck Make */
+            vehicle_truck_make: string | null;
+            /** Vehicle Truck Weight */
+            vehicle_truck_weight: number | null;
+            /** Vehicle Truck Value */
+            vehicle_truck_value: number | null;
+            /** Vehicle Registration Number */
+            vehicle_registration_number: string | null;
+            /** Vehicle Registration Expires On */
+            vehicle_registration_expires_on: string | null;
+            /** Vehicle Last Inspection On */
+            vehicle_last_inspection_on: string | null;
+            /** Vehicle Inspection Result */
+            vehicle_inspection_result: string | null;
+            /** Vehicle Suitability Status */
+            vehicle_suitability_status: string | null;
+        };
+        /** EndEnrollmentIn */
+        EndEnrollmentIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Ended At */
+            ended_at?: string | null;
+            /**
+             * Ended At Unknown
+             * @default false
+             */
+            ended_at_unknown: boolean;
+        };
+        /** EnrollmentOut */
+        EnrollmentOut: {
+            /** Id */
+            id: number;
+            /** Driver Id */
+            driver_id: number;
+            /** Driver Number */
+            driver_number: number;
+            /** Started At */
+            started_at: string | null;
+            /** Started At Unknown */
+            started_at_unknown: boolean;
+            /** Ended At */
+            ended_at: string | null;
+            /** Ended At Unknown */
+            ended_at_unknown: boolean;
+            /** Status */
+            status: string;
+            /** Availability */
+            availability: string;
+            /** Version */
+            version: number;
         };
         /** FilterMetaOut */
         FilterMetaOut: {
@@ -1306,12 +1687,55 @@ export interface components {
             /** Count */
             count: number;
         };
+        /** ReplaceTruckIn */
+        ReplaceTruckIn: {
+            /** Expected Enrollment Version */
+            expected_enrollment_version: number;
+            /** Truck Number */
+            truck_number?: string | null;
+            /** Vin */
+            vin?: string | null;
+            /** License Plate */
+            license_plate?: string | null;
+            /** Truck Year */
+            truck_year?: number | null;
+            /** Truck Make */
+            truck_make?: string | null;
+            /** Truck Weight */
+            truck_weight?: number | null;
+            /** Truck Value */
+            truck_value?: number | null;
+            /** Registration Number */
+            registration_number?: string | null;
+            /** Registration Expires On */
+            registration_expires_on?: string | null;
+            /** Last Inspection On */
+            last_inspection_on?: string | null;
+            /** Inspection Result */
+            inspection_result?: string | null;
+        };
+        /** ReplaceTruckOut */
+        ReplaceTruckOut: {
+            /** New Vehicle History Id */
+            new_vehicle_history_id: number;
+            /** Ended Vehicle History Id */
+            ended_vehicle_history_id: number | null;
+            /** New Enrollment Version */
+            new_enrollment_version: number;
+        };
         /** SaveLoadNoteIn */
         SaveLoadNoteIn: {
             /** Note */
             note: string;
             /** Expected Updated At */
             expected_updated_at?: string | null;
+        };
+        /** SetAvailabilityIn */
+        SetAvailabilityIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Availability */
+            availability: string;
         };
         /** SortMetaOut */
         SortMetaOut: {
@@ -2684,6 +3108,370 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DriverOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_drivers_endpoint_api_v1_drivers_get: {
+        parameters: {
+            query?: {
+                search?: string;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DriverOperationalOut"][] | components["schemas"]["DriverSensitiveOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_driver_endpoint_api_v1_drivers_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DriverCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DriverCreateOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_driver_endpoint_api_v1_drivers__driver_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DriverOperationalOut"] | components["schemas"]["DriverSensitiveOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_driver_profile_endpoint_api_v1_drivers__driver_id__profile_patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DriverProfileUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_driver_contact_endpoint_api_v1_drivers__driver_id__contact_patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DriverContactUpdateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_enrollment_history_endpoint_api_v1_drivers__driver_id__enrollments_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollmentOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_enrollment_endpoint_api_v1_drivers__driver_id__enrollments_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateEnrollmentIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateEnrollmentOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    end_enrollment_endpoint_api_v1_enrollments__enrollment_id__end_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                enrollment_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EndEnrollmentIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_availability_endpoint_api_v1_enrollments__enrollment_id__availability_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                enrollment_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetAvailabilityIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    replace_truck_endpoint_api_v1_enrollments__enrollment_id__replace_truck_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                enrollment_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplaceTruckIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplaceTruckOut"];
                 };
             };
             /** @description Validation Error */

@@ -89,11 +89,14 @@ class DriverSensitiveOut(DriverOperationalOut):
 
 
 class DriverCreateIn(BaseModel):
+    """No driver_number field - Codex findings #1/#2: normal creation
+    always assigns via nextval('driver_number_seq'); explicit numbering
+    is reserved for the backfill script only, not this API."""
+
     driver_name: str
     phone: str = ""
     email: str = ""
     carrier_id: int | None = None
-    driver_number: int | None = None
     enrollment_started_at: str | None = None
     enrollment_started_at_unknown: bool = False
     truck_number: str | None = None
@@ -117,7 +120,10 @@ class DriverCreateOut(BaseModel):
 
 
 class DriverProfileUpdateIn(BaseModel):
-    expected_updated_at: str | None = None
+    """expected_updated_at is required (Codex finding #3) - no default,
+    a caller cannot omit the concurrency token."""
+
+    expected_updated_at: str
     driver_name: str | None = None
     driver_license: str | None = None
     dob: str | None = None
@@ -128,6 +134,6 @@ class DriverProfileUpdateIn(BaseModel):
 
 
 class DriverContactUpdateIn(BaseModel):
-    expected_updated_at: str | None = None
+    expected_updated_at: str
     phone: str | None = None
     email: str | None = None

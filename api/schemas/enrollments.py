@@ -46,7 +46,8 @@ class VehicleRecordOut(BaseModel):
 
 
 class CreateEnrollmentIn(BaseModel):
-    driver_number: int | None = None
+    """No driver_number field - see DriverCreateIn's docstring."""
+
     started_at: str | None = None
     started_at_unknown: bool = False
 
@@ -85,3 +86,4 @@ class ReplaceTruckIn(BaseModel):
 class ReplaceTruckOut(BaseModel):
     new_vehicle_history_id: int
     ended_vehicle_history_id: int | None
+    new_enrollment_version: int

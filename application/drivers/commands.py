@@ -2,19 +2,27 @@ from __future__ import annotations
 
 """Canonical driver (person) record commands - Phase 10D-2. Supersedes
 application/admin/commands.py::create_driver once admin_pages.py is
-repointed here (not done in this pass - see Task 3 of
-docs/architecture/PHASE_10D_DRIVER_EQUIPMENT_PLAN.md). create_driver is
-atomic with the driver's first enrollment (and optional initial vehicle
-record) in one transaction - a driver row can never exist with no
-enrollment at all, closing the gap the required safeguard "atomic
-driver/enrollment creation" names.
+repointed here (not done in this pass). create_driver is atomic with the
+driver's first enrollment (and optional initial vehicle record) in one
+transaction - a driver row can never exist with no enrollment at all.
 
-Two separate update commands, not one with **fields, per the approved
-write-allowlist design: update_driver_profile (MASTER_DATA_EDIT,
-manager/admin) covers the full record; update_driver_contact
-(DRIVER_OPERATIONAL_EDIT, dispatcher+) covers only phone/email. Neither
-function has a parameter for motive_password - it cannot be written
-through this module under any circumstance."""
+Codex findings #1/#2: normal creation never accepts an explicit
+driver_number - every number comes from nextval('driver_number_seq').
+Explicit historical numbering is reserved for the controlled backfill
+script (scripts/backfill_owner_operator_enrollments.py) only, which does
+its own forward-only sequence synchronization - that script's path is
+the sole exception, not something this module's public API offers.
+
+Codex finding #3: expected_updated_at is a required parameter on every
+mutation here, not an optional one a caller can omit to skip the
+concurrency check.
+
+Codex finding #5: drivers.status/drivers.truck_number (the legacy,
+still-read-by-GET /drivers/active roster projection) are kept
+synchronized, in the same transaction, with whatever the new
+driver_enrollments/driver_vehicle_history tables just became
+authoritative for - the new tables are authoritative; the legacy
+columns are a kept-in-sync projection, not a second source of truth."""
 
 from sqlalchemy import text
 
@@ -32,7 +40,6 @@ def create_driver(
     phone: str = "",
     email: str = "",
     carrier_id: int | None = None,
-    driver_number: int | None = None,
     enrollment_started_at: str | None = None,
     enrollment_started_at_unknown: bool = False,
     truck_number: str | None = None,
@@ -70,42 +77,34 @@ def create_driver(
     with db_client.transaction() as conn:
         driver_id = conn.execute(
             text(
-                "insert into drivers (driver_name, phone, email, carrier_id) "
-                "values (:driver_name, :phone, :email, :carrier_id) returning id"
+                "insert into drivers (driver_name, phone, email, carrier_id, truck_number) "
+                "values (:driver_name, :phone, :email, :carrier_id, :truck_number) returning id"
             ),
             {
                 "driver_name": driver_name,
                 "phone": phone.strip() or None,
                 "email": email.strip() or None,
                 "carrier_id": carrier_id,
+                "truck_number": truck_number,
             },
         ).scalar_one()
 
-        try:
-            enrollment_id = conn.execute(
-                text(
-                    """
-                    insert into driver_enrollments
-                        (driver_id, driver_number, started_at, started_at_unknown)
-                    values
-                        (:driver_id, coalesce(:driver_number, nextval('driver_number_seq')),
-                         :started_at, :started_at_unknown)
-                    returning id, driver_number
-                    """
-                ),
-                {
-                    "driver_id": driver_id,
-                    "driver_number": driver_number,
-                    "started_at": enrollment_started_at,
-                    "started_at_unknown": enrollment_started_at_unknown,
-                },
-            ).one()
-        except Exception as exc:  # noqa: BLE001 - translated to a clean application error
-            if "driver_enrollments_driver_number_key" in str(exc):
-                raise ConflictError(f"Driver number {driver_number} is already in use.") from exc
-            raise
-
-        enrollment_id, assigned_number = enrollment_id
+        enrollment_id, assigned_number = conn.execute(
+            text(
+                """
+                insert into driver_enrollments
+                    (driver_id, driver_number, started_at, started_at_unknown)
+                values
+                    (:driver_id, nextval('driver_number_seq'), :started_at, :started_at_unknown)
+                returning id, driver_number
+                """
+            ),
+            {
+                "driver_id": driver_id,
+                "started_at": enrollment_started_at,
+                "started_at_unknown": enrollment_started_at_unknown,
+            },
+        ).one()
 
         vehicle_history_id = None
         if has_vehicle_fields:
@@ -151,7 +150,7 @@ def update_driver_profile(
     *,
     actor: AuthenticatedActor,
     driver_id: int,
-    expected_updated_at: str | None = None,
+    expected_updated_at: str,
     driver_name: str | None = None,
     driver_license: str | None = None,
     dob: str | None = None,
@@ -161,9 +160,7 @@ def update_driver_profile(
     carrier_id: int | None = None,
 ) -> None:
     """Full-profile edit - manager/admin only. Explicit allowlist: these
-    are the only columns this function can write; status/truck/enrollment
-    fields are not parameters here at all (they live on driver_enrollments/
-    driver_vehicle_history, gated by DRIVER_ENROLLMENT_MANAGE instead)."""
+    are the only columns this function can write."""
     require_permission(actor, Permission.MASTER_DATA_EDIT)
     _update_driver_columns(
         driver_id=driver_id,
@@ -184,12 +181,11 @@ def update_driver_contact(
     *,
     actor: AuthenticatedActor,
     driver_id: int,
-    expected_updated_at: str | None = None,
+    expected_updated_at: str,
     phone: str | None = None,
     email: str | None = None,
 ) -> None:
-    """Contact-only edit - dispatcher-reachable (approved capability
-    expansion, docs/architecture/BUSINESS_REQUIREMENTS.md Sec12.6)."""
+    """Contact-only edit - dispatcher-reachable."""
     require_permission(actor, Permission.DRIVER_OPERATIONAL_EDIT)
     _update_driver_columns(
         driver_id=driver_id,
@@ -201,7 +197,7 @@ def update_driver_contact(
     )
 
 
-def _update_driver_columns(*, driver_id: int, expected_updated_at: str | None, fields: dict) -> None:
+def _update_driver_columns(*, driver_id: int, expected_updated_at: str, fields: dict) -> None:
     fields = {k: v for k, v in fields.items() if v is not None}
     if not fields:
         return
@@ -213,7 +209,7 @@ def _update_driver_columns(*, driver_id: int, expected_updated_at: str | None, f
         ).first()
         if row is None:
             raise NotFoundError(f"Driver {driver_id} not found.")
-        if expected_updated_at is not None and str(row[0]) != str(expected_updated_at):
+        if str(row[0]) != str(expected_updated_at):
             raise ConflictError("This driver record was changed by someone else. Refresh and try again.")
 
         set_clause = ", ".join(f"{col} = :{col}" for col in fields)
