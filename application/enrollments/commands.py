@@ -29,6 +29,8 @@ from sqlalchemy import text
 
 import db_client
 from application.auth.models import AuthenticatedActor
+from application.assignments.flags import assert_owner_operator_writable
+from application.assignments.events import emit_change
 from application.auth.permissions import Permission, require_permission
 from application.enrollments.models import CreateEnrollmentResult, ReplaceTruckResult
 from application.exceptions import ConflictError, NotFoundError, ValidationError
@@ -50,6 +52,7 @@ def create_enrollment(
     roster row must stop reading as Historical/Inactive the moment a new
     enrollment actually exists."""
     require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
+    assert_owner_operator_writable()
 
     if started_at is None and not started_at_unknown:
         raise ValidationError("started_at is required unless started_at_unknown is True.")
@@ -83,6 +86,8 @@ def create_enrollment(
             raise
 
         sync_roster_projection(conn, driver_id)
+        emit_change(conn, "enrollment.status_changed", "driver_enrollment", enrollment_id,
+                    enrollment_id=enrollment_id, driver_id=driver_id, status="Active")
 
     return CreateEnrollmentResult(enrollment_id=enrollment_id, driver_number=assigned_number)
 
@@ -109,6 +114,7 @@ def end_enrollment(
     application/assignments/commands.py's module docstring for the
     shared lock order both sides respect."""
     require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
+    assert_owner_operator_writable()
 
     if ended_at is None and not ended_at_unknown:
         raise ValidationError("ended_at is required unless ended_at_unknown is True.")
@@ -163,6 +169,9 @@ def end_enrollment(
         )
 
         sync_roster_projection(conn, row.driver_id)
+        emit_change(conn, "enrollment.status_changed", "driver_enrollment", enrollment_id,
+                    enrollment_id=enrollment_id, driver_id=row.driver_id, status="Ended")
+        emit_change(conn, "driver.eligibility_changed", "driver", row.driver_id, driver_id=row.driver_id)
 
 
 def set_driver_availability(
@@ -172,6 +181,7 @@ def set_driver_availability(
     drivers.status (Codex finding #5), since that is still the column
     GET /drivers/active filters on."""
     require_permission(actor, Permission.DRIVER_OPERATIONAL_EDIT)
+    assert_owner_operator_writable()
 
     if availability not in _AVAILABILITY_VALUES:
         raise ValidationError(f"availability must be one of {sorted(_AVAILABILITY_VALUES)}.")
@@ -193,6 +203,9 @@ def set_driver_availability(
             {"id": enrollment_id, "availability": availability},
         )
         sync_roster_projection(conn, row.driver_id)
+        emit_change(conn, "driver.availability_changed", "driver", row.driver_id,
+                    driver_id=row.driver_id, status=availability)
+        emit_change(conn, "driver.eligibility_changed", "driver", row.driver_id, driver_id=row.driver_id)
 
 
 def replace_truck(
@@ -218,6 +231,7 @@ def replace_truck(
     returns it. Codex finding #5: mirrors truck_number onto legacy
     drivers.truck_number in the same transaction."""
     require_permission(actor, Permission.DRIVER_ENROLLMENT_MANAGE)
+    assert_owner_operator_writable()
 
     with db_client.transaction() as conn:
         enrollment = conn.execute(
@@ -273,6 +287,7 @@ def replace_truck(
         ).scalar_one()
 
         sync_roster_projection(conn, enrollment.driver_id)
+        emit_change(conn, "driver.eligibility_changed", "driver", enrollment.driver_id, driver_id=enrollment.driver_id)
 
     return ReplaceTruckResult(
         new_vehicle_history_id=new_id, ended_vehicle_history_id=ended_id, new_enrollment_version=new_version

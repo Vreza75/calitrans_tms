@@ -48,3 +48,9 @@ def owner_operator_maintenance_mode() -> bool:
     'system in maintenance' error; reads are unaffected. Independent of
     the other two flags - freezes the domain rather than reverting it."""
     return _truthy(get_secret("OWNER_OPERATOR_MAINTENANCE_MODE", "false"))
+
+
+def assert_owner_operator_writable() -> None:
+    from application.exceptions import CommandFailedError
+    if owner_operator_maintenance_mode():
+        raise CommandFailedError("The owner-operator domain is in maintenance mode.")

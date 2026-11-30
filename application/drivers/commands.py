@@ -28,6 +28,8 @@ from sqlalchemy import text
 
 import db_client
 from application.auth.models import AuthenticatedActor
+from application.assignments.flags import assert_owner_operator_writable
+from application.assignments.events import emit_change
 from application.auth.permissions import Permission, require_permission
 from application.drivers.models import CreateDriverResult
 from application.exceptions import ConflictError, NotFoundError, ValidationError
@@ -56,6 +58,7 @@ def create_driver(
     inspection_result: str | None = None,
 ) -> CreateDriverResult:
     require_permission(actor, Permission.MASTER_DATA_EDIT)
+    assert_owner_operator_writable()
 
     driver_name = driver_name.strip()
     if not driver_name:
@@ -141,6 +144,8 @@ def create_driver(
             ).scalar_one()
 
         sync_roster_projection(conn, driver_id)
+        emit_change(conn, "enrollment.status_changed", "driver_enrollment", enrollment_id,
+                    enrollment_id=enrollment_id, driver_id=driver_id, status="Active")
 
     return CreateDriverResult(
         driver_id=driver_id,
@@ -166,6 +171,7 @@ def update_driver_profile(
     """Full-profile edit - manager/admin only. Explicit allowlist: these
     are the only columns this function can write."""
     require_permission(actor, Permission.MASTER_DATA_EDIT)
+    assert_owner_operator_writable()
     _update_driver_columns(
         driver_id=driver_id,
         expected_updated_at=expected_updated_at,
@@ -191,6 +197,7 @@ def update_driver_contact(
 ) -> None:
     """Contact-only edit - dispatcher-reachable."""
     require_permission(actor, Permission.DRIVER_OPERATIONAL_EDIT)
+    assert_owner_operator_writable()
     _update_driver_columns(
         driver_id=driver_id,
         expected_updated_at=expected_updated_at,

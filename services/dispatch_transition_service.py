@@ -247,13 +247,36 @@ def apply_transition(
                 "closeout_stage": closeout_stage,
             }
 
+        from application.assignments import flags as _owner_operator_flags
+        safeguards_enabled = _owner_operator_flags.owner_operator_features_enabled()
+        changes_assignment = ((driver is not None and driver.strip() != existing_driver)
+                              or (truck is not None and truck.strip() != existing_truck))
+        if safeguards_enabled and changes_assignment and driver_id is None:
+            from application.exceptions import ValidationError
+            raise ValidationError("driver_id and an explicit planned window are required for assignment.")
+
         if driver_id is not None or actor is not None:
             if driver_id is None or actor is None:
                 raise ValueError("driver_id and actor must both be supplied together, or neither.")
-            from application.assignments import flags as _owner_operator_flags
-
-            if _owner_operator_flags.owner_operator_features_enabled():
+            if safeguards_enabled:
                 from application.assignments.commands import create_assignment
+                from application.exceptions import ValidationError
+
+                identity = conn.execute(text("""
+                    select d.driver_name, v.truck_number
+                    from driver_enrollments e join drivers d on d.id=e.driver_id
+                    join driver_vehicle_history v on v.enrollment_id=e.id
+                        and v.ended_at is null and not v.ended_at_unknown
+                    where e.driver_id=:driver_id and e.status='Active'
+                    for update of e
+                """), {"driver_id": driver_id}).first()
+                if identity is None or not identity.truck_number:
+                    raise ValidationError("Driver must have an active enrollment and current truck.")
+                if driver is not None and driver.strip() != (identity.driver_name or '').strip():
+                    raise ValidationError("Driver name does not match the selected driver.")
+                if truck is not None and truck.strip() != identity.truck_number.strip():
+                    raise ValidationError("Truck does not match the selected driver's current truck.")
+                driver, truck = identity.driver_name, identity.truck_number
 
                 create_assignment(
                     actor=actor,
@@ -264,6 +287,20 @@ def apply_transition(
                     appointment_at=appointment_at,
                     conn=conn,
                 )
+
+        if (safeguards_enabled and _owner_operator_flags.owner_operator_eligibility_enforced()
+                and new_status is not None and new_status != current_status
+                and new_status in ("Ready to Dispatch", "En Route to Pickup")):
+            from application.compliance.queries import get_dispatch_eligibility
+            from application.exceptions import ValidationError
+            selected = conn.execute(text("""
+                select e.id, e.driver_id from driver_assignments a
+                join driver_enrollments e on e.id=a.enrollment_id
+                where a.load_id=:load_id and a.status='Accepted' and e.status='Active'
+                for update of e
+            """), {"load_id": load_id}).first()
+            if selected is None or not get_dispatch_eligibility(selected.driver_id, conn=conn).eligible:
+                raise ValidationError("An accepted and eligible driver assignment is required for dispatch release.")
 
         assignment_updates = {}
         if driver and driver.strip() and driver.strip() != existing_driver:

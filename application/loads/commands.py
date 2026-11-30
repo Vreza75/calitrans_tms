@@ -362,6 +362,13 @@ def update_load_fields(
     command adds the permission check in front of it, nothing else."""
     require_permission(actor, Permission.LOAD_EDIT)
 
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled() and any(
+        key.strip().lower().replace(" ", "_") in {"driver_name", "truck_assigned", "chassis", "status"}
+        for key in updates
+    ):
+        raise ValidationError("Dispatch assignment and status fields require the guarded workflow.")
+
     if not updates:
         raise ValidationError("No fields supplied to update.")
 
@@ -413,6 +420,10 @@ def mark_load_ready_to_dispatch(
     db_client.DispatchDatabaseClient.update_row_fields)."""
     require_permission(actor, Permission.LOAD_READY_TO_DISPATCH)
     require_permission(actor, Permission.DRIVER_MESSAGE_SEND)
+
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled():
+        raise ValidationError("Use the guarded dispatch assignment workflow while owner-operator safeguards are enabled.")
 
     from services.driver_sms_service import format_phone_e164
 

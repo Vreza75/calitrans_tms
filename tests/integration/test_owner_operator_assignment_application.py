@@ -106,6 +106,71 @@ def _make_load(qa_db, load_id: int, *, status: str = "Ready to Dispatch", bookin
     return load_id
 
 
+def test_guarded_dispatch_http_identity_release_and_cancel(qa_db, monkeypatch):
+    from fastapi.testclient import TestClient
+    from api.main import app
+    from application.compliance.commands import verify_vehicle_suitability
+    from application.assignments.queries import list_assignments_for_load
+    import db_client
+
+    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    d = _make_eligible_driver(qa_db, truck_number="QA-TRUCK")
+    _make_load(qa_db, 500)
+    client = TestClient(app)
+    url = '/api/v1/loads/500/assign-driver'
+    base = {'driver': 'Synthetic Assignment Driver', 'truck': 'QA-TRUCK', 'expected_driver': '', 'expected_truck': ''}
+    assert client.post(url, json=base).status_code == 422
+    assert list_assignments_for_load(500) == []
+    window = {'driver_id': d.driver_id, 'planned_starts_at': '2098-01-01T08:00:00Z',
+              'planned_ends_at': '2098-01-01T09:00:00Z'}
+    assert client.post(url, json={**base, **window, 'driver': 'Wrong Driver'}).status_code == 422
+    assert client.post(url, json={**base, **window, 'truck': 'WRONG'}).status_code == 422
+    assert client.post(url, json={**base, **window}).status_code == 200
+    a = list_assignments_for_load(500)[0]
+    assert client.post(f'/api/v1/assignments/{a.id}/accept', json={'expected_version': 1}).status_code == 200
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision='Rejected')
+    assert client.post('/api/v1/loads/500/transition', json={'new_status': 'En Route to Pickup'}).status_code == 422
+    assert client.post(f'/api/v1/assignments/{a.id}/cancel', json={'expected_version': 2}).status_code == 200
+    with db_client.get_engine(qa_db).connect() as conn:
+        load = conn.execute(text('select driver_name, truck_assigned from loads where id=500')).one()
+        assert not load.driver_name and not load.truck_assigned
+
+
+def test_maintenance_blocks_driver_and_enrollment_mutations(qa_db, monkeypatch):
+    from fastapi.testclient import TestClient
+    from api.main import app
+    d = _make_eligible_driver(qa_db)
+    monkeypatch.setenv('API_AUTH_DEV_MODE', 'true')
+    monkeypatch.setenv('OWNER_OPERATOR_MAINTENANCE_MODE', 'true')
+    client = TestClient(app)
+    assert client.post('/api/v1/drivers', json={'driver_name': 'QA', 'enrollment_started_at_unknown': True}).status_code != 200
+    assert client.post(f'/api/v1/enrollments/{d.enrollment_id}/availability',
+                       json={'availability': 'Inactive', 'expected_version': 1}).status_code != 200
+
+
+def test_assignment_event_reaches_configured_publisher_channel(qa_db, monkeypatch):
+    import db_client
+    from application.assignments.commands import create_assignment
+    from services import realtime_publisher
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 501)
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text('delete from domain_events'))
+    sent = []
+    class Publisher:
+        def broadcast(self, *, channel, event_type, payload):
+            sent.append((channel, event_type, payload))
+            return True, ''
+    monkeypatch.setattr(realtime_publisher, 'get_publisher', lambda: Publisher())
+    create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=501,
+                      planned_starts_at='2098-01-02T08:00:00Z', planned_ends_at='2098-01-02T09:00:00Z')
+    outcome = realtime_publisher.process_one()
+    assert outcome['outcome'] == 'published'
+    assert sent[0][0:2] == ('loads', 'assignment.status_changed')
+    assert sent[0][2]['metadata']['load_id'] == 501
+
+
 def test_create_assignment_requires_explicit_window_no_all_day_default(qa_db):
     from application.assignments.commands import create_assignment
     from application.exceptions import ValidationError

@@ -52,6 +52,14 @@ def apply_legacy_status_update(
     path, a real behavior change this phase does not take on."""
     require_permission(actor, Permission.DISPATCH_TRANSITION)
 
+    from application.assignments.flags import owner_operator_features_enabled
+    from application.exceptions import ValidationError
+    if owner_operator_features_enabled() and any(
+        key.strip().lower().replace(" ", "_") in {"driver_name", "truck_assigned", "chassis", "status"}
+        for key in updates
+    ):
+        raise ValidationError("Legacy dispatch writes are disabled while owner-operator safeguards are enabled.")
+
     if not updates:
         return
 

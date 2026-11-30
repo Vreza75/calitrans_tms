@@ -27,6 +27,8 @@ from sqlalchemy import text
 
 import db_client
 from application.auth.models import AuthenticatedActor
+from application.assignments.flags import assert_owner_operator_writable
+from application.assignments.events import emit_change
 from application.auth.permissions import Permission, require_permission
 from application.compliance.models import (
     AlertSweepResult,
@@ -84,6 +86,7 @@ def upsert_compliance_item(
     unique index lets exactly one commit - the loser's IntegrityError is
     translated to a ConflictError here, not a raw database error."""
     require_permission(actor, Permission.DRIVER_COMPLIANCE_VERIFY)
+    assert_owner_operator_writable()
 
     if issued_on is not None and expires_on is not None and str(expires_on) < str(issued_on):
         raise ValidationError("expires_on cannot be before issued_on.")
@@ -128,6 +131,7 @@ def upsert_compliance_item(
                 raise ValidationError(f"Unrecognized item_type {item_type!r}.") from exc
             raise
 
+        emit_change(conn, "driver.eligibility_changed", "driver", driver_id, driver_id=driver_id)
     return UpsertComplianceItemResult(item_id=new_id, supersedes_item_id=supersedes_item_id)
 
 
@@ -139,13 +143,14 @@ def verify_compliance_item(
     current cycle is ever actionable; a renewal already created a fresh
     Pending Verification row to act on instead."""
     require_permission(actor, Permission.DRIVER_COMPLIANCE_VERIFY)
+    assert_owner_operator_writable()
 
     if decision not in _VERIFY_DECISIONS:
         raise ValidationError(f"decision must be one of {sorted(_VERIFY_DECISIONS)}.")
 
     with db_client.transaction() as conn:
         row = conn.execute(
-            text("select version, is_current from driver_compliance_items where id = :id for update"),
+            text("select driver_id, version, is_current from driver_compliance_items where id = :id for update"),
             {"id": item_id},
         ).first()
         if row is None:
@@ -168,6 +173,7 @@ def verify_compliance_item(
             {"id": item_id, "decision": decision, "verified_by": resolved_by},
         ).scalar_one()
 
+        emit_change(conn, "driver.eligibility_changed", "driver", row.driver_id, driver_id=row.driver_id)
     return VerifyComplianceItemResult(item_id=item_id, new_version=new_version)
 
 
@@ -184,6 +190,7 @@ def verify_vehicle_suitability(
     application/enrollments/commands.py::replace_truck's "end the
     current row" update on the same row, so the two cannot race."""
     require_permission(actor, Permission.DRIVER_COMPLIANCE_VERIFY)
+    assert_owner_operator_writable()
 
     if decision not in _VERIFY_DECISIONS:
         raise ValidationError(f"decision must be one of {sorted(_VERIFY_DECISIONS)}.")
@@ -191,7 +198,7 @@ def verify_vehicle_suitability(
     with db_client.transaction() as conn:
         row = conn.execute(
             text(
-                "select version, ended_at, ended_at_unknown from driver_vehicle_history "
+                "select enrollment_id, version, ended_at, ended_at_unknown from driver_vehicle_history "
                 "where id = :id for update"
             ),
             {"id": vehicle_history_id},
@@ -217,6 +224,8 @@ def verify_vehicle_suitability(
             {"id": vehicle_history_id, "decision": decision, "verified_by": resolved_by},
         ).scalar_one()
 
+        driver_id = conn.execute(text("select driver_id from driver_enrollments where id=:id"), {"id": row.enrollment_id}).scalar_one()
+        emit_change(conn, "driver.eligibility_changed", "driver", driver_id, driver_id=driver_id)
     return VerifySuitabilityResult(vehicle_history_id=vehicle_history_id, new_version=new_version)
 
 
@@ -232,6 +241,7 @@ def set_item_type_mandatory(
     tiny, rarely-edited reference table) - a stale read is rejected the
     same as every other edit in this phase, not silently overwritten."""
     require_permission(actor, Permission.DRIVER_COMPLIANCE_VERIFY)
+    assert_owner_operator_writable()
 
     with db_client.transaction() as conn:
         row = conn.execute(
@@ -247,6 +257,7 @@ def set_item_type_mandatory(
             text("update compliance_item_types set is_mandatory_for_dispatch = :value where item_type = :item_type"),
             {"item_type": item_type, "value": is_mandatory},
         )
+        emit_change(conn, "driver.eligibility_changed", "driver", "all")
 
 
 def run_compliance_alert_sweep() -> AlertSweepResult:
@@ -263,6 +274,7 @@ def run_compliance_alert_sweep() -> AlertSweepResult:
     thresholds again, even though the prior cycle already triggered
     them - the uniqueness is keyed on the item's own id, not the
     (driver_id, item_type) pair."""
+    assert_owner_operator_writable()
     created = 0
     with db_client.transaction() as conn:
         for threshold in _ALERT_THRESHOLDS_DAYS:

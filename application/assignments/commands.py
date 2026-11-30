@@ -50,8 +50,7 @@ _OUTSTANDING_STATUSES = ("Proposed", "Accepted")
 
 
 def _assert_not_in_maintenance() -> None:
-    if flags.owner_operator_maintenance_mode():
-        raise CommandFailedError("The owner-operator assignment domain is in maintenance mode.")
+    flags.assert_owner_operator_writable()
 
 
 def log_assignment_rejection(
@@ -172,6 +171,9 @@ def create_assignment(
             raise ConflictError(reason) from exc
         raise
 
+    _emit_assignment_status_changed(conn, assignment_id=row.id, load_id=load_id,
+                                    enrollment_id=enrollment.id, status=row.status)
+
     return CreateAssignmentResult(assignment_id=row.id, enrollment_id=enrollment.id, status=row.status, version=row.version)
 
 
@@ -244,6 +246,10 @@ def _simple_transition(
     _assert_not_in_maintenance()
 
     with db_client.transaction() as conn:
+        peek = conn.execute(text("select load_id from driver_assignments where id = :id"), {"id": assignment_id}).first()
+        if peek is None:
+            raise NotFoundError(f"Assignment {assignment_id} not found.")
+        conn.execute(text("select id from loads where id=:id for update"), {"id": peek.load_id})
         row = conn.execute(
             text("select enrollment_id, status, version from driver_assignments where id = :id for update"),
             {"id": assignment_id},
@@ -265,6 +271,11 @@ def _simple_transition(
             ),
             {**params, "status": to_status},
         ).scalar_one()
+        if to_status in ("Declined", "Cancelled"):
+            from services.dispatch_transition_service import _update_load, _emit_load_assignment_changed_event
+            updates = {"Driver Name": "", "Truck Assigned": ""}
+            _update_load(peek.load_id, updates, conn=conn, actor_display_name=actor.actor)
+            _emit_load_assignment_changed_event(peek.load_id, updates, conn=conn, actor=actor.actor)
         _emit_assignment_status_changed(conn, assignment_id=assignment_id, load_id=None, enrollment_id=row.enrollment_id, status=to_status)
 
     return AssignmentTransitionResult(assignment_id=assignment_id, status=to_status, version=new_version, changed=True)
@@ -304,6 +315,7 @@ def complete_assignment_for_load(*, conn: Connection, load_id: int, actor_displa
     forcing - see apply_transition's own integration point. Returns the
     completed assignment's id, or None if there was nothing to complete
     (no outstanding/accepted assignment for this load)."""
+    _assert_not_in_maintenance()
     row = conn.execute(
         text(
             "select id, enrollment_id, status from driver_assignments "
