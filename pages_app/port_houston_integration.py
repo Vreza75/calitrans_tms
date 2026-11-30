@@ -317,6 +317,8 @@ def _apply_port_houston_updates(load_id: int, updates: dict, action_type: str, p
 
 
 def _update_load_columns_if_present(load_id: int, updates: dict) -> list[str]:
+    from db_client import _reject_unguarded_dispatch_write
+    _reject_unguarded_dispatch_write(updates or {})
     existing_columns = _existing_load_columns()
     safe_updates = {
         column: value

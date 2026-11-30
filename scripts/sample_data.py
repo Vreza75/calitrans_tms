@@ -254,6 +254,9 @@ def _upsert_named(conn: Connection, *, table: str, key_column: str, key_value: s
 
 
 def seed(engine: Engine, dataset: str) -> Summary:
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled():
+        raise SafetyError("Sample seeding creates legacy assignments and is disabled while owner-operator safeguards are enabled.")
     tag = marker(dataset)
     summary = Summary()
     tables = _tables(engine)

@@ -396,6 +396,12 @@ def test_cleanup_wildcard_dataset_id_cannot_broaden_matching(sqlite_engine):
     assert sample_data.list_dataset(sqlite_engine, "baseline-01") == FULL_DATASET_COUNTS
 
 
+def test_seed_rejects_legacy_assignments_when_owner_operator_enabled(monkeypatch):
+    monkeypatch.setenv("OWNER_OPERATOR_FEATURES_ENABLED", "true")
+    with pytest.raises(sample_data.SafetyError, match="legacy assignments"):
+        sample_data.seed(None, "baseline-01")
+
+
 def test_cleanup_is_scoped_across_every_seeded_table(sqlite_engine):
     sample_data.seed(sqlite_engine, "baseline-01")
     sample_data.seed(sqlite_engine, "alternate-01")

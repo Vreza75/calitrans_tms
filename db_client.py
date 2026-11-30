@@ -48,6 +48,21 @@ DB_TO_APP_COLUMNS = {value: key for key, value in SM_TO_DB_COLUMNS.items()}
 
 LOAD_INSERT_COLUMNS = list(SM_TO_DB_COLUMNS.values())
 
+# Only the canonical dispatch service supplies this internal capability when
+# writing a projection already validated under its transaction locks.
+_CANONICAL_DISPATCH_WRITE = object()
+
+
+def _reject_unguarded_dispatch_write(updates: dict[str, Any]) -> None:
+    from application.assignments.flags import owner_operator_features_enabled
+    if not owner_operator_features_enabled():
+        return
+    from application.exceptions import ValidationError
+    from services.dispatch_stages import SHARED_STAGES
+    if ({"driver_name", "truck_assigned"} & updates.keys()
+            or str(updates.get("status") or "").strip().casefold() in {stage.casefold() for stage in SHARED_STAGES}):
+        raise ValidationError("Dispatch assignment and operational status require the guarded workflow.")
+
 
 # Fields the Order Detail Editor is allowed to update.
 # This protects system columns like id, created_at, updated_at.
@@ -707,6 +722,8 @@ class DispatchDatabaseClient:
         if not db_data.get("booking_number"):
             raise ValueError("Booking Number is required before creating a load.")
 
+        _reject_unguarded_dispatch_write({k: v for k, v in db_data.items() if v is not None})
+
         columns = [col for col, val in db_data.items() if val is not None]
         placeholders = [f":{col}" for col in columns]
         insert_params = {col: db_data[col] for col in columns}
@@ -785,6 +802,7 @@ class DispatchDatabaseClient:
         conn: Connection | None = None,
         created_by: str = "streamlit",
         expected_updated_at: Any = None,
+        _dispatch_write_token: object | None = None,
     ) -> None:
         """Update editable columns on one loads row.
 
@@ -845,6 +863,8 @@ class DispatchDatabaseClient:
             # must also freeze their load-assignment projections.
             from application.assignments.flags import assert_owner_operator_writable
             assert_owner_operator_writable()
+        if _dispatch_write_token is not _CANONICAL_DISPATCH_WRITE:
+            _reject_unguarded_dispatch_write(db_updates)
         needs_current_row = bool(assignment_columns_touched) or "status" in db_updates
 
         current_row_sql = text("select status, driver_name, truck_assigned from loads where id = :id")

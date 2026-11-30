@@ -123,6 +123,9 @@ def test_guarded_dispatch_http_identity_release_and_cancel(qa_db, monkeypatch):
     assert list_assignments_for_load(500) == []
     window = {'driver_id': d.driver_id, 'planned_starts_at': '2098-01-01T08:00:00Z',
               'planned_ends_at': '2098-01-01T09:00:00Z'}
+    assert client.post(url, json={**base, 'driver_id': d.driver_id}).status_code == 422
+    assert client.post(url, json={**base, 'planned_starts_at': window['planned_starts_at'],
+                                  'planned_ends_at': window['planned_ends_at']}).status_code == 422
     assert client.post(url, json={**base, **window, 'driver': 'Wrong Driver'}).status_code == 422
     assert client.post(url, json={**base, **window, 'truck': 'WRONG'}).status_code == 422
     assert client.post(url, json={**base, **window}).status_code == 200
@@ -134,6 +137,192 @@ def test_guarded_dispatch_http_identity_release_and_cancel(qa_db, monkeypatch):
     with db_client.get_engine(qa_db).connect() as conn:
         load = conn.execute(text('select driver_name, truck_assigned from loads where id=500')).one()
         assert not load.driver_name and not load.truck_assigned
+
+
+def test_legacy_and_dynamic_writers_cannot_bypass_enabled_dispatch(qa_db):
+    import db_client
+    from application.auth.models import AuthenticatedActor, Role
+    from application.dispatch.commands import apply_legacy_status_update
+    from application.loads.commands import update_load_fields
+    from application.port_houston.commands import apply_port_houston_extra_columns
+    from application.exceptions import ValidationError
+
+    _make_load(qa_db, 510, status="New")
+    actor = AuthenticatedActor(actor="manager", role=Role.MANAGER)
+    attempts = [
+        lambda: db_client.DispatchDatabaseClient().update_row_fields(510, {"Driver Name": "Other", "Truck Assigned": "X"}),
+        lambda: db_client.DispatchDatabaseClient().update_row_fields(510, {"Status": "Ready to Dispatch"}),
+        lambda: db_client.DispatchDatabaseClient().add_row({"Booking Number": "BYPASS", "Driver Name": "Other"}),
+        lambda: apply_legacy_status_update(actor=actor, load_id=510, updates={"Driver Name": "Other"}),
+        lambda: update_load_fields(actor=actor, load_id=510, updates={"truck_assigned": "X"}),
+        lambda: apply_port_houston_extra_columns(actor=actor, load_id=510, updates={"truck_assigned": "X"}),
+    ]
+    for attempt in attempts:
+        with pytest.raises(ValidationError):
+            attempt()
+    with db_client.get_engine(qa_db).connect() as conn:
+        row = conn.execute(text("select status, driver_name, truck_assigned from loads where id=510")).one()
+        assert row.status == "New" and not row.driver_name and not row.truck_assigned
+        assert conn.execute(text("select count(*) from loads where booking_number='BYPASS'")).scalar_one() == 0
+
+
+def test_duplicate_names_resolve_by_driver_id_in_http(qa_db, monkeypatch):
+    import db_client
+    from api.main import app
+    from fastapi.testclient import TestClient
+    from application.compliance.commands import verify_vehicle_suitability
+    from application.drivers.commands import create_driver
+
+    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    first = _make_eligible_driver(qa_db, truck_number="DUP-A")
+    second = create_driver(actor=_manager(), driver_name="Synthetic Assignment Driver", enrollment_started_at_unknown=True, truck_number="DUP-B")
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=second.vehicle_history_id, expected_version=1, decision="Verified")
+    client = TestClient(app)
+    _make_load(qa_db, 515)
+    mismatched = client.post("/api/v1/loads/515/assign-driver", json={
+        "driver": "Synthetic Assignment Driver", "truck": "DUP-A", "driver_id": second.driver_id,
+        "planned_starts_at": "2098-01-02T08:00:00Z", "planned_ends_at": "2098-01-02T09:00:00Z"})
+    assert mismatched.status_code == 422
+    for load_id, driver, truck in [(511, first, "DUP-A"), (512, second, "DUP-B")]:
+        _make_load(qa_db, load_id)
+        response = client.post(f"/api/v1/loads/{load_id}/assign-driver", json={
+            "driver": "Synthetic Assignment Driver", "truck": truck, "driver_id": driver.driver_id,
+            "planned_starts_at": "2098-01-02T08:00:00Z", "planned_ends_at": "2098-01-02T09:00:00Z"})
+        assert response.status_code == 200, response.text
+        with db_client.get_engine(qa_db).connect() as conn:
+            row = conn.execute(text("""select e.driver_id, l.driver_name, l.truck_assigned from loads l
+                join driver_assignments a on a.load_id=l.id join driver_enrollments e on e.id=a.enrollment_id
+                where l.id=:id"""), {"id": load_id}).one()
+        assert tuple(row) == (driver.driver_id, "Synthetic Assignment Driver", truck)
+
+
+@pytest.mark.parametrize("features,enforcement,expected", [
+    (False, False, 200), (False, True, 200), (True, False, 200), (True, True, 422),
+])
+def test_http_feature_flag_combinations(qa_db, monkeypatch, features, enforcement, expected):
+    import db_client
+    from api.main import app
+    from fastapi.testclient import TestClient
+    from application.drivers.commands import create_driver
+
+    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    monkeypatch.setenv("OWNER_OPERATOR_FEATURES_ENABLED", str(features).lower())
+    monkeypatch.setenv("OWNER_OPERATOR_ELIGIBILITY_ENFORCED", str(enforcement).lower())
+    d = create_driver(actor=_manager(), driver_name="Unverified", enrollment_started_at_unknown=True, truck_number="PENDING")
+    _make_load(qa_db, 513)
+    response = TestClient(app).post("/api/v1/loads/513/assign-driver", json={
+        "driver": "Unverified", "truck": "PENDING", "driver_id": d.driver_id,
+        "planned_starts_at": "2098-01-02T08:00:00Z", "planned_ends_at": "2098-01-02T09:00:00Z"})
+    assert response.status_code == expected, response.text
+    with db_client.get_engine(qa_db).connect() as conn:
+        count = conn.execute(text("select count(*) from driver_assignments where load_id=513")).scalar_one()
+    assert count == int(features and not enforcement)
+
+
+def test_feature_off_preserves_legacy_http_assignment_shape(qa_db, monkeypatch):
+    import db_client
+    from api.main import app
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    monkeypatch.setenv("OWNER_OPERATOR_FEATURES_ENABLED", "false")
+    _make_load(qa_db, 520)
+    response = TestClient(app).post("/api/v1/loads/520/assign-driver", json={"driver": "Legacy", "truck": "T1"})
+    assert response.status_code == 200, response.text
+    with db_client.get_engine(qa_db).connect() as conn:
+        row = conn.execute(text("select driver_name, truck_assigned from loads where id=520")).one()
+        assert tuple(row) == ("Legacy", "T1")
+        assert conn.execute(text("select count(*) from driver_assignments where load_id=520")).scalar_one() == 0
+
+
+def test_overlap_enforced_when_eligibility_flag_is_off(qa_db, monkeypatch):
+    from application.assignments.commands import create_assignment
+    from application.drivers.commands import create_driver
+    from application.exceptions import ConflictError
+
+    monkeypatch.setenv("OWNER_OPERATOR_ELIGIBILITY_ENFORCED", "false")
+    d = create_driver(actor=_manager(), driver_name="Pending", enrollment_started_at_unknown=True, truck_number="PENDING")
+    _make_load(qa_db, 516)
+    _make_load(qa_db, 517)
+    args = dict(actor=_manager(), driver_id=d.driver_id, planned_starts_at="2098-01-02T08:00:00Z",
+                planned_ends_at="2098-01-02T09:00:00Z")
+    create_assignment(load_id=516, **args)
+    with pytest.raises(ConflictError):
+        create_assignment(load_id=517, **args)
+
+
+def test_http_release_skips_only_eligibility_when_flag_off(qa_db, monkeypatch):
+    from api.main import app
+    from fastapi.testclient import TestClient
+    from application.assignments.queries import list_assignments_for_load
+    from application.drivers.commands import create_driver
+
+    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    monkeypatch.setenv("OWNER_OPERATOR_ELIGIBILITY_ENFORCED", "false")
+    d = create_driver(actor=_manager(), driver_name="Pending", enrollment_started_at_unknown=True, truck_number="PENDING")
+    _make_load(qa_db, 521)
+    client = TestClient(app)
+    body = {"driver": "Pending", "truck": "PENDING", "driver_id": d.driver_id,
+            "planned_starts_at": "2098-01-02T08:00:00Z", "planned_ends_at": "2098-01-02T09:00:00Z"}
+    assert client.post("/api/v1/loads/521/assign-driver", json=body).status_code == 200
+    assert client.post("/api/v1/loads/521/transition", json={"new_status": "En Route to Pickup"}).status_code == 422
+    assignment = list_assignments_for_load(521)[0]
+    assert client.post(f"/api/v1/assignments/{assignment.id}/accept", json={"expected_version": 1}).status_code == 200
+    assert client.post("/api/v1/loads/521/transition", json={"new_status": "En Route to Pickup"}).status_code == 200
+
+
+def test_reassignment_rechecks_eligibility(qa_db):
+    from application.assignments.commands import cancel_assignment, create_assignment
+    from application.compliance.commands import verify_vehicle_suitability
+    from application.exceptions import ValidationError
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 514)
+    args = dict(actor=_manager(), driver_id=d.driver_id, load_id=514,
+                planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    first = create_assignment(**args)
+    cancel_assignment(actor=_manager(), assignment_id=first.assignment_id, expected_version=1)
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision="Rejected")
+    with pytest.raises(ValidationError):
+        create_assignment(**args)
+
+
+def test_http_acceptance_rechecks_real_suitability_change(qa_db, monkeypatch):
+    from api.main import app
+    from fastapi.testclient import TestClient
+    from application.assignments.queries import list_assignments_for_load
+    from application.compliance.commands import verify_vehicle_suitability
+
+    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 518)
+    client = TestClient(app)
+    response = client.post("/api/v1/loads/518/assign-driver", json={
+        "driver": "Synthetic Assignment Driver", "truck": "OLD", "driver_id": d.driver_id,
+        "planned_starts_at": "2098-01-02T08:00:00Z", "planned_ends_at": "2098-01-02T09:00:00Z"})
+    assert response.status_code == 200
+    assignment = list_assignments_for_load(518)[0]
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision="Rejected")
+    response = client.post(f"/api/v1/assignments/{assignment.id}/accept", json={"expected_version": 1})
+    assert response.status_code == 422
+    assert list_assignments_for_load(518)[0].status == "Proposed"
+
+
+def test_http_override_cannot_jump_past_release_without_assignment(qa_db, monkeypatch):
+    import db_client
+    from api.main import app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    _make_load(qa_db, 519, status="New")
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text("update loads set driver_name='Legacy', truck_assigned='OLD' where id=519"))
+    client = TestClient(app)
+    assert client.post("/api/v1/loads/519/assign-driver", json={"driver": "Legacy", "truck": "OLD"}).status_code == 422
+    response = client.post("/api/v1/loads/519/transition", json={
+        "new_status": "En Route to Delivery", "override": True, "override_reason": "test"})
+    assert response.status_code == 422, response.text
+    with db_client.get_engine(qa_db).connect() as conn:
+        assert conn.execute(text("select status from loads where id=519")).scalar_one() == "New"
 
 
 def test_maintenance_blocks_driver_and_enrollment_mutations(qa_db, monkeypatch):

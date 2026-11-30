@@ -44,7 +44,13 @@ def _load_row_for_update(load_id: int, *, conn) -> dict | None:
 
 
 def _update_load(load_id: int, updates: dict, *, conn, actor_display_name: str = "dispatcher") -> None:
-    DispatchDatabaseClient().update_row_fields(load_id, updates, conn=conn, created_by=actor_display_name)
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled():
+        from db_client import _CANONICAL_DISPATCH_WRITE
+        DispatchDatabaseClient().update_row_fields(load_id, updates, conn=conn, created_by=actor_display_name,
+                                                   _dispatch_write_token=_CANONICAL_DISPATCH_WRITE)
+    else:
+        DispatchDatabaseClient().update_row_fields(load_id, updates, conn=conn, created_by=actor_display_name)
 
 
 def _set_closeout_stage(load_id: int, closeout_stage: str, *, conn) -> None:
@@ -249,9 +255,7 @@ def apply_transition(
 
         from application.assignments import flags as _owner_operator_flags
         safeguards_enabled = _owner_operator_flags.owner_operator_features_enabled()
-        changes_assignment = ((driver is not None and driver.strip() != existing_driver)
-                              or (truck is not None and truck.strip() != existing_truck))
-        if safeguards_enabled and changes_assignment and driver_id is None:
+        if safeguards_enabled and (driver is not None or truck is not None) and driver_id is None:
             from application.exceptions import ValidationError
             raise ValidationError("driver_id and an explicit planned window are required for assignment.")
 
@@ -297,8 +301,9 @@ def apply_transition(
                 # create_assignment has already written the canonical projection.
                 existing_driver, existing_truck = driver.strip(), truck.strip()
 
+        from services.dispatch_stages import SHARED_STAGES
         if (safeguards_enabled and new_status is not None and new_status != current_status
-                and new_status in ("Ready to Dispatch", "En Route to Pickup")):
+                and new_status in SHARED_STAGES and new_status != COMPLETION_STATUS):
             from application.compliance.queries import get_dispatch_eligibility
             from application.exceptions import ValidationError
             selected = conn.execute(text("""
@@ -313,6 +318,8 @@ def apply_transition(
             if (selected is None or selected.driver_name.strip() != existing_driver
                     or (selected.truck_number or '').strip() != existing_truck
                     or (_owner_operator_flags.owner_operator_eligibility_enforced()
+                        and (new_status in ("Ready to Dispatch", "En Route to Pickup")
+                             or current_status not in SHARED_STAGES or current_status == "Ready to Dispatch")
                         and not get_dispatch_eligibility(selected.driver_id, conn=conn).eligible)):
                 raise ValidationError("An accepted and eligible driver assignment is required for dispatch release.")
 
