@@ -625,3 +625,33 @@ Focused evidence: the Phase 10D-4 assignment and dispatch concurrency suite ran 
 - **F07:** Assignment lifecycle, enrollment, availability and eligibility events are persisted in the business transaction. Eligibility payloads contain exactly `driver_id` and a boolean `eligible`; global requirement edits produce per-driver events. The eligibility event snapshot uses the same evaluator without acquiring locks after mutation locks; dispatch checks retain the certified locking path. The existing Dispatch Board subscribes to the driver and enrollment channels, and its active-driver cache is invalidated by these event types. Real-Postgres tests exercise all assignment statuses, actual channel resolution and publisher delivery, transient failure/retry, true and false eligibility payloads and rollback when enqueue fails. Focused frontend invalidation tests and existing publisher tests pass.
 - **Test isolation:** A new loopback-only PostgreSQL container with its own volume and an empty public schema was verified before existing migrations or synthetic fixture truncations. No operational QA dataset was used. F01–F05 remain as recorded above and are not claimed closed by this stage.
 - **Focused results:** 58 Phase 10D-2/3/4 PostgreSQL integration tests passed; 105 focused backend unit/HTTP/realtime tests passed; 16 focused frontend realtime tests passed, and frontend lint and typecheck passed.
+
+## Phase 10D-4R3 destructive-test runbook and gate reconciliation
+
+Persistent operational QA (`127.0.0.1:5433/calitrans_qa`) is not a destructive test target. Pytest now requires the existing QA routing/identity checks, a database named `calitrans_disposable_<32 lowercase hex characters>`, a matching `CALITRANS_DESTRUCTIVE_TEST_TOKEN`, and a matching singleton marker in `calitrans_test_guard.identity`. Port 5433 is reserved and rejected even with a disposable-looking name. These controls apply before collection when `MIGRATION_TEST_DATABASE_URL` is supplied; directly destructive fixtures also check the marker immediately before their work. The marker is not an authorization to use real data: provision a new empty instance and verify it independently.
+
+Example PowerShell setup (choose an unused loopback port; this creates a new synthetic instance):
+
+```powershell
+$token = [guid]::NewGuid().ToString('N')
+$db = "calitrans_disposable_$token"
+docker run -d --name calitrans-disposable-test -e POSTGRES_USER=test_user -e POSTGRES_PASSWORD=synthetic_only -e "POSTGRES_DB=$db" -p 127.0.0.1:55447:5432 postgres:17
+docker inspect calitrans-disposable-test --format '{{json .HostConfig.PortBindings}} {{json .Mounts}}'
+docker exec calitrans-disposable-test pg_isready -U test_user -d $db
+docker exec calitrans-disposable-test psql -U test_user -d $db -Atc "select current_database(), (select count(*) from pg_tables where schemaname not in ('pg_catalog','information_schema'))"
+# Proceed only if the name, loopback mapping, isolated volume and zero-table count are correct.
+docker exec calitrans-disposable-test psql -v ON_ERROR_STOP=1 -U test_user -d $db -c "create schema calitrans_test_guard; create table calitrans_test_guard.identity (singleton boolean primary key default true check (singleton), token text not null); insert into calitrans_test_guard.identity(token) values ('$token');"
+$env:MIGRATION_TEST_DATABASE_URL = "postgresql://test_user:synthetic_only@127.0.0.1:55447/$db"
+$env:CALITRANS_ALLOW_QA_DATA = 'YES_I_UNDERSTAND_QA_DATA_ONLY'
+$env:CALITRANS_QA_DATABASE_IDENTITY = "127.0.0.1:55447/$db"
+$env:CALITRANS_DESTRUCTIVE_TEST_TOKEN = $token
+.\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -q tests/integration/test_owner_operator_assignment_application.py tests/integration/test_owner_operator_enrollment_application.py tests/integration/test_owner_operator_compliance_application.py tests/test_dispatch_transition_concurrency.py
+# After inspecting results, remove only the container explicitly created above and its anonymous volume:
+docker rm -f -v calitrans-disposable-test
+```
+
+Fixtures apply the existing versioned migrations and may truncate or recreate synthetic tables. Run table-recreating repository tests in a second separately initialized disposable database, not concurrently with the owner-operator suite. The marker schema remains separate from application tables. The actual R3 run used two verified empty databases in one newly created loopback-only container, with distinct tokens. The container was stopped afterward; no persistent QA data was modified, and schema restoration is not evidence of restoration of previously lost data.
+
+R3 results: default backend **1666 passed, 167 skipped** (database-gated and other skipped cases were not represented as passing); 10D PostgreSQL suites **59 passed**; isolated load-query/domain-event/outbox/worker mixed SQLite/PostgreSQL suites **67 passed**; database and Inbox safety controls **75 passed**; frontend lint and typecheck passed and Vitest **100 passed**. Independent OpenAPI generation to a temporary directory produced no generated-type difference. An actual pytest invocation aimed at the persistent QA identity failed at the guard before fixture setup; separate unit controls prove no engine call occurs, including both Inbox reset entry points.
+
+Acceptance reconciliation: **F01–F05 remain open** for the direct-writer disposition and missing lifecycle, flag and pairwise-concurrency acceptance tests recorded in the R1 checklist. F06/F07 have the R2 implementation and test evidence above, but have not received independent verification. In particular the approved full disallowed lifecycle matrix, every listed pairwise concurrency case, duplicate-name identity and all flag combinations have not been demonstrated by these runs. This is **HOLD**, not a Phase 10D-4 release certification.

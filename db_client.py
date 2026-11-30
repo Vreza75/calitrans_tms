@@ -384,6 +384,35 @@ def require_disposable_qa_target(database_url: str) -> str:
     return database_identity(database_url)
 
 
+def require_destructive_test_target(database_url: str) -> str:
+    """Validate a separately provisioned, run-specific destructive test DB.
+
+    Persistent QA cannot satisfy the random-name and pre-provisioned marker
+    requirements. All existing URL/routing checks run before connecting.
+    """
+    import hmac
+
+    identity = require_disposable_qa_target(database_url)
+    url = make_url(database_url)
+    if url.port == 5433:
+        raise RuntimeError("The persistent operational QA endpoint is reserved; refusing destructive tests.")
+    database = (url.database or "").lower()
+    match = re.fullmatch(r"calitrans_disposable_([0-9a-f]{32})", database)
+    token = os.environ.get("CALITRANS_DESTRUCTIVE_TEST_TOKEN", "")
+    if not match or not hmac.compare_digest(token, match.group(1)):
+        raise RuntimeError("Destructive tests require a run-specific disposable database name and token.")
+    try:
+        with get_engine(database_url).connect() as conn:
+            actual_name, marker = conn.execute(text(
+                "select current_database(), token from calitrans_test_guard.identity where singleton"
+            )).one()
+    except Exception:
+        raise RuntimeError("Disposable database marker could not be verified; refusing destructive tests.") from None
+    if actual_name != database or not isinstance(marker, str) or not hmac.compare_digest(marker, token):
+        raise RuntimeError("Disposable database identity or marker mismatch; refusing destructive tests.")
+    return identity
+
+
 def _engine_cache_key(database_url: str, validated_qa_host: str | None) -> tuple[str, str]:
     """The cache key must encode which connection *policy* an engine was
     built under, not just the URL string - a bare-URL key let an engine

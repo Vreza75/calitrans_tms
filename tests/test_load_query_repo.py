@@ -99,6 +99,7 @@ _INSERT_PLACEHOLDERS = (
 
 @pytest.fixture
 def sqlite_loads(monkeypatch, tmp_path):
+    monkeypatch.delenv("CALITRANS_ALLOW_QA_DATA", raising=False)
     db_path = tmp_path / "load_query_repo_test.db"
     url = f"sqlite:///{db_path}"
 
@@ -225,24 +226,18 @@ def test_no_filters_produces_true_where_clause():
 class TestPostgresLoadQueries:
     @pytest.fixture(autouse=True)
     def _schema(self, monkeypatch):
+        db_client.require_destructive_test_target(MIGRATION_TEST_DATABASE_URL)
         monkeypatch.setattr(
             db_client, "get_secret", lambda name, default=None: MIGRATION_TEST_DATABASE_URL if name == "DATABASE_URL" else default
         )
         db_client._ENGINE_CACHE.pop(MIGRATION_TEST_DATABASE_URL, None)
         engine = db_client.get_engine(MIGRATION_TEST_DATABASE_URL)
 
+        from scripts import run_migrations
+        monkeypatch.setattr(run_migrations, "create_engine", lambda url, **kwargs: db_client.get_engine(url))
+        assert run_migrations.run(MIGRATION_TEST_DATABASE_URL) == 0
         with engine.begin() as conn:
-            conn.execute(text("drop table if exists dispatch_messages"))
-            conn.execute(text("drop table if exists status_events"))
-            conn.execute(text("drop table if exists loads"))
-
-        from pathlib import Path
-
-        schema_sql = (Path(__file__).resolve().parent.parent / "database" / "schema.sql").read_text()
-        with engine.begin() as conn:
-            for statement in schema_sql.split(";"):
-                if statement.strip():
-                    conn.execute(text(statement))
+            conn.execute(text("truncate table dispatch_messages, status_events, loads restart identity cascade"))
 
         with engine.begin() as conn:
             for row in _SAMPLE_ROWS:

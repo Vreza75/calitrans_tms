@@ -23,7 +23,7 @@ def qa_db(monkeypatch):
     import db_client
 
     url = MIGRATION_TEST_DATABASE_URL
-    db_client.require_disposable_qa_target(url)
+    db_client.require_destructive_test_target(url)
 
     original_get_secret = db_client.get_secret
 
