@@ -57,9 +57,16 @@ export const meKeys = {
   current: ["me"] as const,
 };
 
+export type DriverRosterFilters = {
+  search?: string;
+};
+
 export const driverKeys = {
   all: ["drivers"] as const,
   active: () => [...driverKeys.all, "active"] as const,
+  lists: () => [...driverKeys.all, "list"] as const,
+  list: (filters: DriverRosterFilters = {}) => [...driverKeys.lists(), filters] as const,
+  detail: (id: number | string) => [...driverKeys.all, "detail", String(id)] as const,
 };
 
 export const stageKeys = {

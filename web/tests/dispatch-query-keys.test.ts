@@ -7,6 +7,30 @@ describe("driverKeys", () => {
     const activeKey = driverKeys.active();
     expect(activeKey.slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
   });
+
+  // Phase 10D-5A: the realtime invalidation map invalidates
+  // driverKeys.all on enrollment/availability/eligibility events (see
+  // lib/realtime/invalidationMap.ts) - the new roster list/detail keys
+  // must stay nested under it or that broad invalidation would silently
+  // miss them.
+  it("nests the roster list() key under all() so the existing broad realtime invalidation still matches it", () => {
+    const listKey = driverKeys.list({ search: "Smith" });
+    expect(listKey.slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
+  });
+
+  it("nests the roster detail() key under all() the same way", () => {
+    const detailKey = driverKeys.detail(42);
+    expect(detailKey.slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
+  });
+
+  it("produces distinct list keys for distinct search filters", () => {
+    expect(driverKeys.list({ search: "Smith" })).not.toEqual(driverKeys.list({ search: "Jones" }));
+    expect(driverKeys.list({ search: "Smith" })).not.toEqual(driverKeys.list({}));
+  });
+
+  it("produces a stable detail key for the same id regardless of number vs string", () => {
+    expect(driverKeys.detail(42)).toEqual(driverKeys.detail("42"));
+  });
 });
 
 describe("stageKeys", () => {

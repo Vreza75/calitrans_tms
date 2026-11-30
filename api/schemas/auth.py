@@ -19,3 +19,4 @@ class MeOut(BaseModel):
     display_name: str
     role: str
     permissions: list[str]
+    owner_operator_workspace_visible: bool

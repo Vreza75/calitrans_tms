@@ -66,6 +66,28 @@ def test_login_succeeds_with_correct_credentials_and_returns_usable_token(client
     assert "user:admin" not in me_body["permissions"]
 
 
+def test_me_reflects_owner_operator_workspace_visible_flag(client: TestClient, monkeypatch) -> None:
+    """Phase 10D-5A: OWNER_OPERATOR_WORKSPACE_VISIBLE defaults off (plan
+    Sec2.14) - /me must report the actual flag state, not a hardcoded
+    value, since the Next.js nav/page gating reads this field directly."""
+    import api.routers.auth as auth_router
+
+    monkeypatch.setattr(auth_queries, "get_user_by_email", lambda email: _stub_user())
+    monkeypatch.setattr(auth_router, "get_user_by_email", lambda email: _stub_user())
+    monkeypatch.delenv("OWNER_OPERATOR_WORKSPACE_VISIBLE", raising=False)
+
+    token = client.post(
+        "/api/v1/auth/login", json={"email": "dispatcher@calitranscorp.com", "password": "correct-password"}
+    ).json()["token"]
+
+    default_response = client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"})
+    assert default_response.json()["owner_operator_workspace_visible"] is False
+
+    monkeypatch.setenv("OWNER_OPERATOR_WORKSPACE_VISIBLE", "true")
+    enabled_response = client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"})
+    assert enabled_response.json()["owner_operator_workspace_visible"] is True
+
+
 def test_login_fails_with_wrong_password(client: TestClient, monkeypatch) -> None:
     monkeypatch.setattr(auth_queries, "get_user_by_email", lambda email: _stub_user())
 

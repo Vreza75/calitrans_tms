@@ -2016,6 +2016,8 @@ export interface components {
             role: string;
             /** Permissions */
             permissions: string[];
+            /** Owner Operator Workspace Visible */
+            owner_operator_workspace_visible: boolean;
         };
         /**
          * OperationalStagesOut

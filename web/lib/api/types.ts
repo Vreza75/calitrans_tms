@@ -32,6 +32,14 @@ export type LoginRequest = Schemas["LoginIn"];
 export type LoginResponse = Schemas["LoginOut"];
 export type MeResponse = Schemas["MeOut"];
 
+// Phase 10D-5A: driver/enrollment/vehicle/compliance roster. The API
+// projects one of two shapes depending on the caller's role (see
+// api/routers/drivers.py::_project) - DriverSensitiveOut is a superset
+// of DriverOperationalOut, never a different field naming.
+export type DriverOperational = Schemas["DriverOperationalOut"];
+export type DriverSensitive = Schemas["DriverSensitiveOut"];
+export type DriverRosterEntry = DriverOperational | DriverSensitive;
+
 export type WorkItemSummary = Schemas["WorkItemSummaryOut"];
 export type WorkItemPage = Schemas["WorkItemPageOut"];
 export type WorkItemDetail = Schemas["WorkItemDetailOut"];

@@ -5,13 +5,12 @@ services/driver_sms_service.py::sms_enabled - config.get_secret-backed,
 default off, read fresh on every call (no caching - an operator flipping
 a flag must take effect without a process restart).
 
-Two of the plan's four flags live here (FEATURES_ENABLED,
-ELIGIBILITY_ENFORCED, MAINTENANCE_MODE); WORKSPACE_VISIBLE is purely a
-Next.js nav-visibility concern (no enforcement implication either way -
-see plan Sec2.14's own table) and belongs with the 10D-5 frontend work
-that actually reads it, not here.
+All four of the plan's flags live here (FEATURES_ENABLED,
+ELIGIBILITY_ENFORCED, MAINTENANCE_MODE, and - as of 10D-5A -
+WORKSPACE_VISIBLE, purely a Next.js nav/page-visibility concern with no
+enforcement implication either way, see plan Sec2.14's own table).
 
-All three default OFF/false - this phase ships built and QA-tested, not
+All four default OFF/false - this phase ships built and QA-tested, not
 production-active. No test, migration, seed, or script in this phase
 ever sets any of these to true against a real deployment target."""
 
@@ -40,6 +39,16 @@ def owner_operator_eligibility_enforced() -> bool:
     Last resort to flip off per plan Sec2.14's corrected priority order -
     not a default incident response."""
     return _truthy(get_secret("OWNER_OPERATOR_ELIGIBILITY_ENFORCED", "false"))
+
+
+def owner_operator_workspace_visible() -> bool:
+    """Phase 10D-5A: cosmetic only (plan Sec2.14) - whether the Next.js
+    nav links to the owner-operator workspace and whether that
+    workspace's own pages render their content instead of a "not yet
+    enabled" placeholder. No enforcement implication either way - every
+    underlying command/endpoint enforces its own permissions regardless
+    of this flag's value."""
+    return _truthy(get_secret("OWNER_OPERATOR_WORKSPACE_VISIBLE", "false"))
 
 
 def owner_operator_maintenance_mode() -> bool:
