@@ -693,3 +693,26 @@ This entry records implementation and test evidence, not independent certificati
 - **Isolation:** A newly provisioned PostgreSQL container on loopback port 55449, with its own volume and an initially empty application schema, was checked before creating the disposable identity marker and running migrations. Only synthetic data was used; persistent operational QA was not accessed.
 
 **Gate status: HOLD pending independent verification and resolution of the expiration-job acceptance wording above.** This evidence does not claim an atomic multi-command reassignment or production activation; 10D-5 and regulatory approval remain deferred.
+
+## Phase 10D-4R5 — independent review closure (engineering), production release remains separate
+
+An independent read-only review (HEAD `d1b35e19ed2be4948165efc7d81ff3d6b419b8ee`) reproduced F01–F07 closure evidence directly: a newly provisioned, verified-empty, loopback-only disposable PostgreSQL container (own volume, own guard marker, destroyed after use — persistent QA on port 5433 confirmed untouched and confirmed rejected by `require_destructive_test_target` before any fixture ran) was used to re-run every real-Postgres suite rather than trusting commit messages. Code-level checks (not just test results) confirmed: the writer inventory in R4A/R4B against the current tree, `assert_owner_operator_writable()`'s actual call sites (`application/{admin,assignments,compliance,drivers,enrollments}/commands.py`, `pages_app/admin.py`, `scripts/backfill_owner_operator_enrollments.py`, `db_client.py` line 864 for legacy driver/truck writes — matches F06's claimed coverage exactly), the four eligibility-recheck points named in plan Sec2.3a/owner-decision-7 (proposal, acceptance, dispatch release, reassignment-by-construction), and the frontend invalidation map's subscriptions (`enrollment.status_changed`/`driver.availability_changed`/`driver.eligibility_changed` → driver-key invalidation; `assignment.status_changed` → load-key invalidation, matching F07).
+
+**This entry records Phase 10D-4 engineering closure. It is explicitly separate from, and does not grant, production release certification** — `OWNER_OPERATOR_ELIGIBILITY_ENFORCED`/`OWNER_OPERATOR_FEATURES_ENABLED` activation against a real deployment target remains gated on 10D-5 (workspace UI) and 10D-6 (live certification, human sign-off) per `ROADMAP.md`. No regulatory/compliance-approval activation is implied or performed by this entry.
+
+**Clarification 1 (expiration) — accepted, no remaining material gap.** `application/compliance/queries.py` line 177 evaluates `row.status == "Expired" or (row.expires_on is not None and row.expires_on < date.today())` — date-driven at read time, consulted at every recheck point, requiring no worker execution for the eligibility decision itself (only alert *generation* is job-driven, and that is schedule-triggered, not dispatch-blocking). The plan's description of a scheduled job physically writing a row to `'Expired'` is superseded by this design and is not reintroduced solely to match outdated test wording. Concurrent-sweep-vs-assignment-creation is tested live (`test_alert_sweep_can_run_during_assignment_without_changing_eligibility`) and passed.
+
+**Alert-sweep-vs-alert-sweep concurrency — recorded as nonblocking technical debt, not an open finding.** No test drives two concurrent `run_compliance_alert_sweep()` calls against each other. `driver_compliance_alerts unique(compliance_item_id, threshold_days)` with `ON CONFLICT DO NOTHING` (`database/owner_operator_compliance_migration.sql`) makes the duplicate-insert race structurally impossible regardless of test coverage; a dedicated two-thread test is still worth adding for completeness but does not block any gate. Tracked in `TECH_DEBT.md`.
+
+**Clarification 2 (reassignment) — accepted, no unmet approved requirement.** `PHASE_10D_DRIVER_EQUIPMENT_PLAN.md` lines 252/328/497 specify reassignment as "always a new `create_assignment` call... never a mutation of the old row," re-checking eligibility by construction — the plan never requires atomic multi-command replacement. Cancellation followed by a separate proposal is correctly two transactions, and this entry (consistent with R4B) does not describe it as atomic. `test_failed_reassignment_keeps_existing_assignment_projection_and_events` confirms a failed second proposal leaves the first assignment, its load projection, and its event count untouched.
+
+**Independent test-count reconciliation:**
+
+| Suite | R4B claim | Independently reproduced |
+|---|---|---|
+| Combined assignment/enrollment/compliance/dispatch-concurrency (real Postgres, disposable) | 92 passed | **92 passed** |
+| Default backend suite (no `MIGRATION_TEST_DATABASE_URL`) | 1,667 passed, 199 skipped | **1,667 passed, 200 skipped** — passed-count matches exactly; skip-count off by one, immaterial (environment-dependent optional-dependency skip, not a hidden failure) |
+| Frontend Vitest | 100 passed, 15 files | **100 passed, 15 files** |
+| Frontend `tsc --noEmit` / `eslint` | clean | **clean** |
+
+**Engineering verdict: F01–F07 CLOSED (engineering).** **Release gate: HOLD (unchanged)** — production activation, regulatory approval, and 10D-5/10D-6 remain deferred exactly as R4B stated. This entry does not reopen or relax any certified 10D-2/10D-3 safeguard.
