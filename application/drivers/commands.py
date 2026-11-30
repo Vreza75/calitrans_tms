@@ -146,6 +146,7 @@ def create_driver(
         sync_roster_projection(conn, driver_id)
         emit_change(conn, "enrollment.status_changed", "driver_enrollment", enrollment_id,
                     enrollment_id=enrollment_id, driver_id=driver_id, status="Active")
+        emit_change(conn, "driver.eligibility_changed", "driver", driver_id, driver_id=driver_id)
 
     return CreateDriverResult(
         driver_id=driver_id,

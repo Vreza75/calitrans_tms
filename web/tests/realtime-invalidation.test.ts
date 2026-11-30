@@ -1,7 +1,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 
-import { inboxKeys, loadKeys } from "@/lib/api/queryKeys";
+import { driverKeys, inboxKeys, loadKeys } from "@/lib/api/queryKeys";
 import { invalidateForEvent } from "@/lib/realtime/invalidationMap";
 import type { RealtimeDomainEvent } from "@/lib/realtime/types";
 
@@ -18,6 +18,21 @@ function event(overrides: Partial<RealtimeDomainEvent> = {}): RealtimeDomainEven
 }
 
 describe("invalidateForEvent", () => {
+  it.each(["enrollment.status_changed", "driver.availability_changed", "driver.eligibility_changed"])(
+    "invalidates the active driver roster for %s", (eventType) => {
+      const queryClient = new QueryClient();
+      const spy = vi.spyOn(queryClient, "invalidateQueries");
+      invalidateForEvent(queryClient, eventType, event({ aggregate_type: "driver", aggregate_id: "7" }));
+      expect(spy).toHaveBeenCalledWith({ queryKey: driverKeys.all });
+    },
+  );
+
+  it("invalidates the associated load for an assignment event", () => {
+    const queryClient = new QueryClient();
+    const spy = vi.spyOn(queryClient, "invalidateQueries");
+    invalidateForEvent(queryClient, "assignment.status_changed", event({ aggregate_type: "driver_assignment", metadata: { load_id: 381 } }));
+    expect(spy).toHaveBeenCalledWith({ queryKey: loadKeys.detail("381") });
+  });
   it("invalidates only load list/detail/timeline queries for a load event - not the whole cache", () => {
     const queryClient = new QueryClient();
     const spy = vi.spyOn(queryClient, "invalidateQueries");

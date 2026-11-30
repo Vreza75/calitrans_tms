@@ -82,6 +82,7 @@ ALLOWED_METADATA_KEYS = {
     "assignment_id",
     "enrollment_id",
     "driver_id",
+    "eligible",
 }
 
 

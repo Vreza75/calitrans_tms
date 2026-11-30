@@ -148,6 +148,72 @@ def test_maintenance_blocks_driver_and_enrollment_mutations(qa_db, monkeypatch):
                        json={'availability': 'Inactive', 'expected_version': 1}).status_code != 200
 
 
+def test_maintenance_blocks_domain_commands_and_keeps_reads(qa_db, monkeypatch, tmp_path):
+    from application.admin import commands as legacy_admin
+    from application.assignments import commands as assignments
+    from application.compliance import commands as compliance
+    from application.drivers import commands as drivers
+    from application.drivers.queries import get_driver_detail
+    from application.enrollments import commands as enrollments
+    from application.exceptions import CommandFailedError, AuthorizationError
+    from application.auth.models import AuthenticatedActor, Role
+    from scripts.backfill_owner_operator_enrollments import run
+    from workers.compliance_handlers import handle_compliance_check_expirations
+    from pages_app.admin import _upsert_driver
+    from db_client import DispatchDatabaseClient
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 506)
+    a = assignments.create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=506,
+        planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    monkeypatch.setenv("OWNER_OPERATOR_MAINTENANCE_MODE", "true")
+    operations = [
+        lambda: drivers.create_driver(actor=_manager(), driver_name="x", enrollment_started_at_unknown=True),
+        lambda: drivers.update_driver_profile(actor=_manager(), driver_id=d.driver_id, expected_updated_at="x"),
+        lambda: drivers.update_driver_contact(actor=_manager(), driver_id=d.driver_id, expected_updated_at="x"),
+        lambda: legacy_admin.create_driver(actor=_manager(), driver_name="x"),
+        lambda: _upsert_driver({}),
+        lambda: DispatchDatabaseClient().update_row_fields(506, {"Driver Name": "bypass"}),
+        lambda: enrollments.create_enrollment(actor=_manager(), driver_id=d.driver_id, started_at_unknown=True),
+        lambda: enrollments.end_enrollment(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, ended_at_unknown=True),
+        lambda: enrollments.set_driver_availability(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, availability="Inactive"),
+        lambda: enrollments.replace_truck(actor=_manager(), enrollment_id=d.enrollment_id, expected_enrollment_version=1),
+        lambda: compliance.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="x"),
+        lambda: compliance.verify_compliance_item(actor=_manager(), item_id=1, expected_version=1, decision="Verified"),
+        lambda: compliance.verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision="Rejected"),
+        lambda: compliance.set_item_type_mandatory(actor=_manager(), item_type="x", expected_is_mandatory=False, is_mandatory=True),
+        lambda: compliance.run_compliance_alert_sweep(),
+        lambda: assignments.create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=506, planned_starts_at="x", planned_ends_at="y"),
+        lambda: assignments.accept_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=1),
+        lambda: assignments.decline_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=1, decline_reason="x"),
+        lambda: assignments.cancel_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=1),
+        lambda: assignments.release_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=1),
+        lambda: run(tmp_path / "not-read.csv", qa_db),
+    ]
+    for operation in operations:
+        with pytest.raises(CommandFailedError, match="maintenance"):
+            operation()
+    assert get_driver_detail(d.driver_id) is not None
+    assert handle_compliance_check_expirations({})[0] is False
+    with pytest.raises(AuthorizationError):
+        drivers.create_driver(actor=AuthenticatedActor(actor="accounting", role=Role.ACCOUNTING),
+                              driver_name="x", enrollment_started_at_unknown=True)
+
+
+@pytest.mark.parametrize("features,eligibility", [("false", "false"), ("false", "true"), ("true", "false"), ("true", "true")])
+def test_maintenance_is_independent_of_other_flags(qa_db, monkeypatch, features, eligibility):
+    from application.drivers.commands import create_driver
+    from application.exceptions import CommandFailedError
+    from db_client import DispatchDatabaseClient
+    monkeypatch.setenv("OWNER_OPERATOR_FEATURES_ENABLED", features)
+    monkeypatch.setenv("OWNER_OPERATOR_ELIGIBILITY_ENFORCED", eligibility)
+    monkeypatch.setenv("OWNER_OPERATOR_MAINTENANCE_MODE", "true")
+    with pytest.raises(CommandFailedError, match="maintenance"):
+        create_driver(actor=_manager(), driver_name="x", enrollment_started_at_unknown=True)
+    with pytest.raises(CommandFailedError, match="maintenance"):
+        DispatchDatabaseClient().update_row_fields(123, {"truck_assigned": "bypass"})
+
+
 def test_assignment_event_reaches_configured_publisher_channel(qa_db, monkeypatch):
     import db_client
     from application.assignments.commands import create_assignment
@@ -169,6 +235,155 @@ def test_assignment_event_reaches_configured_publisher_channel(qa_db, monkeypatc
     assert outcome['outcome'] == 'published'
     assert sent[0][0:2] == ('loads', 'assignment.status_changed')
     assert sent[0][2]['metadata']['load_id'] == 501
+
+
+def test_eligibility_events_are_transactional_and_retried(qa_db, monkeypatch):
+    import json
+    import db_client
+    from application.enrollments.commands import set_driver_availability
+    from services import realtime_publisher
+
+    d = _make_eligible_driver(qa_db)
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text("delete from domain_events"))
+    set_driver_availability(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, availability="Inactive")
+    with db_client.get_engine(qa_db).connect() as conn:
+        rows = conn.execute(text("select event_type, payload from domain_events order by id")).all()
+    payloads = {r.event_type: (r.payload if isinstance(r.payload, dict) else json.loads(r.payload)) for r in rows}
+    assert payloads["driver.availability_changed"] == {"driver_id": d.driver_id, "status": "Inactive"}
+    assert payloads["driver.eligibility_changed"] == {"driver_id": d.driver_id, "eligible": False}
+
+    sent = []
+    class Publisher:
+        def broadcast(self, *, channel, event_type, payload):
+            sent.append((channel, event_type, payload))
+            return (len(sent) > 1, "temporary" if len(sent) == 1 else "")
+    monkeypatch.setattr(realtime_publisher, "get_publisher", lambda: Publisher())
+    assert realtime_publisher.process_one()["outcome"] == "retrying"
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text("update domain_events set available_at=now() where status='pending'"))
+    assert realtime_publisher.process_one()["outcome"] == "published"
+    assert sent[0][0] == sent[1][0] == "drivers"
+    assert realtime_publisher.process_one()["outcome"] == "published"
+    assert sent[2][0:2] == ("drivers", "driver.eligibility_changed")
+    assert sent[2][2]["metadata"] == {"driver_id": d.driver_id, "eligible": False}
+
+    before = len(rows)
+    monkeypatch.setattr("application.enrollments.commands.emit_change", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("event failure")))
+    with pytest.raises(RuntimeError, match="event failure"):
+        set_driver_availability(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=2, availability="Active")
+    with db_client.get_engine(qa_db).connect() as conn:
+        assert conn.execute(text("select availability from driver_enrollments where id=:id"), {"id": d.enrollment_id}).scalar_one() == "Inactive"
+        assert conn.execute(text("select count(*) from domain_events")).scalar_one() == before
+
+
+def test_global_requirement_change_emits_per_driver_boolean_events(qa_db):
+    import json
+    import db_client
+    from application.compliance.commands import set_item_type_mandatory
+
+    d = _make_eligible_driver(qa_db)
+    with db_client.get_engine(qa_db).begin() as conn:
+        item = conn.execute(text("select item_type from compliance_item_types order by item_type limit 1")).scalar_one()
+        conn.execute(text("delete from domain_events"))
+    set_item_type_mandatory(actor=_manager(), item_type=item, expected_is_mandatory=False, is_mandatory=True)
+    with db_client.get_engine(qa_db).connect() as conn:
+        rows = conn.execute(text("select aggregate_id, payload from domain_events where event_type='driver.eligibility_changed'")).all()
+    assert len(rows) == 1 and rows[0].aggregate_id == str(d.driver_id)
+    payload = rows[0].payload if isinstance(rows[0].payload, dict) else json.loads(rows[0].payload)
+    assert payload == {"driver_id": d.driver_id, "eligible": False}
+
+
+def test_eligibility_event_can_report_approved_eligible_state(qa_db):
+    import json
+    import db_client
+    from application.enrollments.commands import set_driver_availability
+
+    d = _make_eligible_driver(qa_db)
+    set_driver_availability(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, availability="Active")
+    with db_client.get_engine(qa_db).connect() as conn:
+        payload = conn.execute(text("select payload from domain_events where event_type='driver.eligibility_changed' order by id desc limit 1")).scalar_one()
+    if not isinstance(payload, dict):
+        payload = json.loads(payload)
+    assert payload == {"driver_id": d.driver_id, "eligible": True}
+
+
+def test_all_owner_operator_events_reach_resolved_channels(qa_db, monkeypatch):
+    from application.assignments.commands import create_assignment, accept_assignment
+    from application.enrollments.commands import set_driver_availability
+    from services import realtime_publisher
+
+    d = _make_eligible_driver(qa_db)
+    set_driver_availability(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, availability="Active")
+    _make_load(qa_db, 508)
+    a = create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=508,
+                          planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    accept_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=1)
+    sent = []
+    class Publisher:
+        def broadcast(self, *, channel, event_type, payload):
+            sent.append((channel, event_type, payload["metadata"]))
+            return True, ""
+    monkeypatch.setattr(realtime_publisher, "get_publisher", lambda: Publisher())
+    assert all(result["outcome"] == "published" for result in realtime_publisher.process_pending())
+    channels = {(channel, event_type) for channel, event_type, _ in sent}
+    assert {("enrollments", "enrollment.status_changed"), ("drivers", "driver.availability_changed"),
+            ("drivers", "driver.eligibility_changed"), ("loads", "assignment.status_changed")} <= channels
+    for channel, event_type, payload in sent:
+        if event_type == "driver.eligibility_changed":
+            assert set(payload) == {"driver_id", "eligible"} and isinstance(payload["eligible"], bool)
+
+
+def test_assignment_lifecycle_emits_each_committed_transition(qa_db):
+    import json
+    import db_client
+    from application.assignments.commands import create_assignment, accept_assignment, decline_assignment, cancel_assignment, release_assignment
+    from application.loads.commands import transition_load
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 509, status="At Delivery")
+    def propose():
+        return create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=509,
+                                 planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    a = propose()
+    decline_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=1, decline_reason="x")
+    b = propose()
+    cancel_assignment(actor=_manager(), assignment_id=b.assignment_id, expected_version=1)
+    c = propose()
+    accept_assignment(actor=_manager(), assignment_id=c.assignment_id, expected_version=1)
+    transition_load(509, "Completed", actor=_manager())
+    release_assignment(actor=_manager(), assignment_id=c.assignment_id, expected_version=3)
+    with db_client.get_engine(qa_db).connect() as conn:
+        values = conn.execute(text("select payload from domain_events where event_type='assignment.status_changed' order by id")).scalars().all()
+    payloads = [v if isinstance(v, dict) else json.loads(v) for v in values]
+    assert [p["status"] for p in payloads] == ["Proposed", "Declined", "Proposed", "Cancelled", "Proposed", "Accepted", "Completed", "Released"]
+    assert all(set(p) == {"assignment_id", "load_id", "enrollment_id", "status"} for p in payloads)
+
+
+def test_maintenance_http_permissions_and_reads(qa_db, monkeypatch):
+    from fastapi.testclient import TestClient
+    from api.auth import require_auth
+    from api.main import app
+    from application.auth.models import AuthenticatedActor, Role
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 507)
+    monkeypatch.setenv("OWNER_OPERATOR_MAINTENANCE_MODE", "true")
+    client = TestClient(app)
+    try:
+        app.dependency_overrides[require_auth] = lambda: _manager()
+        assert client.get(f"/api/v1/drivers/{d.driver_id}/enrollments").status_code == 200
+        url = f"/api/v1/enrollments/{d.enrollment_id}/availability"
+        payload = {"availability": "Inactive", "expected_version": 1}
+        assert client.post(url, json=payload).status_code == 400
+        assert client.post("/api/v1/loads/507/assign-driver", json={
+            "driver": "Synthetic Assignment Driver", "truck": "OLD", "driver_id": d.driver_id,
+            "planned_starts_at": "2098-01-02T08:00:00Z", "planned_ends_at": "2098-01-02T09:00:00Z",
+        }).status_code == 400
+        app.dependency_overrides[require_auth] = lambda: AuthenticatedActor(actor="accounting", role=Role.ACCOUNTING)
+        assert client.post(url, json=payload).status_code == 403
+    finally:
+        app.dependency_overrides.pop(require_auth, None)
 
 
 def test_standalone_assignment_projection_decline_and_reassignment(qa_db):

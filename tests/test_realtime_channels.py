@@ -18,6 +18,9 @@ def test_collection_channel_for_known_aggregate_types():
     assert collection_channel("order_intake_item") == "inbox"
     assert collection_channel("dispatch_message") == "communications"
     assert collection_channel("document") == "documents"
+    assert collection_channel("driver_assignment") == "loads"
+    assert collection_channel("driver_enrollment") == "enrollments"
+    assert collection_channel("driver") == "drivers"
 
 
 def test_collection_channel_raises_for_unknown_aggregate_type():

@@ -132,6 +132,8 @@ def create_driver(
     truck_number: str = "",
 ) -> None:
     require_permission(actor, Permission.MASTER_DATA_EDIT)
+    from application.assignments.flags import assert_owner_operator_writable
+    assert_owner_operator_writable()
 
     driver_name = driver_name.strip()
     if not driver_name:

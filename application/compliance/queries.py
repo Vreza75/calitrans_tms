@@ -121,11 +121,17 @@ def get_dispatch_eligibility(driver_id: int, *, conn: Connection | None = None) 
     """
     if conn is None:
         with db_client.get_engine(db_client.get_secret("DATABASE_URL")).begin() as read_conn:
-            return get_dispatch_eligibility(driver_id, conn=read_conn)
+            return _evaluate_dispatch_eligibility(driver_id, conn=read_conn, lock=True)
+    return _evaluate_dispatch_eligibility(driver_id, conn=conn, lock=True)
+
+
+def _evaluate_dispatch_eligibility(driver_id: int, *, conn: Connection, lock: bool) -> EligibilityResult:
+    """Shared evaluator; unlocked reads are only for transactional event snapshots."""
+    share = " for share" if lock else ""
 
     reasons: list[EligibilityBlockingReason] = []
     enrollment = conn.execute(text(
-        "select id, availability from driver_enrollments where driver_id=:driver_id and status='Active' for share"
+        "select id, availability from driver_enrollments where driver_id=:driver_id and status='Active'" + share
     ), {"driver_id": driver_id}).first()
     if enrollment is None:
         reasons.append(EligibilityBlockingReason("NO_ACTIVE_ENROLLMENT"))
@@ -134,7 +140,7 @@ def get_dispatch_eligibility(driver_id: int, *, conn: Connection | None = None) 
             reasons.append(EligibilityBlockingReason("DRIVER_INACTIVE"))
         vehicle = conn.execute(text(
             "select suitability_status from driver_vehicle_history where enrollment_id=:id "
-            "and ended_at is null and not ended_at_unknown for share"
+            "and ended_at is null and not ended_at_unknown" + share
         ), {"id": enrollment.id}).first()
         if vehicle is None:
             reasons.append(EligibilityBlockingReason("NO_CURRENT_VEHICLE"))
@@ -145,16 +151,17 @@ def get_dispatch_eligibility(driver_id: int, *, conn: Connection | None = None) 
 
     current_rows = conn.execute(text(
         "select item_type, status, expires_on from driver_compliance_items "
-        "where driver_id=:driver_id and is_current order by item_type for share"
+        "where driver_id=:driver_id and is_current order by item_type" + share
     ), {"driver_id": driver_id}).fetchall()
     # Protect against new or removed requirement types as well as updates to
     # existing rows; row locks alone cannot lock a not-yet-inserted type.
-    conn.execute(text("lock table compliance_item_types in share mode"))
+    if lock:
+        conn.execute(text("lock table compliance_item_types in share mode"))
     types = conn.execute(text(
-        "select item_type, is_mandatory_for_dispatch from compliance_item_types order by item_type for share"
+        "select item_type, is_mandatory_for_dispatch from compliance_item_types order by item_type" + share
     )).fetchall()
     configured = conn.execute(text(
-        "select approved from compliance_requirement_configuration where singleton for share"
+        "select approved from compliance_requirement_configuration where singleton" + share
     )).scalar_one_or_none() is True
     current_by_type = {r.item_type: r for r in current_rows}
     blocking: list[str] = []

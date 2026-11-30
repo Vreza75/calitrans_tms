@@ -811,6 +811,11 @@ class DispatchDatabaseClient:
         # audit row at all (see status_events, which historically only
         # recorded status transitions).
         assignment_columns_touched = [c for c in ("driver_name", "truck_assigned") if c in db_updates]
+        if assignment_columns_touched:
+            # Legacy callers can bypass application commands, so maintenance
+            # must also freeze their load-assignment projections.
+            from application.assignments.flags import assert_owner_operator_writable
+            assert_owner_operator_writable()
         needs_current_row = bool(assignment_columns_touched) or "status" in db_updates
 
         current_row_sql = text("select status, driver_name, truck_assigned from loads where id = :id")

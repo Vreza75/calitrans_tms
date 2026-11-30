@@ -125,8 +125,10 @@ def _validate_row(row: dict) -> tuple[dict | None, str | None]:
 
 def run(manifest_path: Path, database_url: str) -> dict:
     import db_client
+    from application.assignments.flags import assert_owner_operator_writable
     from application.enrollments.persistence import lock_driver_number_allocation, sync_roster_projection
 
+    assert_owner_operator_writable()
     _require_verified_qa_target(database_url)
 
     with manifest_path.open(newline="", encoding="utf-8") as fh:

@@ -35,7 +35,7 @@ export default function DispatchBoardPage() {
   const [port, setPort] = useState("");
   const [warehouse, setWarehouse] = useState("");
 
-  const connectionState = useRealtimeChannels(["loads"]);
+  const connectionState = useRealtimeChannels(["loads", "drivers", "enrollments"]);
   const { data: stageData, isLoading: isLoadingStages } = useOperationalStages("Import");
   const { data, isLoading, isError, error, isFetching } = useLoadSearch({
     search: search || undefined,
