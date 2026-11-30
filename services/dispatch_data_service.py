@@ -166,6 +166,10 @@ def update_dispatch_message_delivery(
     )
 
 def _save_status_quick_update(load_id: int, selected_load, new_status: str, note: str) -> tuple[bool, str]:
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled():
+        return False, "Use the guarded dispatch workflow to change load status."
+
     old_status = str(selected_load.get("Status", "") or "")
 
     DispatchDatabaseClient().update_row_fields(

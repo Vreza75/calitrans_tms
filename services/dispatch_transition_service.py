@@ -255,6 +255,13 @@ def apply_transition(
             from application.exceptions import ValidationError
             raise ValidationError("driver_id and an explicit planned window are required for assignment.")
 
+        if safeguards_enabled and new_status == CANCELLED_STATUS and conn.execute(
+            text("select 1 from driver_assignments where load_id=:id and status in ('Proposed','Accepted')"),
+            {"id": load_id},
+        ).first():
+            from application.exceptions import ValidationError
+            raise ValidationError("Cancel the outstanding assignment before cancelling the load.")
+
         if driver_id is not None or actor is not None:
             if driver_id is None or actor is None:
                 raise ValueError("driver_id and actor must both be supplied together, or neither.")
@@ -287,19 +294,26 @@ def apply_transition(
                     appointment_at=appointment_at,
                     conn=conn,
                 )
+                # create_assignment has already written the canonical projection.
+                existing_driver, existing_truck = driver.strip(), truck.strip()
 
-        if (safeguards_enabled and _owner_operator_flags.owner_operator_eligibility_enforced()
-                and new_status is not None and new_status != current_status
+        if (safeguards_enabled and new_status is not None and new_status != current_status
                 and new_status in ("Ready to Dispatch", "En Route to Pickup")):
             from application.compliance.queries import get_dispatch_eligibility
             from application.exceptions import ValidationError
             selected = conn.execute(text("""
-                select e.id, e.driver_id from driver_assignments a
+                select e.id, e.driver_id, d.driver_name, v.truck_number from driver_assignments a
                 join driver_enrollments e on e.id=a.enrollment_id
+                join drivers d on d.id=e.driver_id
+                join driver_vehicle_history v on v.enrollment_id=e.id
+                    and v.ended_at is null and not v.ended_at_unknown
                 where a.load_id=:load_id and a.status='Accepted' and e.status='Active'
                 for update of e
             """), {"load_id": load_id}).first()
-            if selected is None or not get_dispatch_eligibility(selected.driver_id, conn=conn).eligible:
+            if (selected is None or selected.driver_name.strip() != existing_driver
+                    or (selected.truck_number or '').strip() != existing_truck
+                    or (_owner_operator_flags.owner_operator_eligibility_enforced()
+                        and not get_dispatch_eligibility(selected.driver_id, conn=conn).eligible)):
                 raise ValidationError("An accepted and eligible driver assignment is required for dispatch release.")
 
         assignment_updates = {}

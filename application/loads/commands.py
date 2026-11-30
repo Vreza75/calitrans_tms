@@ -344,6 +344,14 @@ def cancel_load(*, actor: AuthenticatedActor, load_id: int, note: str = "") -> L
     """Set a load's status to Cancelled, with an optional note."""
     require_permission(actor, Permission.LOAD_CANCEL)
 
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled():
+        from services.dispatch_transition_service import apply_transition
+        result = apply_transition(load_id, "Cancelled", note=note, actor_display_name=actor.actor)
+        if not result["ok"]:
+            raise ConflictError(result["reason"])
+        return LoadCommandResult(ok=True, load_id=load_id, status="Cancelled")
+
     updates: dict[str, Any] = {"Status": "Cancelled"}
     if note:
         updates["Dispatcher Notes"] = note

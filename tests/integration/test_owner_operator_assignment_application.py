@@ -171,6 +171,94 @@ def test_assignment_event_reaches_configured_publisher_channel(qa_db, monkeypatc
     assert sent[0][2]['metadata']['load_id'] == 501
 
 
+def test_standalone_assignment_projection_decline_and_reassignment(qa_db):
+    import db_client
+    from application.assignments.commands import create_assignment, decline_assignment
+    from application.assignments.queries import list_assignments_for_load
+
+    d = _make_eligible_driver(qa_db, truck_number="PROJECTION")
+    _make_load(qa_db, 502)
+    window = dict(planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    proposed = create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=502, **window)
+    with db_client.get_engine(qa_db).connect() as conn:
+        assert tuple(conn.execute(text("select driver_name, truck_assigned from loads where id=502")).one()) == (
+            "Synthetic Assignment Driver", "PROJECTION")
+    decline_assignment(actor=_manager(), assignment_id=proposed.assignment_id, expected_version=1, decline_reason="unavailable")
+    with db_client.get_engine(qa_db).connect() as conn:
+        assert not any(conn.execute(text("select driver_name, truck_assigned from loads where id=502")).one())
+    new = create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=502, **window)
+    rows = list_assignments_for_load(502)
+    assert new.assignment_id != proposed.assignment_id
+    assert {row.status for row in rows} == {"Declined", "Proposed"}
+
+
+def test_concurrent_same_load_assignments_one_wins_and_projection_matches(qa_db):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    import db_client
+    from application.assignments.commands import create_assignment
+    from application.drivers.commands import create_driver
+    from application.exceptions import ConflictError
+
+    a = _make_eligible_driver(qa_db, truck_number="TRUCK-A")
+    b = create_driver(actor=_manager(), driver_name="Second synthetic driver", enrollment_started_at_unknown=True, truck_number="TRUCK-B")
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text("update driver_vehicle_history set suitability_status='Verified' where enrollment_id=:id"), {"id": b.enrollment_id})
+    _make_load(qa_db, 503)
+    barrier = Barrier(2)
+    def attempt(driver_id):
+        barrier.wait(timeout=10)
+        try:
+            create_assignment(actor=_manager(), driver_id=driver_id, load_id=503,
+                              planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+            return "ok"
+        except ConflictError:
+            return "conflict"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(attempt, [a.driver_id, b.driver_id])) == ["conflict", "ok"]
+    with db_client.get_engine(qa_db).connect() as conn:
+        row = conn.execute(text("""select l.driver_name, l.truck_assigned, d.driver_name, v.truck_number
+            from loads l join driver_assignments a on a.load_id=l.id and a.status='Proposed'
+            join driver_enrollments e on e.id=a.enrollment_id join drivers d on d.id=e.driver_id
+            join driver_vehicle_history v on v.enrollment_id=e.id and v.ended_at is null and not v.ended_at_unknown
+            where l.id=503""")).one()
+        assert row[0:2] == row[2:4]
+
+
+def test_replacement_requires_new_proposal_before_release(qa_db):
+    from application.assignments.commands import accept_assignment, create_assignment
+    from application.compliance.commands import verify_vehicle_suitability
+    from application.enrollments.commands import replace_truck
+    from application.exceptions import ValidationError
+    from application.loads.commands import transition_load
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 504)
+    a = create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=504,
+                          planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    accept_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=1)
+    replacement = replace_truck(actor=_manager(), enrollment_id=d.enrollment_id, expected_enrollment_version=1, truck_number="NEW")
+    verify_vehicle_suitability(actor=_manager(), vehicle_history_id=replacement.new_vehicle_history_id,
+                               expected_version=1, decision="Verified")
+    with pytest.raises(ValidationError):
+        transition_load(504, "En Route to Pickup", actor=_manager())
+
+
+def test_cancel_load_requires_resolving_outstanding_assignment(qa_db):
+    from application.assignments.commands import cancel_assignment, create_assignment
+    from application.exceptions import ValidationError
+    from application.loads.commands import cancel_load
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 505)
+    a = create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=505,
+                          planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    with pytest.raises(ValidationError):
+        cancel_load(actor=_manager(), load_id=505)
+    cancel_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=1)
+    assert cancel_load(actor=_manager(), load_id=505).ok
+
+
 def test_create_assignment_requires_explicit_window_no_all_day_default(qa_db):
     from application.assignments.commands import create_assignment
     from application.exceptions import ValidationError

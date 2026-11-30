@@ -606,3 +606,15 @@ Two independent read-only review rounds against §V's implementation found and c
 **Round 2 re-verification (final, against HEAD `1cafc7c`):** my own original crash repro re-run - `200` on both routes, no `IndexError`. New HTTP integration test re-run live against real QA Postgres - passed. Full regression: `pytest -q` **1661 passed, 138 skipped**; scoped integration + adjacent HTTP/unit files **174 passed, 49 skipped**, 0 errors; `tsc --noEmit` clean; `npm run lint` clean (new check); `npm run api:generate` byte-identical.
 
 **CLOSED — PASS.** All 3 confirmed defects (2 original + 1 introduced by the first fix, itself caught by the same review discipline) remediated and independently re-verified with live reproduction, not taken on any commit message's word. Certified HEAD: `1cafc7c7b0ca1bf2d7e6122a2be5d228524b39e4`. Not reopened by 10D-4 or later subphases.
+
+## Phase 10D-4R1 remediation checklist — INCOMPLETE
+
+This records implementation evidence, not independent certification. The earlier WIP changes are retained.
+
+- [ ] **F01:** The canonical HTTP test rejects an omitted identity/window. The writer inventory found additional direct `DispatchDatabaseClient.update_row_fields` calls in `pages_app/orders_management.py`, `services/dispatch_data_service.py`, and `application/port_houston/commands.py`; the quick-status and application Port Houston paths now reject protected writes when enabled, but the remaining direct paths and their reachability still require disposition and tests.
+- [ ] **F02:** Integrated writes validate identity and truck; standalone proposals now write their load projection in the same transaction. The same-load two-writer test checks the winner against the projection. Full writer and feature-flag coverage remains open.
+- [ ] **F03:** Existing tests cover proposal and acceptance checks and an HTTP dispatch-release rejection; a replacement-vehicle test checks release projection consistency. Required pairwise concurrency coverage remains incomplete.
+- [ ] **F04:** Standalone proposal, decline and re-proposal preserve history and synchronize the projection; load cancellation refuses an outstanding assignment until it is cancelled with its version token. The complete lifecycle matrix and completion/reassignment concurrency gates remain open.
+- [ ] **F05:** Legacy application dispatch and general load field writes are guarded, but the additional direct writers in F01 are not yet disposed of.
+
+Focused evidence: the Phase 10D-4 assignment and dispatch concurrency suite ran against a newly created loopback-only PostgreSQL container with an initially empty schema; 22 tests passed. The focused dispatch/authorization suite passed 46 tests. No operational QA dataset was used. These results do not establish closure of the unchecked items.
