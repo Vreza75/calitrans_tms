@@ -11,10 +11,11 @@ from api.schemas.enrollments import (
     ReplaceTruckIn,
     ReplaceTruckOut,
     SetAvailabilityIn,
+    VehicleRecordOut,
 )
 from application.auth.models import AuthenticatedActor
 from application.enrollments.commands import create_enrollment, end_enrollment, replace_truck, set_driver_availability
-from application.enrollments.queries import list_enrollment_history
+from application.enrollments.queries import list_enrollment_history, list_vehicle_history
 
 router = APIRouter(tags=["enrollments"])
 
@@ -59,3 +60,18 @@ def replace_truck_endpoint(
 ) -> ReplaceTruckOut:
     result = replace_truck(actor=actor, enrollment_id=enrollment_id, **payload.model_dump())
     return ReplaceTruckOut(**result.__dict__)
+
+
+@router.get("/enrollments/{enrollment_id}/vehicle-history", response_model=list[VehicleRecordOut])
+def list_vehicle_history_endpoint(
+    enrollment_id: int, actor: AuthenticatedActor = Depends(require_auth)
+) -> list[VehicleRecordOut]:
+    """Phase 10D-5B: thin wrapper over the existing, already-tested
+    application.enrollments.queries::list_vehicle_history (no new query
+    logic). Gated the same as DriverSensitiveOut's own current-vehicle
+    fields (VIN, registration, inspection) - history carries the same
+    sensitivity as the current record."""
+    from application.auth.permissions import Permission, require_permission
+
+    require_permission(actor, Permission.DRIVER_COMPLIANCE_VIEW_SENSITIVE)
+    return [VehicleRecordOut.from_domain(v) for v in list_vehicle_history(enrollment_id)]

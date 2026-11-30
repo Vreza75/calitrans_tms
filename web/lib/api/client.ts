@@ -60,7 +60,7 @@ async function parseErrorBody(response: Response): Promise<ApiError> {
 }
 
 type RequestOptions = {
-  method?: "GET" | "POST" | "PUT" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   signal?: AbortSignal;
 };
@@ -108,6 +108,8 @@ export const apiClient = {
     apiRequest<T>(path, { method: "POST", body, signal }),
   put: <T>(path: string, body?: unknown, signal?: AbortSignal) =>
     apiRequest<T>(path, { method: "PUT", body, signal }),
+  patch: <T>(path: string, body?: unknown, signal?: AbortSignal) =>
+    apiRequest<T>(path, { method: "PATCH", body, signal }),
 };
 
 // Thrown when window.open() returns null (the browser's popup blocker

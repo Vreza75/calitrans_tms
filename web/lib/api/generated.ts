@@ -695,6 +695,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/enrollments/{enrollment_id}/vehicle-history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Vehicle History Endpoint
+         * @description Phase 10D-5B: thin wrapper over the existing, already-tested
+         *     application.enrollments.queries::list_vehicle_history (no new query
+         *     logic). Gated the same as DriverSensitiveOut's own current-vehicle
+         *     fields (VIN, registration, inspection) - history carries the same
+         *     sensitivity as the current record.
+         */
+        get: operations["list_vehicle_history_endpoint_api_v1_enrollments__enrollment_id__vehicle_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/compliance/item-types": {
         parameters: {
             query?: never;
@@ -2260,6 +2284,41 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
+        };
+        /** VehicleRecordOut */
+        VehicleRecordOut: {
+            /** Id */
+            id: number;
+            /** Enrollment Id */
+            enrollment_id: number;
+            /** Truck Number */
+            truck_number: string | null;
+            /** Vin */
+            vin: string | null;
+            /** License Plate */
+            license_plate: string | null;
+            /** Truck Year */
+            truck_year: number | null;
+            /** Truck Make */
+            truck_make: string | null;
+            /** Truck Weight */
+            truck_weight: number | null;
+            /** Truck Value */
+            truck_value: number | null;
+            /** Registration Number */
+            registration_number: string | null;
+            /** Registration Expires On */
+            registration_expires_on: string | null;
+            /** Last Inspection On */
+            last_inspection_on: string | null;
+            /** Inspection Result */
+            inspection_result: string | null;
+            /** Suitability Status */
+            suitability_status: string;
+            /** Ended At */
+            ended_at: string | null;
+            /** Ended At Unknown */
+            ended_at_unknown: boolean;
         };
         /** VerifyComplianceItemIn */
         VerifyComplianceItemIn: {
@@ -3913,6 +3972,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReplaceTruckOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_vehicle_history_endpoint_api_v1_enrollments__enrollment_id__vehicle_history_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                enrollment_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VehicleRecordOut"][];
                 };
             };
             /** @description Validation Error */

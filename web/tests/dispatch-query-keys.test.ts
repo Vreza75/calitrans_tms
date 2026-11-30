@@ -31,6 +31,20 @@ describe("driverKeys", () => {
   it("produces a stable detail key for the same id regardless of number vs string", () => {
     expect(driverKeys.detail(42)).toEqual(driverKeys.detail("42"));
   });
+
+  // Phase 10D-5B: enrollment history and vehicle history keys must stay
+  // nested under all() the same way, for the same reason.
+  it("nests enrollmentHistory() and vehicleHistory() under all()", () => {
+    expect(driverKeys.enrollmentHistory(5).slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
+    expect(driverKeys.vehicleHistory(10).slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
+  });
+
+  it("keeps enrollmentHistory/vehicleHistory keys distinct from each other and from detail() for the same id", () => {
+    const id = 5;
+    const keys = [driverKeys.detail(id), driverKeys.enrollmentHistory(id), driverKeys.vehicleHistory(id)];
+    const unique = new Set(keys.map((k) => JSON.stringify(k)));
+    expect(unique.size).toBe(keys.length);
+  });
 });
 
 describe("stageKeys", () => {

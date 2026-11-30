@@ -67,6 +67,14 @@ export const driverKeys = {
   lists: () => [...driverKeys.all, "list"] as const,
   list: (filters: DriverRosterFilters = {}) => [...driverKeys.lists(), filters] as const,
   detail: (id: number | string) => [...driverKeys.all, "detail", String(id)] as const,
+  // Phase 10D-5B: nested under driverKeys.all so the existing realtime
+  // invalidation (lib/realtime/invalidationMap.ts invalidates
+  // driverKeys.all on enrollment/availability/eligibility events) keeps
+  // covering these without any change to that map.
+  enrollmentHistory: (driverId: number | string) =>
+    [...driverKeys.all, "enrollment-history", String(driverId)] as const,
+  vehicleHistory: (enrollmentId: number | string) =>
+    [...driverKeys.all, "vehicle-history", String(enrollmentId)] as const,
 };
 
 export const stageKeys = {

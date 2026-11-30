@@ -1,3 +1,5 @@
+import Link from "next/link";
+
 import { EligibilityBadge } from "@/components/drivers/EligibilityBadge";
 import type { DriverRosterEntry, DriverSensitive } from "@/lib/api/types";
 
@@ -34,7 +36,9 @@ export function DriverRosterTable({ drivers }: Props) {
         <tbody>
           {drivers.map((driver) => (
             <tr key={driver.driver_id}>
-              <td>{driver.driver_name}</td>
+              <td>
+                <Link href={`/app/drivers/${driver.driver_id}`}>{driver.driver_name}</Link>
+              </td>
               <td>{driver.driver_number ?? "-"}</td>
               <td>{driver.enrollment_status ?? "-"}</td>
               <td>{driver.availability ?? "-"}</td>

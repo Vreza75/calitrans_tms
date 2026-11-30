@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 
 import { ConnectionIndicator } from "@/components/ConnectionIndicator";
@@ -9,6 +10,7 @@ import { useDriverRoster } from "@/lib/api/useDrivers";
 import { useRealtimeChannels } from "@/lib/realtime/useRealtimeChannels";
 
 const DRIVER_OPERATIONAL_VIEW_PERMISSION = "driver:operational_view";
+const MASTER_DATA_EDIT_PERMISSION = "master_data:edit";
 
 // Phase 10D-5A: owner-operator roster workspace. Read-only - enrollment,
 // vehicle, availability and compliance-eligibility mutations ship in a
@@ -67,6 +69,7 @@ export default function DriversPage() {
           value={search}
           onChange={(event) => setSearch(event.target.value)}
         />
+        {hasPermission(MASTER_DATA_EDIT_PERMISSION) && <Link href="/app/drivers/new">Add Driver</Link>}
         {isFetching && !isLoading && <span className="inline-status">Refreshing...</span>}
       </form>
 

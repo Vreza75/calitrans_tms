@@ -40,6 +40,24 @@ export type DriverOperational = Schemas["DriverOperationalOut"];
 export type DriverSensitive = Schemas["DriverSensitiveOut"];
 export type DriverRosterEntry = DriverOperational | DriverSensitive;
 
+// Phase 10D-5B: driver creation, profile/contact edit, enrollment
+// lifecycle, availability, and vehicle/truck-replacement - all thin
+// wrappers over the certified application/{drivers,enrollments}/
+// commands.py functions already built in 10D-2 (see api/routers/
+// drivers.py + api/routers/enrollments.py).
+export type CreateDriverRequest = Schemas["DriverCreateIn"];
+export type CreateDriverResult = Schemas["DriverCreateOut"];
+export type UpdateDriverProfileRequest = Schemas["DriverProfileUpdateIn"];
+export type UpdateDriverContactRequest = Schemas["DriverContactUpdateIn"];
+export type EnrollmentRecord = Schemas["EnrollmentOut"];
+export type VehicleRecord = Schemas["VehicleRecordOut"];
+export type CreateEnrollmentRequest = Schemas["CreateEnrollmentIn"];
+export type CreateEnrollmentResult = Schemas["CreateEnrollmentOut"];
+export type EndEnrollmentRequest = Schemas["EndEnrollmentIn"];
+export type SetAvailabilityRequest = Schemas["SetAvailabilityIn"];
+export type ReplaceTruckRequest = Schemas["ReplaceTruckIn"];
+export type ReplaceTruckResult = Schemas["ReplaceTruckOut"];
+
 export type WorkItemSummary = Schemas["WorkItemSummaryOut"];
 export type WorkItemPage = Schemas["WorkItemPageOut"];
 export type WorkItemDetail = Schemas["WorkItemDetailOut"];
