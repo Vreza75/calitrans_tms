@@ -215,13 +215,18 @@ def accept_assignment(
     peek = conn.execute(text("select enrollment_id, load_id, status from driver_assignments where id = :id"), {"id": assignment_id}).first()
     if peek is None:
         raise NotFoundError(f"Assignment {assignment_id} not found.")
-    if peek.status == "Accepted":
-        return AssignmentTransitionResult(assignment_id=assignment_id, status="Accepted", version=expected_version, changed=False)
-    if peek.status != "Proposed":
+    if peek.status not in ("Proposed", "Accepted"):
         raise ValidationError(f"Cannot accept an assignment in status {peek.status!r}.")
 
     load = conn.execute(text("select driver_name, truck_assigned from loads where id=:id for no key update"),
                         {"id": peek.load_id}).first()
+
+    if peek.status == "Accepted":
+        row = conn.execute(text("select status, version from driver_assignments where id=:id for update"),
+                           {"id": assignment_id}).one()
+        if row.status == "Accepted":
+            return AssignmentTransitionResult(assignment_id=assignment_id, status="Accepted", version=row.version, changed=False)
+        raise ValidationError(f"Cannot accept an assignment in status {row.status!r}.")
 
     enrollment = conn.execute(
         text("select driver_id from driver_enrollments where id = :id for update"), {"id": peek.enrollment_id}

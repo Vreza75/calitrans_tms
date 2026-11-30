@@ -769,7 +769,7 @@ def test_transition_matrix_accept_decline_cancel_duplicate_idempotent(qa_db):
 
     # Duplicate accept on an already-Accepted row: idempotent, no error, no state change.
     duplicate = accept_assignment(actor=_manager(), assignment_id=result.assignment_id, expected_version=99)
-    assert duplicate.status == "Accepted" and duplicate.changed is False
+    assert duplicate.status == "Accepted" and duplicate.changed is False and duplicate.version == accepted.version
 
     # Accepted -> Declined is disabled (BUSINESS_REQUIREMENTS.md Sec5.6 still [OPEN]).
     with pytest.raises(ValidationError):
@@ -786,6 +786,111 @@ def test_transition_matrix_accept_decline_cancel_duplicate_idempotent(qa_db):
     # terminal-state mismatch, not a version conflict - status is checked before version throughout.
     with pytest.raises(ValidationError):
         decline_assignment(actor=_manager(), assignment_id=result.assignment_id, expected_version=1, decline_reason="x")
+
+
+def test_full_assignment_command_matrix_and_stale_versions(qa_db):
+    import db_client
+    from application.assignments import commands
+    from application.exceptions import ConflictError, ValidationError
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 522)
+    a = commands.create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=522,
+        planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    actions = {
+        "Accepted": lambda v: commands.accept_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=v),
+        "Declined": lambda v: commands.decline_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=v, decline_reason="no"),
+        "Cancelled": lambda v: commands.cancel_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=v),
+        "Released": lambda v: commands.release_assignment(actor=_manager(), assignment_id=a.assignment_id, expected_version=v),
+    }
+    allowed = {"Proposed": {"Accepted", "Declined", "Cancelled"}, "Accepted": {"Cancelled"},
+               "Declined": set(), "Cancelled": set(), "Completed": {"Released"}, "Released": set()}
+    for source, targets in allowed.items():
+        for target, action in actions.items():
+            with db_client.get_engine(qa_db).begin() as conn:
+                conn.execute(text("update driver_assignments set status=:status, version=7 where id=:id"), {"status": source, "id": a.assignment_id})
+                conn.execute(text("update loads set driver_name='Synthetic Assignment Driver', truck_assigned='OLD' where id=522"))
+                before = conn.execute(text("select count(*) from domain_events")).scalar_one()
+            if target in targets:
+                with pytest.raises(ConflictError):
+                    action(6)
+                assert action(7).changed
+            elif target == source:
+                result = action(6)
+                assert not result.changed and result.version == 7
+            else:
+                with pytest.raises(ValidationError):
+                    action(7)
+                with db_client.get_engine(qa_db).connect() as conn:
+                    row = conn.execute(text("select status, version from driver_assignments where id=:id"), {"id": a.assignment_id}).one()
+                    assert tuple(row) == (source, 7)
+                    assert conn.execute(text("select count(*) from domain_events")).scalar_one() == before
+
+
+def test_system_completion_matrix(qa_db):
+    import db_client
+    from application.assignments.commands import complete_assignment_for_load, create_assignment
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 528)
+    a = create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=528,
+        planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    for status in ("Proposed", "Accepted", "Declined", "Cancelled", "Completed", "Released"):
+        with db_client.get_engine(qa_db).begin() as conn:
+            conn.execute(text("update driver_assignments set status=:status, version=7 where id=:id"), {"status": status, "id": a.assignment_id})
+            result = complete_assignment_for_load(conn=conn, load_id=528, actor_display_name="test")
+            row = conn.execute(text("select status, version from driver_assignments where id=:id"), {"id": a.assignment_id}).one()
+        if status == "Accepted":
+            assert result == a.assignment_id and tuple(row) == ("Completed", 8)
+        elif status == "Proposed":
+            assert result == a.assignment_id and tuple(row) == (status, 7)
+        else:
+            assert result is None and tuple(row) == (status, 7)
+
+
+def test_failed_reassignment_keeps_existing_assignment_projection_and_events(qa_db):
+    import db_client
+    from application.assignments.commands import create_assignment
+    from application.exceptions import ConflictError
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 523)
+    args = dict(actor=_manager(), driver_id=d.driver_id, load_id=523,
+                planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    old = create_assignment(**args)
+    with db_client.get_engine(qa_db).connect() as conn:
+        before = conn.execute(text("select driver_name, truck_assigned from loads where id=523")).one()
+        event_count = conn.execute(text("select count(*) from domain_events")).scalar_one()
+    with pytest.raises(ConflictError):
+        create_assignment(**args)
+    with db_client.get_engine(qa_db).connect() as conn:
+        assert conn.execute(text("select driver_name, truck_assigned from loads where id=523")).one() == before
+        assert conn.execute(text("select status from driver_assignments where id=:id"), {"id": old.assignment_id}).scalar_one() == "Proposed"
+        assert conn.execute(text("select count(*) from domain_events")).scalar_one() == event_count
+        assert conn.execute(text("select count(*) from assignment_rejection_log where attempted_load_id=523")).scalar_one() == 1
+
+
+@pytest.mark.parametrize("failed_event", ["assignment", "load"])
+def test_assignment_event_failure_rolls_back_projection_and_assignment(qa_db, monkeypatch, failed_event):
+    import db_client
+    from application.assignments import commands
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 527)
+    with db_client.get_engine(qa_db).connect() as conn:
+        before = conn.execute(text("select count(*) from domain_events")).scalar_one()
+    def fail_event(*args, **kwargs):
+        raise RuntimeError("synthetic event failure")
+    if failed_event == "assignment":
+        monkeypatch.setattr(commands, "_emit_assignment_status_changed", fail_event)
+    else:
+        monkeypatch.setattr("services.dispatch_transition_service._emit_load_assignment_changed_event", fail_event)
+    with pytest.raises(RuntimeError, match="synthetic event failure"):
+        commands.create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=527,
+            planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    with db_client.get_engine(qa_db).connect() as conn:
+        assert conn.execute(text("select count(*) from driver_assignments where load_id=527")).scalar_one() == 0
+        row = conn.execute(text("select driver_name, truck_assigned from loads where id=527")).one()
+        assert not row.driver_name and not row.truck_assigned
+        assert conn.execute(text("select count(*) from domain_events")).scalar_one() == before
 
 
 def test_dispatcher_can_create_assignment_accounting_cannot(qa_db):
@@ -878,6 +983,211 @@ def test_concurrent_overlapping_create_assignment_one_wins_one_conflicts(qa_db):
         results = sorted(pool.map(attempt, [12, 13]))
 
     assert results == ["conflict", "ok"]
+
+
+@pytest.mark.parametrize("other", ["termination", "replacement", "availability", "compliance", "mandatory", "suitability", "renewal"])
+def test_assignment_serializes_with_enrollment_and_compliance_mutations(qa_db, monkeypatch, other):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import db_client
+    from application.assignments import commands as assignment_commands
+    from application.compliance import commands as compliance_commands
+    from application.compliance.queries import get_dispatch_eligibility
+    from application.enrollments import commands as enrollment_commands
+    from application.exceptions import ValidationError
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 524)
+    with db_client.get_engine(qa_db).connect() as conn:
+        item_type = conn.execute(text("select item_type from compliance_item_types order by item_type limit 1")).scalar_one()
+    item = compliance_commands.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type)
+    held, release, started, finished = Event(), Event(), Event(), Event()
+    real_check = assignment_commands.get_dispatch_eligibility
+    def pause_after_check(driver_id, *, conn):
+        result = real_check(driver_id, conn=conn)
+        held.set()
+        assert release.wait(10)
+        return result
+    monkeypatch.setattr(assignment_commands, "get_dispatch_eligibility", pause_after_check)
+    def propose():
+        return assignment_commands.create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=524,
+            planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    def mutate():
+        try:
+            started.set()
+            if other == "termination":
+                try:
+                    enrollment_commands.end_enrollment(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, ended_at_unknown=True)
+                except ValidationError:
+                    return "blocked"
+            elif other == "replacement":
+                enrollment_commands.replace_truck(actor=_manager(), enrollment_id=d.enrollment_id, expected_enrollment_version=1, truck_number="NEW")
+            elif other == "availability":
+                enrollment_commands.set_driver_availability(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, availability="Inactive")
+            elif other == "compliance":
+                compliance_commands.verify_compliance_item(actor=_manager(), item_id=item.item_id, expected_version=1, decision="Rejected")
+            elif other == "suitability":
+                compliance_commands.verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision="Rejected")
+            elif other == "renewal":
+                compliance_commands.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type)
+            else:
+                compliance_commands.set_item_type_mandatory(actor=_manager(), item_type=item_type, expected_is_mandatory=False, is_mandatory=True)
+            return "committed"
+        finally:
+            finished.set()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(propose)
+        assert held.wait(10)
+        second = pool.submit(mutate)
+        try:
+            assert started.wait(10)
+            assert not finished.wait(0.25), f"{other} did not block on assignment's real locks"
+        finally:
+            release.set()
+        assert first.result(timeout=10).status == "Proposed"
+        assert second.result(timeout=10) == ("blocked" if other == "termination" else "committed")
+    if other in {"replacement", "availability", "mandatory", "suitability"}:
+        assert not get_dispatch_eligibility(d.driver_id).eligible
+
+
+@pytest.mark.parametrize("other", ["termination", "replacement", "availability", "compliance", "mandatory", "suitability", "renewal"])
+def test_assignment_rechecks_after_concurrent_mutation_commits(qa_db, monkeypatch, other):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event, get_ident
+    import db_client
+    from application.assignments.commands import create_assignment
+    from application.compliance import commands as compliance
+    from application.enrollments import commands as enrollment
+    from application.exceptions import NotFoundError, ValidationError
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 525)
+    with db_client.get_engine(qa_db).connect() as conn:
+        item_type = conn.execute(text("select item_type from compliance_item_types order by item_type limit 1")).scalar_one()
+    item = compliance.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type)
+    compliance.verify_compliance_item(actor=_manager(), item_id=item.item_id, expected_version=1, decision="Verified")
+    if other in {"compliance", "renewal"}:
+        with db_client.get_engine(qa_db).begin() as conn:
+            conn.execute(text("update compliance_item_types set is_mandatory_for_dispatch=true where item_type=:item"), {"item": item_type})
+            conn.execute(text("update compliance_requirement_configuration set approved=true"))
+    held, release, started, finished = Event(), Event(), Event(), Event()
+    mutator = {"id": None}
+    real_transaction = db_client.transaction
+    @contextmanager
+    def paused_transaction(*args, **kwargs):
+        with real_transaction(*args, **kwargs) as conn:
+            yield conn
+            if get_ident() == mutator["id"]:
+                held.set()
+                assert release.wait(10)
+    monkeypatch.setattr(db_client, "transaction", paused_transaction)
+    def mutate():
+        mutator["id"] = get_ident()
+        if other == "termination":
+            return enrollment.end_enrollment(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, ended_at_unknown=True)
+        if other == "replacement":
+            return enrollment.replace_truck(actor=_manager(), enrollment_id=d.enrollment_id, expected_enrollment_version=1, truck_number="NEW")
+        if other == "availability":
+            return enrollment.set_driver_availability(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, availability="Inactive")
+        if other == "compliance":
+            return compliance.verify_compliance_item(actor=_manager(), item_id=item.item_id, expected_version=2, decision="Rejected")
+        if other == "suitability":
+            return compliance.verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision="Rejected")
+        if other == "renewal":
+            return compliance.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type)
+        return compliance.set_item_type_mandatory(actor=_manager(), item_type=item_type, expected_is_mandatory=False, is_mandatory=True)
+    def propose():
+        started.set()
+        try:
+            create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=525,
+                planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+        except (NotFoundError, ValidationError):
+            return "rejected"
+        finally:
+            finished.set()
+        return "unexpectedly assigned"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(mutate)
+        assert held.wait(10)
+        second = pool.submit(propose)
+        try:
+            assert started.wait(10)
+            assert not finished.wait(0.25), f"proposal did not wait for {other}"
+        finally:
+            release.set()
+        first.result(timeout=10)
+        assert second.result(timeout=10) == "rejected"
+
+
+def test_concurrent_accept_and_cancel_obey_versions_and_projection(qa_db):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    import db_client
+    from application.assignments.commands import accept_assignment, cancel_assignment, create_assignment
+    from application.exceptions import ConflictError, ValidationError
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 526)
+    a = create_assignment(actor=_manager(), driver_id=d.driver_id, load_id=526,
+                          planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+    barrier = Barrier(2)
+    def attempt(action):
+        barrier.wait(timeout=10)
+        try:
+            return action(actor=_manager(), assignment_id=a.assignment_id, expected_version=1).status
+        except (ConflictError, ValidationError):
+            return "rejected"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(attempt, [accept_assignment, cancel_assignment]))
+    assert results.count("rejected") == 1
+    with db_client.get_engine(qa_db).connect() as conn:
+        row = conn.execute(text("select a.status, a.version, l.driver_name, l.truck_assigned from driver_assignments a join loads l on l.id=a.load_id where a.id=:id"), {"id": a.assignment_id}).one()
+    assert row.version == 2
+    if row.status == "Cancelled":
+        assert not row.driver_name and not row.truck_assigned
+    else:
+        assert row.status == "Accepted" and row.driver_name == "Synthetic Assignment Driver" and row.truck_assigned == "OLD"
+
+
+def test_alert_sweep_can_run_during_assignment_without_changing_eligibility(qa_db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import date, timedelta
+    from threading import Event
+    import db_client
+    from application.assignments import commands
+    from application.compliance import commands as compliance
+    from application.compliance.queries import get_dispatch_eligibility
+
+    d = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 529)
+    with db_client.get_engine(qa_db).connect() as conn:
+        item_type = conn.execute(text("select item_type from compliance_item_types order by item_type limit 1")).scalar_one()
+    item = compliance.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type,
+                                            expires_on=(date.today() + timedelta(days=7)).isoformat())
+    compliance.verify_compliance_item(actor=_manager(), item_id=item.item_id, expected_version=1, decision="Verified")
+    with db_client.get_engine(qa_db).begin() as conn:
+        conn.execute(text("update compliance_item_types set is_mandatory_for_dispatch=true where item_type=:item"), {"item": item_type})
+        conn.execute(text("update compliance_requirement_configuration set approved=true"))
+    held, release = Event(), Event()
+    real_check = commands.get_dispatch_eligibility
+    def pause(driver_id, *, conn):
+        result = real_check(driver_id, conn=conn)
+        held.set()
+        assert release.wait(10)
+        return result
+    monkeypatch.setattr(commands, "get_dispatch_eligibility", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(commands.create_assignment, actor=_manager(), driver_id=d.driver_id, load_id=529,
+                             planned_starts_at="2098-01-02T08:00:00Z", planned_ends_at="2098-01-02T09:00:00Z")
+        assert held.wait(10)
+        try:
+            result = pool.submit(compliance.run_compliance_alert_sweep).result(timeout=10)
+            assert result.checked_thresholds == 3 and result.alerts_created == 3
+        finally:
+            release.set()
+        assert future.result(timeout=10).status == "Proposed"
+    assert get_dispatch_eligibility(d.driver_id).eligible
 
 
 def test_apply_transition_creates_eligible_assignment_and_completes_it_on_delivery(qa_db):
