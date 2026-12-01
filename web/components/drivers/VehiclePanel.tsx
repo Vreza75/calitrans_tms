@@ -30,24 +30,39 @@ const EMPTY_FORM = {
 // own contract that a replacement truck is never presumed suitable.
 export function VehiclePanel({ driver }: Props) {
   const { hasPermission } = useAuth();
-  const replaceTruck = useReplaceTruck(driver.enrollment_id ?? 0);
+  const [draft, setDraft] = useState<{ enrollmentId: number; version: number } | null>(null);
+  const replaceTruck = useReplaceTruck(draft?.enrollmentId ?? driver.enrollment_id ?? 0);
   const [form, setForm] = useState(EMPTY_FORM);
 
+  const canManage = hasPermission(DRIVER_ENROLLMENT_MANAGE_PERMISSION);
   const canReplace =
-    hasPermission(DRIVER_ENROLLMENT_MANAGE_PERMISSION) &&
+    canManage &&
     driver.enrollment_id !== null &&
-    driver.enrollment_status === "Active";
+    driver.enrollment_status === "Active" &&
+    driver.enrollment_version !== null;
+  const targetChanged = draft !== null && (!canReplace || draft.enrollmentId !== driver.enrollment_id);
+  const conflict = replaceTruck.error instanceof ApiError && replaceTruck.error.status === 409;
+  const editingDisabled = replaceTruck.isPending || targetChanged || conflict;
+
+  function discardDraft() {
+    setForm(EMPTY_FORM);
+    setDraft(null);
+    replaceTruck.reset();
+  }
 
   function set<K extends keyof typeof EMPTY_FORM>(key: K, value: string) {
+    const { enrollment_id, enrollment_version } = driver;
+    if (!canReplace || enrollment_id === null || enrollment_version === null || targetChanged || conflict) return;
+    setDraft((current) => current ?? { enrollmentId: enrollment_id, version: enrollment_version });
     setForm((prev) => ({ ...prev, [key]: value }));
   }
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (replaceTruck.isPending || driver.enrollment_version === null) return;
+    if (!draft || targetChanged || conflict || replaceTruck.isPending) return;
     replaceTruck.mutate(
       {
-        expected_enrollment_version: driver.enrollment_version,
+        expected_enrollment_version: draft.version,
         truck_number: form.truck_number || null,
         vin: form.vin || null,
         license_plate: form.license_plate || null,
@@ -60,7 +75,7 @@ export function VehiclePanel({ driver }: Props) {
         last_inspection_on: form.last_inspection_on || null,
         inspection_result: form.inspection_result || null,
       },
-      { onSuccess: () => setForm(EMPTY_FORM) },
+      { onSuccess: discardDraft },
     );
   }
 
@@ -106,7 +121,7 @@ export function VehiclePanel({ driver }: Props) {
         )}
       </dl>
 
-      {canReplace && (
+      {canManage && (canReplace || draft) && (
         <form onSubmit={handleSubmit} aria-label="Replace truck">
           <h3>Replace Truck</h3>
           <div className="field">
@@ -115,7 +130,7 @@ export function VehiclePanel({ driver }: Props) {
               id={`replace-truck-number-${driver.driver_id}`}
               value={form.truck_number}
               onChange={(event) => set("truck_number", event.target.value)}
-              disabled={replaceTruck.isPending}
+              disabled={editingDisabled}
             />
           </div>
           <div className="field">
@@ -124,7 +139,7 @@ export function VehiclePanel({ driver }: Props) {
               id={`replace-truck-vin-${driver.driver_id}`}
               value={form.vin}
               onChange={(event) => set("vin", event.target.value)}
-              disabled={replaceTruck.isPending}
+              disabled={editingDisabled}
             />
           </div>
           <div className="field">
@@ -133,7 +148,7 @@ export function VehiclePanel({ driver }: Props) {
               id={`replace-truck-plate-${driver.driver_id}`}
               value={form.license_plate}
               onChange={(event) => set("license_plate", event.target.value)}
-              disabled={replaceTruck.isPending}
+              disabled={editingDisabled}
             />
           </div>
           <div className="field">
@@ -143,7 +158,7 @@ export function VehiclePanel({ driver }: Props) {
               type="number"
               value={form.truck_year}
               onChange={(event) => set("truck_year", event.target.value)}
-              disabled={replaceTruck.isPending}
+              disabled={editingDisabled}
             />
           </div>
           <div className="field">
@@ -152,7 +167,7 @@ export function VehiclePanel({ driver }: Props) {
               id={`replace-truck-make-${driver.driver_id}`}
               value={form.truck_make}
               onChange={(event) => set("truck_make", event.target.value)}
-              disabled={replaceTruck.isPending}
+              disabled={editingDisabled}
             />
           </div>
           <div className="field">
@@ -161,7 +176,7 @@ export function VehiclePanel({ driver }: Props) {
               id={`replace-truck-registration-${driver.driver_id}`}
               value={form.registration_number}
               onChange={(event) => set("registration_number", event.target.value)}
-              disabled={replaceTruck.isPending}
+              disabled={editingDisabled}
             />
           </div>
           <div className="field">
@@ -171,21 +186,23 @@ export function VehiclePanel({ driver }: Props) {
               type="date"
               value={form.registration_expires_on}
               onChange={(event) => set("registration_expires_on", event.target.value)}
-              disabled={replaceTruck.isPending}
+              disabled={editingDisabled}
             />
           </div>
 
-          {replaceTruck.isError && (
+          {targetChanged && <p role="alert">The active enrollment changed. Discard this truck draft before editing again.</p>}
+          {replaceTruck.isError && !targetChanged && (
             <p role="alert" className="field-error">
               {replaceTruck.error instanceof ApiError && replaceTruck.error.status === 409
-                ? "This enrollment was changed by someone else - the refreshed vehicle is now shown above."
+                ? "This enrollment was changed by someone else. Discard this truck draft and review the current vehicle before editing again."
                 : replaceTruck.error instanceof ApiError
                   ? replaceTruck.error.message
                   : "Unable to replace this truck."}
             </p>
           )}
 
-          <button type="submit" disabled={replaceTruck.isPending}>
+          {draft && <button type="button" onClick={discardDraft} disabled={replaceTruck.isPending}>Discard truck draft</button>}
+          <button type="submit" disabled={!draft || editingDisabled}>
             {replaceTruck.isPending ? "Saving..." : "Replace Truck"}
           </button>
         </form>

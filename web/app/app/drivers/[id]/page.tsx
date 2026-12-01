@@ -33,17 +33,22 @@ type Tab = (typeof TABS)[number];
 // permission check that produced it.
 export default function DriverDetailPage() {
   const params = useParams<{ id: string }>();
-  const driverId = Number(params.id);
+  const parsedId = Number(params.id);
+  const driverId = /^[1-9]\d*$/.test(params.id) && Number.isSafeInteger(parsedId) ? parsedId : null;
   const [activeTab, setActiveTab] = useState<Tab>("Profile");
+  const [vehicleHistory, setVehicleHistory] = useState<{ driverId: number; enrollmentId: number } | null>(null);
   const { currentUser, hasPermission } = useAuth();
 
-  const connectionState = useRealtimeChannels(["drivers", "enrollments"]);
+  const isVisible = Boolean(currentUser?.owner_operator_workspace_visible);
   const canView = hasPermission(DRIVER_OPERATIONAL_VIEW_PERMISSION);
+  const canViewVehicleHistory = hasPermission("driver_compliance:view_sensitive");
+  const canLoad = isVisible && canView && driverId !== null;
+  const connectionState = useRealtimeChannels(canLoad ? ["drivers", "enrollments"] : []);
   const { data, isLoading, isError, error, isFetching } = useDriverDetail(
-    Number.isFinite(driverId) ? driverId : null,
+    driverId, { enabled: canLoad },
   );
 
-  if (!currentUser?.owner_operator_workspace_visible) {
+  if (!isVisible) {
     return (
       <section>
         <div className="page-header">
@@ -67,6 +72,18 @@ export default function DriverDetailPage() {
     );
   }
 
+  if (driverId === null) {
+    return (
+      <section>
+        <Link href="/app/drivers">&larr; Back to Drivers</Link>
+        <h1>Driver</h1>
+        <p role="alert" className="field-error">Invalid driver ID.</p>
+      </section>
+    );
+  }
+
+  const selectedEnrollmentId = vehicleHistory?.driverId === driverId ? vehicleHistory.enrollmentId : null;
+
   return (
     <section>
       <div className="page-header">
@@ -88,7 +105,7 @@ export default function DriverDetailPage() {
       )}
 
       {data && (
-        <>
+        <div key={data.driver_id}>
           <dl className="detail-grid">
             <div className="detail-grid__row">
               <dt>Driver #</dt>
@@ -144,18 +161,31 @@ export default function DriverDetailPage() {
             <>
               <EnrollmentPanel driver={data} />
               <h3>Enrollment History</h3>
-              <EnrollmentHistoryList driverId={data.driver_id} />
+              <EnrollmentHistoryList
+                driverId={data.driver_id}
+                onViewVehicles={canViewVehicleHistory ? (enrollmentId) => {
+                  setVehicleHistory({ driverId: data.driver_id, enrollmentId });
+                  setActiveTab("Vehicle");
+                } : undefined}
+              />
             </>
           )}
 
           {activeTab === "Vehicle" && (
             <>
-              <VehiclePanel driver={data} />
-              <h3>Vehicle History</h3>
-              <VehicleHistoryList enrollmentId={data.enrollment_id} />
+              {selectedEnrollmentId === null && <VehiclePanel driver={data} />}
+              {canViewVehicleHistory && (
+                <>
+                  <h3>Vehicle History{selectedEnrollmentId !== null ? ` for Enrollment #${selectedEnrollmentId}` : ""}</h3>
+                  {selectedEnrollmentId !== null && (
+                    <button type="button" onClick={() => setVehicleHistory(null)}>Show latest enrollment history</button>
+                  )}
+                  <VehicleHistoryList enrollmentId={selectedEnrollmentId ?? data.enrollment_id} />
+                </>
+              )}
             </>
           )}
-        </>
+        </div>
       )}
     </section>
   );

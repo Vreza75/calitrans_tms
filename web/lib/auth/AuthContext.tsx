@@ -15,6 +15,7 @@
 // script running on the page (XSS risk, same as localStorage) - a
 // cookie-based session is the recommended follow-up before this client
 // carries real production traffic. See docs/architecture/WEB_CLIENT.md.
+import { QueryClientContext } from "@tanstack/react-query";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 
 import { ApiError, apiClient, setTokenGetter, setUnauthorizedHandler } from "@/lib/api/client";
@@ -40,18 +41,16 @@ type AuthContextValue = AuthState & {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const queryClient = useContext(QueryClientContext);
   const [state, setState] = useState<AuthState>({ token: null, currentUser: null, status: "loading" });
 
-  // setTokenGetter/setUnauthorizedHandler wire the API client to this
-  // context without a circular import (see lib/api/client.ts).
-  useEffect(() => {
-    setTokenGetter(() => state.token);
-  }, [state.token]);
-
+  // Keep the transport token and the shared query cache aligned with the session.
   const signOut = useCallback(() => {
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    setTokenGetter(() => null);
+    queryClient?.clear();
     setState({ token: null, currentUser: null, status: "unauthenticated" });
-  }, []);
+  }, [queryClient]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => signOut());
@@ -62,6 +61,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setTokenGetter(() => token);
     try {
       const me = await apiClient.get<MeResponse>("/api/v1/me");
+      if (sessionStorage.getItem(SESSION_STORAGE_KEY) !== token) return;
       setState({ token, currentUser: me, status: "authenticated" });
     } catch (error) {
       // Only a real 401 means the token itself is invalid/expired - clear
@@ -71,14 +71,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // failed-but-retryable instead of forcing a logout on every
       // refresh that happens to race a flaky /me call.
       if (error instanceof ApiError && error.status === 401) {
-        sessionStorage.removeItem(SESSION_STORAGE_KEY);
-        setState({ token: null, currentUser: null, status: "unauthenticated" });
+        signOut();
         return;
       }
-      setState((prev) => ({ ...prev, status: "loading" }));
+      if (sessionStorage.getItem(SESSION_STORAGE_KEY) === token) {
+        setState((prev) => ({ ...prev, status: "loading" }));
+      }
       throw error;
     }
-  }, []);
+  }, [signOut]);
 
   // Bootstrap from a previous tab session on first mount - a genuine
   // "synchronize with an external system" effect (STEP 10), not derived
@@ -98,6 +99,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // still propagates to the login form there.
       });
     } else {
+      setTokenGetter(() => null);
       setState((prev) => ({ ...prev, status: "unauthenticated" }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -108,9 +110,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       email,
       password,
     });
+    setState({ token: null, currentUser: null, status: "loading" });
+    queryClient?.clear();
     sessionStorage.setItem(SESSION_STORAGE_KEY, result.token);
     await loadCurrentUser(result.token);
-  }, [loadCurrentUser]);
+  }, [loadCurrentUser, queryClient]);
 
   const value = useMemo<AuthContextValue>(() => {
     const permissions = state.currentUser?.permissions ?? [];

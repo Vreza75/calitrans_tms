@@ -61,9 +61,9 @@ function useInvalidateDriverWorkspace() {
 // useLoadWorkspace.ts::useUpdateLoadFields), so the untouched/refreshed
 // fields pick up the other writer's values. The component keeps the
 // user's own unsaved dirty input regardless.
-function invalidateOn409(invalidate: () => void) {
+function invalidateOn409(invalidate: () => Promise<void>) {
   return (error: unknown) => {
-    if (error instanceof ApiError && error.status === 409) invalidate();
+    if (error instanceof ApiError && error.status === 409) return invalidate();
   };
 }
 

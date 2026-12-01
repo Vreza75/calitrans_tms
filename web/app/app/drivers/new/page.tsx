@@ -8,7 +8,7 @@ import { useAuth } from "@/lib/auth/AuthContext";
 
 export default function NewDriverPage() {
   const router = useRouter();
-  const { currentUser } = useAuth();
+  const { currentUser, hasPermission } = useAuth();
 
   if (!currentUser?.owner_operator_workspace_visible) {
     return (
@@ -30,7 +30,11 @@ export default function NewDriverPage() {
         </div>
       </div>
 
-      <DriverCreateForm onCreated={(driverId) => router.push(`/app/drivers/${driverId}`)} />
+      {hasPermission("master_data:edit") ? (
+        <DriverCreateForm onCreated={(driverId) => router.push(`/app/drivers/${driverId}`)} />
+      ) : (
+        <p role="alert" className="field-error">You do not have permission to add drivers.</p>
+      )}
     </section>
   );
 }

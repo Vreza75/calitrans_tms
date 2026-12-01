@@ -19,7 +19,8 @@ type Props = {
 // form never invents a date by defaulting to today.
 export function EnrollmentPanel({ driver }: Props) {
   const { hasPermission } = useAuth();
-  const endEnrollment = useEndEnrollment(driver.enrollment_id ?? 0);
+  const [endDraft, setEndDraft] = useState<{ enrollmentId: number; version: number } | null>(null);
+  const endEnrollment = useEndEnrollment(endDraft?.enrollmentId ?? driver.enrollment_id ?? 0);
   const createEnrollment = useCreateEnrollment(driver.driver_id);
   const [endedAt, setEndedAt] = useState("");
   const [endedAtUnknown, setEndedAtUnknown] = useState(false);
@@ -30,15 +31,34 @@ export function EnrollmentPanel({ driver }: Props) {
 
   const isActive = driver.enrollment_id !== null && driver.enrollment_status === "Active";
 
+  const targetChanged = endDraft !== null && (!isActive || endDraft.enrollmentId !== driver.enrollment_id);
+  const conflict = endEnrollment.error instanceof ApiError && endEnrollment.error.status === 409;
+
+  function startEndDraft() {
+    const { enrollment_id, enrollment_version } = driver;
+    if (enrollment_id === null || enrollment_version === null) return;
+    setEndDraft((current) => current ?? { enrollmentId: enrollment_id, version: enrollment_version });
+  }
+
+  function discardEndDraft() {
+    setEndDraft(null);
+    setEndedAt("");
+    setEndedAtUnknown(false);
+    endEnrollment.reset();
+  }
+
   function handleEnd(event: React.FormEvent) {
     event.preventDefault();
-    if (endEnrollment.isPending || driver.enrollment_version === null) return;
+    if (!endDraft || targetChanged || conflict || endEnrollment.isPending) return;
     if (!endedAt && !endedAtUnknown) return;
-    endEnrollment.mutate({
-      expected_version: driver.enrollment_version,
-      ended_at: endedAtUnknown ? null : endedAt,
-      ended_at_unknown: endedAtUnknown,
-    });
+    endEnrollment.mutate(
+      {
+        expected_version: endDraft.version,
+        ended_at: endedAtUnknown ? null : endedAt,
+        ended_at_unknown: endedAtUnknown,
+      },
+      { onSuccess: discardEndDraft },
+    );
   }
 
   function handleEnroll(event: React.FormEvent) {
@@ -51,7 +71,7 @@ export function EnrollmentPanel({ driver }: Props) {
     );
   }
 
-  if (isActive) {
+  if (isActive || endDraft) {
     return (
       <form onSubmit={handleEnd} aria-label="End enrollment">
         <h3>End Enrollment</h3>
@@ -61,8 +81,8 @@ export function EnrollmentPanel({ driver }: Props) {
             id={`end-enrollment-date-${driver.driver_id}`}
             type="date"
             value={endedAt}
-            onChange={(event) => setEndedAt(event.target.value)}
-            disabled={endEnrollment.isPending || endedAtUnknown}
+            onChange={(event) => { startEndDraft(); setEndedAt(event.target.value); }}
+            disabled={endEnrollment.isPending || endedAtUnknown || targetChanged || conflict}
           />
         </div>
         <div className="field">
@@ -71,22 +91,26 @@ export function EnrollmentPanel({ driver }: Props) {
               id={`end-enrollment-unknown-${driver.driver_id}`}
               type="checkbox"
               checked={endedAtUnknown}
-              onChange={(event) => setEndedAtUnknown(event.target.checked)}
-              disabled={endEnrollment.isPending}
+              onChange={(event) => { startEndDraft(); setEndedAtUnknown(event.target.checked); }}
+              disabled={endEnrollment.isPending || targetChanged || conflict}
             />{" "}
             End date unknown
           </label>
         </div>
 
-        {endEnrollment.isError && (
+        {targetChanged && <p role="alert">The active enrollment changed. Discard this termination draft before continuing.</p>}
+        {endEnrollment.isError && !targetChanged && (
           <p role="alert" className="field-error">
-            {endEnrollment.error instanceof ApiError
-              ? endEnrollment.error.message
-              : "Unable to end this enrollment."}
+            {conflict
+              ? "This enrollment changed. Discard this termination draft and review the updated enrollment before continuing."
+              : endEnrollment.error instanceof ApiError
+                ? endEnrollment.error.message
+                : "Unable to end this enrollment."}
           </p>
         )}
 
-        <button type="submit" disabled={(!endedAt && !endedAtUnknown) || endEnrollment.isPending}>
+        {endDraft && <button type="button" onClick={discardEndDraft} disabled={endEnrollment.isPending}>Discard termination draft</button>}
+        <button type="submit" disabled={!endDraft || targetChanged || conflict || (!endedAt && !endedAtUnknown) || endEnrollment.isPending}>
           {endEnrollment.isPending ? "Ending..." : "End Enrollment"}
         </button>
       </form>

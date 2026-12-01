@@ -23,10 +23,10 @@ export function useDriverRoster(filters: DriverRosterFilters, options: { enabled
 
 // Phase 10D-5B: GET /api/v1/drivers/{id} - same role-based projection as
 // the roster (api/routers/drivers.py::_project), just one row.
-export function useDriverDetail(driverId: number | null) {
+export function useDriverDetail(driverId: number | null, options: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: driverKeys.detail(driverId ?? ""),
     queryFn: ({ signal }) => apiClient.get<DriverRosterEntry>(`/api/v1/drivers/${driverId}`, signal),
-    enabled: driverId !== null,
+    enabled: driverId !== null && (options.enabled ?? true),
   });
 }

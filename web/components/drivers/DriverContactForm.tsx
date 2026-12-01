@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useState } from "react";
 
 import { useAuth } from "@/lib/auth/AuthContext";
 import { ApiError } from "@/lib/api/client";
@@ -27,8 +27,8 @@ export function DriverContactForm({ driver }: Props) {
   const { hasPermission } = useAuth();
   const updateContact = useUpdateDriverContact(driver.driver_id);
   const [edits, setEdits] = useState<Record<string, string>>({});
-  const [conflict, setConflict] = useState(false);
-  const baseVersionRef = useRef<string | null>(null);
+  const [baseVersion, setBaseVersion] = useState<string | null>(null);
+  const conflict = updateContact.error instanceof ApiError && updateContact.error.status === 409;
 
   if (!hasPermission(DRIVER_OPERATIONAL_EDIT_PERMISSION)) return null;
 
@@ -37,35 +37,32 @@ export function DriverContactForm({ driver }: Props) {
   }
 
   function handleChange(key: string, value: string) {
-    if (Object.keys(edits).length === 0) baseVersionRef.current = driver.updated_at;
+    if (conflict) return;
+    if (Object.keys(edits).length === 0) setBaseVersion(driver.updated_at);
     setEdits((prev) => ({ ...prev, [key]: value }));
   }
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (Object.keys(edits).length === 0 || updateContact.isPending) return;
-    setConflict(false);
+    if (Object.keys(edits).length === 0 || updateContact.isPending || conflict || baseVersion === null) return;
     updateContact.mutate(
-      { ...edits, expected_updated_at: baseVersionRef.current ?? driver.updated_at ?? "" },
+      { ...edits, expected_updated_at: baseVersion },
       {
         onSuccess: () => {
           setEdits({});
-          baseVersionRef.current = null;
-        },
-        onError: (error) => {
-          if (error instanceof ApiError && error.status === 409) setConflict(true);
+          setBaseVersion(null);
         },
       },
     );
   }
 
-  function handleDiscardAndReload() {
+  function handleDiscard() {
     setEdits({});
-    setConflict(false);
-    baseVersionRef.current = null;
+    updateContact.reset();
+    setBaseVersion(null);
   }
 
-  const hasChanges = Object.keys(edits).length > 0;
+  const hasChanges = Object.keys(edits).length > 0 && baseVersion !== null;
 
   return (
     <form onSubmit={handleSubmit} aria-label="Edit driver contact">
@@ -77,18 +74,18 @@ export function DriverContactForm({ driver }: Props) {
             value={displayValue(key)}
             onChange={(event) => handleChange(key, event.target.value)}
             disabled={updateContact.isPending}
+            readOnly={conflict}
           />
         </div>
       ))}
 
       {conflict && (
         <p role="alert" className="field-error">
-          This driver was changed by someone else since you opened it. Your unsaved edits above are kept - review
-          the refreshed fields and save again when ready, or{" "}
-          <button type="button" onClick={handleDiscardAndReload}>
-            discard my edits and reload the latest values
+          This driver changed while you were editing. Copy any draft values you want to keep, then{" "}
+          <button type="button" onClick={handleDiscard}>
+            discard my edits and review the current values
           </button>
-          .
+          {" "}before starting a new edit.
         </p>
       )}
       {updateContact.isError && !conflict && (
@@ -98,7 +95,7 @@ export function DriverContactForm({ driver }: Props) {
       )}
       {updateContact.isSuccess && <p className="inline-status">Saved.</p>}
 
-      <button type="submit" disabled={!hasChanges || updateContact.isPending}>
+      <button type="submit" disabled={!hasChanges || updateContact.isPending || conflict}>
         {updateContact.isPending ? "Saving..." : "Save Contact Info"}
       </button>
     </form>

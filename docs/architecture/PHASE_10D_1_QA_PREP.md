@@ -751,3 +751,25 @@ Builds on 10D-5A's certified HEAD `d5b13d6`. Every mutation below is a thin UI w
 **Explicitly not shipped (out of this subphase's scope, per instruction):** compliance verification workspace (10D-5C), Dispatch Board planned-window dialog extension (ships with 10D-4's production activation per plan Sec2.11/finding #8, not this UI pass), `web/e2e/*.spec.ts` (10D-5E), regulatory activation, production access. No page-level routing test for `drivers/[id]/page.tsx` itself was written — mirrors this codebase's existing precedent (`loads/[id]/page.tsx` is likewise untested at the routing layer; its sub-components `EditForm`/`NotesEditor`/`QuickActions` are tested directly, exactly as this entry's components are).
 
 **CLOSED — PASS** for 10D-5B's own bounded scope (driver detail/creation/profile/contact, availability, enrollment lifecycle, vehicle/truck-replacement UI). Does not by itself satisfy the plan's full "10D-5 gate" — 10D-5C (compliance verification workspace) and 10D-5D/E (assignment UI, planned-window extension, e2e specs) remain open. Production activation and regulatory approval remain untouched.
+
+## Phase 10D-5B independent review remediation
+
+Review baseline: c3e3bf6d6e94cf5461427e231fe084454a7be40e on phase-10d-owner-operator-management.
+
+| Finding | Correction and regression evidence |
+|---|---|
+| B01 (P1) | VehiclePanel snapshots enrollment ID and version with the first input change. Component tests refresh the same enrollment before submit and verify the old version reaches the API. They replace the active enrollment mid-draft and verify submission is blocked and the draft remains visible. A 409 requires explicit discard before a new draft can use a refreshed version. |
+| B02 (P1) | EnrollmentPanel snapshots enrollment ID and version when the end date or explicit unknown control changes. Component tests cover refresh, stale submission, changed enrollment identity, and discard followed by a fresh draft. |
+| B03 (P2) | Driver detail requires workspace visibility, operational-view permission, and a positive safe decimal ID before fetching or subscribing. Page tests verify zero detail requests for hidden, unauthorized, and invalid routes, a scoped 404 message for a valid missing ID, and a permission notice on the direct create route. |
+| B04 (P2) | Enrollment History links authorized users to each enrollment's read-only vehicle history. Page tests open a former enrollment, verify the correct endpoint and absence of a mutation form, and return to the latest enrollment. Dispatcher and accounting sessions have no vehicle-history action or fetch. |
+| B05 (P2) | Profile/contact keep their edit-start token and preserve the draft on 409. Save stays disabled until explicit discard. Both component tests verify stale retries are blocked and a new edit captures the refreshed token. The 409 hook awaits driver-workspace query invalidation. |
+| Session cache (P1) | The persistent QueryClient clears at sign-out and credential changes. Same-tab tests exercise the actual AuthProvider, QueryProvider, and driver page for manager-to-dispatcher and manager-to-accounting transitions. They verify manager detail and vehicle history are evicted and the new role receives its own projection. |
+| Cross-origin PATCH (P2) | Added PATCH to the configured-origin CORS methods after both edit preflights reproduced method rejection. HTTP tests exercise both profile and contact preflights with the authorization and content-type headers. |
+
+The two enrollment forms require an input change to start a draft. Contact and profile conflict recovery requires an explicit discard and a new edit. The earlier implementation evidence understated driver creation (optional truck number) and overstated the replacement form's editable fields. Weight, value, last inspection date, and inspection result remain outside this remediation.
+
+Driver, enrollment, and assignment commands, server-side permissions, maintenance mode, and database safeguards retain their certified implementations. The generated API contract matched independent regeneration. Backend regression used a tracked-files-only export with the API and test changes applied, excluding checkout-local configuration and credentials. Browser E2E certification remains deferred to 10D-5E/6.
+
+**Regression results.** Backend pytest: 1676 passed, 200 skipped (including both new preflight tests in the passing count). Frontend Vitest: 172 passed across 19 files. Python compilation, ESLint, TypeScript, OpenAPI comparison, and git diff checks passed.
+
+**Engineering disposition.** PASS for 10D-5B remediation. The full 10D-5 and production release gates remain HOLD pending the deferred certification.

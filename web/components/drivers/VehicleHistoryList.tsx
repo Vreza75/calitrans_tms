@@ -14,9 +14,10 @@ type Props = {
 // require_permission server-side.
 export function VehicleHistoryList({ enrollmentId }: Props) {
   const { hasPermission } = useAuth();
-  const { data, isLoading, isError, error } = useVehicleHistory(enrollmentId);
+  const canView = hasPermission(DRIVER_COMPLIANCE_VIEW_SENSITIVE_PERMISSION);
+  const { data, isLoading, isError, error } = useVehicleHistory(canView ? enrollmentId : null);
 
-  if (!hasPermission(DRIVER_COMPLIANCE_VIEW_SENSITIVE_PERMISSION)) return null;
+  if (!canView) return null;
   if (isLoading) return <p role="status">Loading vehicle history...</p>;
   if (isError) {
     return (

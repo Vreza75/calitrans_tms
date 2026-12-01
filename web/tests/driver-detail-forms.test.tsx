@@ -45,7 +45,7 @@ function withPermission(canDo: boolean) {
 
 function renderWithClient(ui: React.ReactElement) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>);
+  return render(ui, { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> });
 }
 
 function operationalDriver(overrides: Partial<DriverRosterEntry> = {}): DriverRosterEntry {
@@ -105,11 +105,7 @@ describe("DriverContactForm", () => {
     fireEvent.change(screen.getByLabelText("Phone"), { target: { value: "555-9999" } });
 
     const refreshed = operationalDriver({ email: "someone-else-set-this@example.com" });
-    rerender(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-        <DriverContactForm driver={refreshed} />
-      </QueryClientProvider>,
-    );
+    rerender(<DriverContactForm driver={refreshed} />);
 
     expect(screen.getByLabelText("Email")).toHaveValue("someone-else-set-this@example.com");
     expect(screen.getByLabelText("Phone")).toHaveValue("555-9999");
@@ -123,11 +119,7 @@ describe("DriverContactForm", () => {
 
     fireEvent.change(screen.getByLabelText("Phone"), { target: { value: "555-9999" } });
     const afterSomeonesSave = operationalDriver({ updated_at: "2026-11-30T01:00:00Z" });
-    rerender(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-        <DriverContactForm driver={afterSomeonesSave} />
-      </QueryClientProvider>,
-    );
+    rerender(<DriverContactForm driver={afterSomeonesSave} />);
 
     screen.getByRole("button", { name: "Save Contact Info" }).click();
 
@@ -146,7 +138,7 @@ describe("DriverContactForm", () => {
     fireEvent.change(screen.getByLabelText("Phone"), { target: { value: "555-9999" } });
     screen.getByRole("button", { name: "Save Contact Info" }).click();
 
-    await waitFor(() => expect(screen.getByText(/changed by someone else/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/changed while you were editing/)).toBeInTheDocument());
     expect(screen.getByLabelText("Phone")).toHaveValue("555-9999");
 
     fireEvent.click(screen.getByRole("button", { name: /discard my edits/ }));
@@ -336,10 +328,10 @@ describe("VehiclePanel", () => {
     postMock.mockRejectedValue(new ApiError(409, "conflict"));
     renderWithClient(<VehiclePanel driver={operationalDriver()} />);
 
+    fireEvent.change(screen.getByLabelText("Truck Number"), { target: { value: "TX-200" } });
     fireEvent.click(screen.getByRole("button", { name: "Replace Truck" }));
-    await waitFor(() =>
-      expect(screen.getByText(/enrollment was changed by someone else - the refreshed vehicle/)).toBeInTheDocument(),
-    );
+    expect(await screen.findByText(/enrollment was changed by someone else/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Replace Truck" })).toBeDisabled();
   });
 });
 
@@ -394,5 +386,85 @@ describe("DriverCreateForm", () => {
 
     await waitFor(() => expect(screen.getByText("Unable to create this driver.")).toBeInTheDocument());
     expect(onCreated).not.toHaveBeenCalled();
+  });
+});
+
+describe.each(["truck replacement", "enrollment termination"] as const)("%s draft target", (action) => {
+  const truck = action === "truck replacement";
+  const button = truck ? "Replace Truck" : "End Enrollment";
+  const renderPanel = (driver: DriverRosterEntry) =>
+    truck ? <VehiclePanel driver={driver} /> : <EnrollmentPanel driver={driver} />;
+  const editDraft = () => {
+    if (truck) fireEvent.change(screen.getByLabelText("Truck Number"), { target: { value: "TX-DRAFT" } });
+    else fireEvent.click(screen.getByLabelText("End date unknown"));
+  };
+
+  it("keeps the original version after a refresh and requires discard after 409", async () => {
+    withPermission(true);
+    const { ApiError } = await import("@/lib/api/client");
+    postMock.mockRejectedValueOnce(new ApiError(409, "conflict")).mockResolvedValueOnce({ ok: true });
+    const view = renderWithClient(renderPanel(operationalDriver()));
+    editDraft();
+    view.rerender(renderPanel(operationalDriver({ enrollment_version: 4 })));
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    await screen.findByRole("alert");
+    const expectedField = truck ? "expected_enrollment_version" : "expected_version";
+    expect(postMock).toHaveBeenNthCalledWith(1,
+      "/api/v1/enrollments/10/" + (truck ? "replace-truck" : "end"), expect.objectContaining({ [expectedField]: 3 }));
+    expect(screen.getByRole("button", { name: button })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /discard .* draft/i }));
+    editDraft();
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    await waitFor(() => expect(postMock).toHaveBeenNthCalledWith(2,
+      "/api/v1/enrollments/10/" + (truck ? "replace-truck" : "end"), expect.objectContaining({ [expectedField]: 4 })));
+  });
+
+  it("blocks and preserves the draft when the active enrollment changes", () => {
+    withPermission(true);
+    const view = renderWithClient(renderPanel(operationalDriver()));
+    editDraft();
+    view.rerender(renderPanel(operationalDriver({ enrollment_id: 11, enrollment_version: 1 })));
+    expect(screen.getByRole("alert")).toHaveTextContent("The active enrollment changed");
+    expect(screen.getByRole("button", { name: button })).toBeDisabled();
+    fireEvent.submit(screen.getByRole("form"));
+    expect(postMock).not.toHaveBeenCalled();
+    if (truck) expect(screen.getByLabelText("Truck Number")).toHaveValue("TX-DRAFT");
+    else expect(screen.getByLabelText("End date unknown")).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: /discard .* draft/i }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: button })).toBeDisabled();
+  });
+});
+
+describe.each(["contact", "profile"] as const)("%s conflict recovery", (kind) => {
+  it("blocks stale retries and pins a new token after explicit discard", async () => {
+    withPermission(true);
+    const { ApiError } = await import("@/lib/api/client");
+    patchMock.mockRejectedValueOnce(new ApiError(409, "conflict")).mockResolvedValueOnce({ ok: true });
+    const contact = kind === "contact";
+    const label = contact ? "Phone" : "Driver Name";
+    const button = contact ? "Save Contact Info" : "Save Profile";
+    const version = "2026-11-30T01:00:00Z";
+    const renderForm = (fresh: boolean) => {
+      const changes = fresh ? { updated_at: version, phone: "555-2222", driver_name: "Fresh Name" } : {};
+      return contact ? <DriverContactForm driver={operationalDriver(changes)} /> :
+        <DriverProfileForm driver={sensitiveDriver(changes)} />;
+    };
+    const view = renderWithClient(renderForm(false));
+    fireEvent.change(screen.getByLabelText(label), { target: { value: "Local draft" } });
+    view.rerender(renderForm(true));
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    await screen.findByRole("alert");
+    expect(patchMock.mock.calls[0][1].expected_updated_at).toBe("2026-11-30T00:00:00Z");
+    expect(screen.getByLabelText(label)).toHaveValue("Local draft");
+    expect(screen.getByRole("button", { name: button })).toBeDisabled();
+    fireEvent.submit(screen.getByRole("form"));
+    expect(patchMock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /discard my edits/i }));
+    expect(screen.getByLabelText(label)).toHaveValue(contact ? "555-2222" : "Fresh Name");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(label), { target: { value: "Reviewed edit" } });
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    await waitFor(() => expect(patchMock.mock.calls[1][1].expected_updated_at).toBe(version));
   });
 });

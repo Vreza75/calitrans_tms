@@ -4,9 +4,10 @@ import { useEnrollmentHistory } from "@/lib/api/useDriverWorkspace";
 
 type Props = {
   driverId: number;
+  onViewVehicles?: (enrollmentId: number) => void;
 };
 
-export function EnrollmentHistoryList({ driverId }: Props) {
+export function EnrollmentHistoryList({ driverId, onViewVehicles }: Props) {
   const { data, isLoading, isError, error } = useEnrollmentHistory(driverId);
 
   if (isLoading) return <p role="status">Loading enrollment history...</p>;
@@ -29,6 +30,7 @@ export function EnrollmentHistoryList({ driverId }: Props) {
             <th>Availability</th>
             <th>Started</th>
             <th>Ended</th>
+            {onViewVehicles && <th>Vehicles</th>}
           </tr>
         </thead>
         <tbody>
@@ -41,6 +43,11 @@ export function EnrollmentHistoryList({ driverId }: Props) {
               <td>{enrollment.availability}</td>
               <td>{enrollment.started_at_unknown ? "Unknown" : enrollment.started_at ?? "-"}</td>
               <td>{enrollment.ended_at_unknown ? "Unknown" : enrollment.ended_at ?? "-"}</td>
+              {onViewVehicles && (
+                <td><button type="button" onClick={() => onViewVehicles(enrollment.id)}>
+                  View vehicles for driver #{enrollment.driver_number}
+                </button></td>
+              )}
             </tr>
           ))}
         </tbody>
