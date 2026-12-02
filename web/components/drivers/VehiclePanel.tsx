@@ -4,10 +4,13 @@ import { useState } from "react";
 
 import { useAuth } from "@/lib/auth/AuthContext";
 import { ApiError } from "@/lib/api/client";
-import { useReplaceTruck } from "@/lib/api/useDriverWorkspace";
+import { useReplaceTruck, useVehicleHistory } from "@/lib/api/useDriverWorkspace";
+import { useVerifySuitability } from "@/lib/api/useCompliance";
 import type { DriverRosterEntry, DriverSensitive } from "@/lib/api/types";
 
 const DRIVER_ENROLLMENT_MANAGE_PERMISSION = "driver_enrollment:manage";
+const DRIVER_COMPLIANCE_VERIFY_PERMISSION = "driver_compliance:verify";
+const DRIVER_COMPLIANCE_VIEW_SENSITIVE_PERMISSION = "driver_compliance:view_sensitive";
 
 type Props = {
   driver: DriverRosterEntry;
@@ -33,6 +36,23 @@ export function VehiclePanel({ driver }: Props) {
   const [draft, setDraft] = useState<{ enrollmentId: number; version: number } | null>(null);
   const replaceTruck = useReplaceTruck(draft?.enrollmentId ?? driver.enrollment_id ?? 0);
   const [form, setForm] = useState(EMPTY_FORM);
+
+  const canVerifySuitability = hasPermission(DRIVER_COMPLIANCE_VERIFY_PERMISSION);
+  const canViewSensitive = hasPermission(DRIVER_COMPLIANCE_VIEW_SENSITIVE_PERMISSION);
+  const vehicleHistory = useVehicleHistory(canViewSensitive ? driver.enrollment_id : null);
+  // Current record = the one row with no end date, same condition
+  // application/enrollments/queries.py::get_current_vehicle uses - read
+  // directly from the latest query data at click time (no stored
+  // snapshot) since there is no multi-field draft here to protect from
+  // a background refresh, the same reasoning useVerifyComplianceItem's
+  // callers use.
+  const currentVehicle = vehicleHistory.data?.find((v) => v.ended_at === null && !v.ended_at_unknown) ?? null;
+  const verifySuitability = useVerifySuitability(currentVehicle?.id ?? 0);
+
+  function handleVerifySuitability(decision: "Verified" | "Rejected") {
+    if (!currentVehicle || verifySuitability.isPending) return;
+    verifySuitability.mutate({ expected_version: currentVehicle.version, decision });
+  }
 
   const canManage = hasPermission(DRIVER_ENROLLMENT_MANAGE_PERMISSION);
   const canReplace =
@@ -120,6 +140,27 @@ export function VehiclePanel({ driver }: Props) {
           </>
         )}
       </dl>
+
+      {canVerifySuitability && currentVehicle && currentVehicle.suitability_status === "Pending Verification" && (
+        <div>
+          <p>This replacement truck has not been verified suitable for dispatch.</p>
+          <button type="button" onClick={() => handleVerifySuitability("Verified")} disabled={verifySuitability.isPending}>
+            Verify Suitable
+          </button>{" "}
+          <button type="button" onClick={() => handleVerifySuitability("Rejected")} disabled={verifySuitability.isPending}>
+            Reject
+          </button>
+          {verifySuitability.isError && (
+            <p role="alert" className="field-error">
+              {verifySuitability.error instanceof ApiError && verifySuitability.error.status === 409
+                ? "This vehicle record was changed by someone else. The latest version is now shown above - try again."
+                : verifySuitability.error instanceof ApiError
+                  ? verifySuitability.error.message
+                  : "Unable to record this decision."}
+            </p>
+          )}
+        </div>
+      )}
 
       {canManage && (canReplace || draft) && (
         <form onSubmit={handleSubmit} aria-label="Replace truck">

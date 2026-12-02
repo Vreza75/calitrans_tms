@@ -35,7 +35,7 @@ def test_vehicle_history_role_projection(monkeypatch, role, expected):
                 license_plate="ABC-123", truck_year=2020, truck_make="Freightliner", truck_weight=33000.0,
                 truck_value=90000.0, registration_number="REG-1", registration_expires_on="2027-01-01",
                 last_inspection_on="2026-06-01", inspection_result="Pass", suitability_status="Verified",
-                ended_at=None, ended_at_unknown=False,
+                ended_at=None, ended_at_unknown=False, version=3,
             )
         ],
     )
@@ -51,6 +51,11 @@ def test_vehicle_history_role_projection(monkeypatch, role, expected):
         assert len(body) == 1
         assert body[0]["vin"] == "1HGCM82633A004352"
         assert body[0]["enrollment_id"] == 1
+        # Phase 10D-5C: version must be present so the suitability-verify
+        # UI can submit it as expected_version - omitting it here would
+        # silently reintroduce the gap verify_vehicle_suitability's
+        # own expected_version check depends on.
+        assert body[0]["version"] == 3
 
 
 def test_vehicle_history_empty_list_returns_empty_array(monkeypatch):

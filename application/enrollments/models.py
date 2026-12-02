@@ -35,6 +35,7 @@ class VehicleRecord:
     suitability_status: str
     ended_at: str | None
     ended_at_unknown: bool
+    version: int
 
 
 @dataclass(frozen=True)

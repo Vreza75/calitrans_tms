@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends
 
 from api.auth import require_auth
 from api.schemas.compliance import (
+    ComplianceAlertOut,
     ComplianceItemDetailOut,
     ComplianceItemSummaryOut,
     ComplianceItemTypeOut,
@@ -26,6 +27,7 @@ from application.compliance.commands import (
 )
 from application.compliance.queries import (
     get_dispatch_eligibility,
+    list_compliance_alerts,
     list_compliance_items,
     list_item_types,
 )
@@ -59,6 +61,20 @@ def list_driver_compliance_history_endpoint(
     dates and identifiers, so DRIVER_COMPLIANCE_VIEW_SENSITIVE only."""
     require_permission(actor, Permission.DRIVER_COMPLIANCE_VIEW_SENSITIVE)
     return [ComplianceItemDetailOut.from_domain(item) for item in list_compliance_items(driver_id, item_type=item_type)]
+
+
+@router.get("/drivers/{driver_id}/compliance/alerts", response_model=list[ComplianceAlertOut])
+def list_driver_compliance_alerts_endpoint(
+    driver_id: int, unacknowledged_only: bool = False, actor: AuthenticatedActor = Depends(require_auth)
+) -> list[ComplianceAlertOut]:
+    """90/60/30-day expiration alerts (threshold_days, triggered_at,
+    acknowledgement) - dates, so DRIVER_COMPLIANCE_VIEW_SENSITIVE only,
+    same tier as the history endpoint above. Thin wrapper over the
+    already-certified application.compliance.queries::list_compliance_alerts
+    (10D-3) - no new business logic."""
+    require_permission(actor, Permission.DRIVER_COMPLIANCE_VIEW_SENSITIVE)
+    alerts = list_compliance_alerts(driver_id=driver_id, unacknowledged_only=unacknowledged_only)
+    return [ComplianceAlertOut.from_domain(a) for a in alerts]
 
 
 @router.post("/drivers/{driver_id}/compliance", response_model=UpsertComplianceItemOut)

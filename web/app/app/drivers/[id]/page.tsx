@@ -5,10 +5,14 @@ import { useParams } from "next/navigation";
 import { useState } from "react";
 
 import { ConnectionIndicator } from "@/components/ConnectionIndicator";
+import { ComplianceAlertsList } from "@/components/drivers/ComplianceAlertsList";
+import { ComplianceHistoryList } from "@/components/drivers/ComplianceHistoryList";
+import { CompliancePanel } from "@/components/drivers/CompliancePanel";
 import { DriverAvailabilityControl } from "@/components/drivers/DriverAvailabilityControl";
 import { DriverContactForm } from "@/components/drivers/DriverContactForm";
 import { DriverProfileForm } from "@/components/drivers/DriverProfileForm";
 import { EligibilityBadge } from "@/components/drivers/EligibilityBadge";
+import { EligibilityDetail } from "@/components/drivers/EligibilityDetail";
 import { EnrollmentHistoryList } from "@/components/drivers/EnrollmentHistoryList";
 import { EnrollmentPanel } from "@/components/drivers/EnrollmentPanel";
 import { VehicleHistoryList } from "@/components/drivers/VehicleHistoryList";
@@ -24,7 +28,7 @@ function isSensitive(driver: DriverRosterEntry): driver is DriverSensitive {
   return "vehicle_vin" in driver;
 }
 
-const TABS = ["Profile", "Enrollment", "Vehicle"] as const;
+const TABS = ["Profile", "Enrollment", "Vehicle", "Compliance"] as const;
 type Tab = (typeof TABS)[number];
 
 // Phase 10D-5B: driver detail workspace. GET /api/v1/drivers/{id} already
@@ -183,6 +187,18 @@ export default function DriverDetailPage() {
                   <VehicleHistoryList enrollmentId={selectedEnrollmentId ?? data.enrollment_id} />
                 </>
               )}
+            </>
+          )}
+
+          {activeTab === "Compliance" && (
+            <>
+              <EligibilityDetail driverId={data.driver_id} />
+              <h3>Compliance Overview</h3>
+              <CompliancePanel driverId={data.driver_id} />
+              <h3>Compliance History</h3>
+              <ComplianceHistoryList driverId={data.driver_id} />
+              <h3>Expiration Alerts</h3>
+              <ComplianceAlertsList driverId={data.driver_id} />
             </>
           )}
         </div>

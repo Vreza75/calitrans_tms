@@ -333,6 +333,63 @@ describe("VehiclePanel", () => {
     expect(await screen.findByText(/enrollment was changed by someone else/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Replace Truck" })).toBeDisabled();
   });
+
+  // Phase 10D-5C: current-vehicle suitability verification.
+  function withOnly(granted: string[]) {
+    useAuthMock.mockReturnValue({ hasPermission: (p: string) => granted.includes(p) });
+  }
+
+  const PENDING_VEHICLE = {
+    id: 9, enrollment_id: 1, truck_number: "TX-100", vin: "1HGCM82633A004352", license_plate: "ABC-123",
+    truck_year: 2020, truck_make: "Freightliner", truck_weight: 33000, truck_value: 90000,
+    registration_number: "REG-1", registration_expires_on: "2027-01-01", last_inspection_on: "2026-06-01",
+    inspection_result: "Pass", suitability_status: "Pending Verification", ended_at: null, ended_at_unknown: false,
+    version: 2,
+  };
+
+  it("does not fetch vehicle history or show a suitability control without driver_compliance:view_sensitive", () => {
+    withOnly(["driver_enrollment:manage"]);
+    renderWithClient(<VehiclePanel driver={sensitiveDriver()} />);
+    expect(getMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /verify suitable/i })).not.toBeInTheDocument();
+  });
+
+  it("shows Verify Suitable/Reject for a Pending Verification current vehicle and submits its live version", async () => {
+    withOnly(["driver_enrollment:manage", "driver_compliance:view_sensitive", "driver_compliance:verify"]);
+    getMock.mockResolvedValue([PENDING_VEHICLE]);
+    postMock.mockResolvedValue({ vehicle_history_id: 9, new_version: 3 });
+    renderWithClient(<VehiclePanel driver={sensitiveDriver({ enrollment_id: 1 })} />);
+
+    const verifyButton = await screen.findByRole("button", { name: "Verify Suitable" });
+    fireEvent.click(verifyButton);
+
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(
+        "/api/v1/vehicle-history/9/suitability",
+        { expected_version: 2, decision: "Verified" },
+      ),
+    );
+  });
+
+  it("shows a conflict message when suitability verify races a concurrent truck replacement", async () => {
+    withOnly(["driver_enrollment:manage", "driver_compliance:view_sensitive", "driver_compliance:verify"]);
+    getMock.mockResolvedValue([PENDING_VEHICLE]);
+    const { ApiError } = await import("@/lib/api/client");
+    postMock.mockRejectedValue(new ApiError(409, "conflict"));
+    renderWithClient(<VehiclePanel driver={sensitiveDriver({ enrollment_id: 1 })} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Reject" }));
+    expect(await screen.findByText(/vehicle record was changed by someone else/)).toBeInTheDocument();
+  });
+
+  it("does not show the suitability control once the current vehicle is already Verified", async () => {
+    withOnly(["driver_enrollment:manage", "driver_compliance:view_sensitive", "driver_compliance:verify"]);
+    getMock.mockResolvedValue([{ ...PENDING_VEHICLE, suitability_status: "Verified" }]);
+    renderWithClient(<VehiclePanel driver={sensitiveDriver({ enrollment_id: 1 })} />);
+
+    await waitFor(() => expect(getMock).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: /verify suitable/i })).not.toBeInTheDocument();
+  });
 });
 
 describe("DriverCreateForm", () => {

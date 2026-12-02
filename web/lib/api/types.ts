@@ -58,6 +58,27 @@ export type SetAvailabilityRequest = Schemas["SetAvailabilityIn"];
 export type ReplaceTruckRequest = Schemas["ReplaceTruckIn"];
 export type ReplaceTruckResult = Schemas["ReplaceTruckOut"];
 
+// Phase 10D-5C: compliance overview/detail workspace, record creation/
+// renewal/verification/rejection, 90/60/30-day alerts, vehicle
+// suitability verification, and the eligibility/blocking-reasons view -
+// all thin wrappers over the already-certified application/compliance
+// commands/queries (10D-3, see api/routers/compliance.py). Compliance*Out
+// is a two-tier union exactly like DriverRosterEntry (Summary vs Detail,
+// chosen server-side by the caller's actual permission).
+export type ComplianceItemType = Schemas["ComplianceItemTypeOut"];
+export type ComplianceItemSummary = Schemas["ComplianceItemSummaryOut"];
+export type ComplianceItemDetail = Schemas["ComplianceItemDetailOut"];
+export type ComplianceItem = ComplianceItemSummary | ComplianceItemDetail;
+export type ComplianceAlert = Schemas["ComplianceAlertOut"];
+export type EligibilityBlockingReason = Schemas["EligibilityBlockingReasonOut"];
+export type EligibilityDetail = Schemas["EligibilityOut"];
+export type UpsertComplianceItemRequest = Schemas["UpsertComplianceItemIn"];
+export type UpsertComplianceItemResult = Schemas["UpsertComplianceItemOut"];
+export type VerifyComplianceItemRequest = Schemas["VerifyComplianceItemIn"];
+export type VerifyComplianceItemResult = Schemas["VerifyComplianceItemOut"];
+export type VerifySuitabilityRequest = Schemas["VerifySuitabilityIn"];
+export type VerifySuitabilityResult = Schemas["VerifySuitabilityOut"];
+
 export type WorkItemSummary = Schemas["WorkItemSummaryOut"];
 export type WorkItemPage = Schemas["WorkItemPageOut"];
 export type WorkItemDetail = Schemas["WorkItemDetailOut"];

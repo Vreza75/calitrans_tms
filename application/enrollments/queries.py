@@ -12,7 +12,7 @@ _ENROLLMENT_COLUMNS = (
 _VEHICLE_COLUMNS = (
     "id, enrollment_id, truck_number, vin, license_plate, truck_year, truck_make, "
     "truck_weight, truck_value, registration_number, registration_expires_on, "
-    "last_inspection_on, inspection_result, suitability_status, ended_at, ended_at_unknown"
+    "last_inspection_on, inspection_result, suitability_status, ended_at, ended_at_unknown, version"
 )
 
 
@@ -39,7 +39,7 @@ def _row_to_vehicle(row) -> VehicleRecord:
         last_inspection_on=str(row.last_inspection_on) if row.last_inspection_on is not None else None,
         inspection_result=row.inspection_result, suitability_status=row.suitability_status,
         ended_at=str(row.ended_at) if row.ended_at is not None else None,
-        ended_at_unknown=bool(row.ended_at_unknown),
+        ended_at_unknown=bool(row.ended_at_unknown), version=row.version,
     )
 
 

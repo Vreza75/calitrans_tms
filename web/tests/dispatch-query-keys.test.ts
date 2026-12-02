@@ -45,6 +45,36 @@ describe("driverKeys", () => {
     const unique = new Set(keys.map((k) => JSON.stringify(k)));
     expect(unique.size).toBe(keys.length);
   });
+
+  // Phase 10D-5C: compliance/eligibility/item-type keys must stay
+  // nested under all() too, for the same realtime-invalidation reason -
+  // driver.eligibility_changed invalidates driverKeys.all wholesale and
+  // every compliance write emits that event.
+  it("nests itemTypes()/compliance()/complianceHistory()/complianceAlerts()/eligibility() under all()", () => {
+    expect(driverKeys.itemTypes().slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
+    expect(driverKeys.compliance(7).slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
+    expect(driverKeys.complianceHistory(7).slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
+    expect(driverKeys.complianceAlerts(7).slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
+    expect(driverKeys.eligibility(7).slice(0, driverKeys.all.length)).toEqual(driverKeys.all);
+  });
+
+  it("produces distinct complianceHistory keys for distinct item_type filters, and a stable key when omitted", () => {
+    expect(driverKeys.complianceHistory(7, "CDL")).not.toEqual(driverKeys.complianceHistory(7, "TWIC"));
+    expect(driverKeys.complianceHistory(7)).toEqual(driverKeys.complianceHistory(7, undefined));
+  });
+
+  it("keeps the new compliance keys distinct from each other and from detail() for the same id", () => {
+    const id = 7;
+    const keys = [
+      driverKeys.detail(id),
+      driverKeys.compliance(id),
+      driverKeys.complianceHistory(id),
+      driverKeys.complianceAlerts(id),
+      driverKeys.eligibility(id),
+    ];
+    const unique = new Set(keys.map((k) => JSON.stringify(k)));
+    expect(unique.size).toBe(keys.length);
+  });
 });
 
 describe("stageKeys", () => {

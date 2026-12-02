@@ -75,6 +75,17 @@ export const driverKeys = {
     [...driverKeys.all, "enrollment-history", String(driverId)] as const,
   vehicleHistory: (enrollmentId: number | string) =>
     [...driverKeys.all, "vehicle-history", String(enrollmentId)] as const,
+  // Phase 10D-5C: nested under driverKeys.all for the same reason as
+  // above - driver.eligibility_changed already invalidates driverKeys.all
+  // wholesale (lib/realtime/invalidationMap.ts), and every compliance
+  // write emits that event, so these are covered with zero changes there.
+  itemTypes: () => [...driverKeys.all, "item-types"] as const,
+  compliance: (driverId: number | string) => [...driverKeys.all, "compliance", String(driverId)] as const,
+  complianceHistory: (driverId: number | string, itemType?: string) =>
+    [...driverKeys.all, "compliance-history", String(driverId), itemType ?? "all"] as const,
+  complianceAlerts: (driverId: number | string) =>
+    [...driverKeys.all, "compliance-alerts", String(driverId)] as const,
+  eligibility: (driverId: number | string) => [...driverKeys.all, "eligibility", String(driverId)] as const,
 };
 
 export const stageKeys = {

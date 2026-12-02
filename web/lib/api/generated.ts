@@ -775,6 +775,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/drivers/{driver_id}/compliance/alerts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Driver Compliance Alerts Endpoint
+         * @description 90/60/30-day expiration alerts (threshold_days, triggered_at,
+         *     acknowledgement) - dates, so DRIVER_COMPLIANCE_VIEW_SENSITIVE only,
+         *     same tier as the history endpoint above. Thin wrapper over the
+         *     already-certified application.compliance.queries::list_compliance_alerts
+         *     (10D-3) - no new business logic.
+         */
+        get: operations["list_driver_compliance_alerts_endpoint_api_v1_drivers__driver_id__compliance_alerts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/compliance/{item_id}/verify": {
         parameters: {
             query?: never;
@@ -1230,6 +1254,21 @@ export interface components {
             message_count: number;
             /** Last Message At */
             last_message_at: string | null;
+        };
+        /** ComplianceAlertOut */
+        ComplianceAlertOut: {
+            /** Id */
+            id: number;
+            /** Compliance Item Id */
+            compliance_item_id: number;
+            /** Threshold Days */
+            threshold_days: number;
+            /** Triggered At */
+            triggered_at: string;
+            /** Acknowledged At */
+            acknowledged_at: string | null;
+            /** Acknowledged By */
+            acknowledged_by: number | null;
         };
         /**
          * ComplianceItemDetailOut
@@ -2319,6 +2358,8 @@ export interface components {
             ended_at: string | null;
             /** Ended At Unknown */
             ended_at_unknown: boolean;
+            /** Version */
+            version: number;
         };
         /** VerifyComplianceItemIn */
         VerifyComplianceItemIn: {
@@ -4141,6 +4182,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ComplianceItemDetailOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_driver_compliance_alerts_endpoint_api_v1_drivers__driver_id__compliance_alerts_get: {
+        parameters: {
+            query?: {
+                unacknowledged_only?: boolean;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                driver_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComplianceAlertOut"][];
                 };
             };
             /** @description Validation Error */
