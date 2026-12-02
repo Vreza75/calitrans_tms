@@ -1,6 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
+
+
+def effective_compliance_status(status: str, expires_on: date | None) -> str:
+    if status != "Rejected" and expires_on is not None and expires_on < date.today():
+        return "Expired"
+    return status
 
 
 @dataclass(frozen=True)
@@ -31,6 +38,8 @@ class ComplianceItemRecord:
 class ComplianceAlertRecord:
     id: int
     compliance_item_id: int
+    item_type: str
+    is_current: bool
     threshold_days: int
     triggered_at: str
     acknowledged_at: str | None

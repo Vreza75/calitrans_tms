@@ -33,7 +33,7 @@ def test_compliance_alerts_role_matrix(monkeypatch, role, expected):
         "list_compliance_alerts",
         lambda *, driver_id, unacknowledged_only: [
             models.ComplianceAlertRecord(
-                id=1, compliance_item_id=5, threshold_days=30,
+                id=1, compliance_item_id=5, item_type="CDL", is_current=True, threshold_days=30,
                 triggered_at="2026-11-01", acknowledged_at=None, acknowledged_by=None,
             )
         ],
@@ -50,6 +50,7 @@ def test_compliance_alerts_role_matrix(monkeypatch, role, expected):
         assert len(body) == 1
         assert body[0]["threshold_days"] == 30
         assert body[0]["compliance_item_id"] == 5
+        assert (body[0]["item_type"], body[0]["is_current"]) == ("CDL", True)
 
 
 def test_compliance_alerts_empty_list_returns_empty_array(monkeypatch):

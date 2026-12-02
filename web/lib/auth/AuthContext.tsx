@@ -16,7 +16,7 @@
 // cookie-based session is the recommended follow-up before this client
 // carries real production traffic. See docs/architecture/WEB_CLIENT.md.
 import { QueryClientContext } from "@tanstack/react-query";
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError, apiClient, setTokenGetter, setUnauthorizedHandler } from "@/lib/api/client";
 import type { MeResponse } from "@/lib/api/types";
@@ -44,8 +44,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useContext(QueryClientContext);
   const [state, setState] = useState<AuthState>({ token: null, currentUser: null, status: "loading" });
 
+  const session = useRef(0);
+  const loginAttempt = useRef(0);
+
   // Keep the transport token and the shared query cache aligned with the session.
   const signOut = useCallback(() => {
+    session.current += 1;
+    loginAttempt.current += 1;
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
     setTokenGetter(() => null);
     queryClient?.clear();
@@ -58,12 +63,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [signOut]);
 
   const loadCurrentUser = useCallback(async (token: string) => {
+    const generation = ++session.current;
     setTokenGetter(() => token);
     try {
       const me = await apiClient.get<MeResponse>("/api/v1/me");
-      if (sessionStorage.getItem(SESSION_STORAGE_KEY) !== token) return;
+      if (session.current !== generation || sessionStorage.getItem(SESSION_STORAGE_KEY) !== token) return;
       setState({ token, currentUser: me, status: "authenticated" });
     } catch (error) {
+      if (session.current !== generation) return;
       // Only a real 401 means the token itself is invalid/expired - clear
       // it and sign out. Any other failure (network hiccup, CORS
       // misconfiguration, transient 5xx) is not proof the session is
@@ -106,10 +113,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const signIn = useCallback(async (email: string, password: string) => {
+    const attempt = ++loginAttempt.current;
     const result = await apiClient.post<{ token: string; actor: string; role: string }>("/api/v1/auth/login", {
       email,
       password,
     });
+    if (attempt !== loginAttempt.current) return;
     setState({ token: null, currentUser: null, status: "loading" });
     queryClient?.clear();
     sessionStorage.setItem(SESSION_STORAGE_KEY, result.token);

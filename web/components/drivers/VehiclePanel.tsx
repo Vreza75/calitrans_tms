@@ -141,13 +141,15 @@ export function VehiclePanel({ driver }: Props) {
         )}
       </dl>
 
-      {canVerifySuitability && currentVehicle && currentVehicle.suitability_status === "Pending Verification" && (
+      {canVerifySuitability && driver.enrollment_status === "Active" && currentVehicle && (
         <div>
-          <p>This replacement truck has not been verified suitable for dispatch.</p>
+          {currentVehicle.suitability_status === "Pending Verification" && (
+            <p>This replacement truck has not been verified suitable for dispatch.</p>
+          )}
           <button type="button" onClick={() => handleVerifySuitability("Verified")} disabled={verifySuitability.isPending}>
-            Verify Suitable
+            {currentVehicle.suitability_status === "Pending Verification" ? "Verify Suitable" : "Reverify Suitability"}
           </button>{" "}
-          <button type="button" onClick={() => handleVerifySuitability("Rejected")} disabled={verifySuitability.isPending}>
+          <button type="button" onClick={() => handleVerifySuitability("Rejected")} disabled={verifySuitability.isPending || currentVehicle.suitability_status === "Rejected"}>
             Reject
           </button>
           {verifySuitability.isError && (

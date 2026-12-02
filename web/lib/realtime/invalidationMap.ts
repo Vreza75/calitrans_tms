@@ -15,7 +15,10 @@ const COMMUNICATION_EVENT_TYPES = new Set(["communication.queued", "communicatio
 const DOCUMENT_EVENT_TYPES = new Set(["document.available", "document.failed"]);
 
 export function invalidateForEvent(queryClient: QueryClient, eventType: string, event: RealtimeDomainEvent): void {
-  if (["enrollment.status_changed", "driver.availability_changed", "driver.eligibility_changed"].includes(eventType)) {
+  // Driver events share ordering per aggregate, so newer events must cover
+  // the same query keys as older events that the tracker can suppress.
+  if (["enrollment.status_changed", "driver.availability_changed", "driver.eligibility_changed",
+    "driver.compliance_alerts_changed"].includes(eventType)) {
     queryClient.invalidateQueries({ queryKey: driverKeys.all });
     return;
   }

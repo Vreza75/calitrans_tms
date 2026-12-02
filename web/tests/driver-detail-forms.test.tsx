@@ -382,13 +382,30 @@ describe("VehiclePanel", () => {
     expect(await screen.findByText(/vehicle record was changed by someone else/)).toBeInTheDocument();
   });
 
-  it("does not show the suitability control once the current vehicle is already Verified", async () => {
-    withOnly(["driver_enrollment:manage", "driver_compliance:view_sensitive", "driver_compliance:verify"]);
-    getMock.mockResolvedValue([{ ...PENDING_VEHICLE, suitability_status: "Verified" }]);
+  it("rejects and reverifies the same current vehicle with refreshed versions", async () => {
+    withOnly(["driver_compliance:view_sensitive", "driver_compliance:verify"]);
+    let vehicle = { ...PENDING_VEHICLE, suitability_status: "Verified" };
+    getMock.mockImplementation(async () => [vehicle]);
+    postMock.mockImplementation(async (_url, payload) => {
+      vehicle = { ...vehicle, suitability_status: payload.decision, version: vehicle.version + 1 };
+      return { vehicle_history_id: 9, new_version: vehicle.version };
+    });
     renderWithClient(<VehiclePanel driver={sensitiveDriver({ enrollment_id: 1 })} />);
 
+    fireEvent.click(await screen.findByRole("button", { name: "Reject" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reverify Suitability" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Reverify Suitability" }));
+    await waitFor(() => expect(postMock).toHaveBeenNthCalledWith(2, "/api/v1/vehicle-history/9/suitability",
+      { expected_version: 3, decision: "Verified" }));
+  });
+
+  it("keeps historical vehicles read-only even for a verifier", async () => {
+    withOnly(["driver_compliance:view_sensitive", "driver_compliance:verify"]);
+    getMock.mockResolvedValue([{ ...PENDING_VEHICLE, ended_at: "2026-01-01" }]);
+    renderWithClient(<VehiclePanel driver={sensitiveDriver({ enrollment_id: 1 })} />);
     await waitFor(() => expect(getMock).toHaveBeenCalled());
-    expect(screen.queryByRole("button", { name: /verify suitable/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /verify|reject/i })).not.toBeInTheDocument();
   });
 });
 

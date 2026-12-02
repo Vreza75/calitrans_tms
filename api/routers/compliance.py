@@ -69,9 +69,8 @@ def list_driver_compliance_alerts_endpoint(
 ) -> list[ComplianceAlertOut]:
     """90/60/30-day expiration alerts (threshold_days, triggered_at,
     acknowledgement) - dates, so DRIVER_COMPLIANCE_VIEW_SENSITIVE only,
-    same tier as the history endpoint above. Thin wrapper over the
-    already-certified application.compliance.queries::list_compliance_alerts
-    (10D-3) - no new business logic."""
+    same tier as the history endpoint above. Includes current and
+    superseded cycles so the consumer can distinguish them."""
     require_permission(actor, Permission.DRIVER_COMPLIANCE_VIEW_SENSITIVE)
     alerts = list_compliance_alerts(driver_id=driver_id, unacknowledged_only=unacknowledged_only)
     return [ComplianceAlertOut.from_domain(a) for a in alerts]

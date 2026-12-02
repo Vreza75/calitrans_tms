@@ -20,8 +20,7 @@ import type {
 // Phase 10D-5C: compliance overview/detail workspace, record creation/
 // renewal/verification/rejection, 90/60/30-day alerts, vehicle
 // suitability verification, and eligibility/blocking-reasons. Every
-// query/mutation below is a thin wrapper over an already-certified
-// application/compliance/{commands,queries}.py function (10D-3) - the
+// query/mutation below wraps an application/compliance function. The
 // endpoint itself already projects the role-appropriate shape
 // (ComplianceItemSummaryOut vs ComplianceItemDetailOut, per
 // api/routers/compliance.py), so no permission logic is re-derived here.
@@ -86,12 +85,8 @@ function invalidateOn409(invalidate: () => Promise<void>) {
   };
 }
 
-// upsert_compliance_item has no expected_version parameter at all (it
-// is an insert - either the first record or a new renewal row, never
-// an in-place update of an existing one) - a concurrent duplicate
-// create collides on the database's own uq_driver_compliance_items_one_
-// current index and surfaces as a 409 here, same as any other
-// conflict, but there is no client-held token to pin for this one.
+// The form snapshots the current item ID/version or expected absence.
+// A renewed or newly created current row can invalidate that draft.
 export function useUpsertComplianceItem(driverId: number) {
   const invalidate = useInvalidateDriverWorkspace();
   return useMutation({

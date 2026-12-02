@@ -367,7 +367,7 @@ def test_maintenance_blocks_domain_commands_and_keeps_reads(qa_db, monkeypatch, 
         lambda: enrollments.end_enrollment(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, ended_at_unknown=True),
         lambda: enrollments.set_driver_availability(actor=_manager(), enrollment_id=d.enrollment_id, expected_version=1, availability="Inactive"),
         lambda: enrollments.replace_truck(actor=_manager(), enrollment_id=d.enrollment_id, expected_enrollment_version=1),
-        lambda: compliance.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type="x"),
+        lambda: compliance.upsert_compliance_item(expected_current_item_id=None, expected_current_version=None, actor=_manager(), driver_id=d.driver_id, item_type="x"),
         lambda: compliance.verify_compliance_item(actor=_manager(), item_id=1, expected_version=1, decision="Verified"),
         lambda: compliance.verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision="Rejected"),
         lambda: compliance.set_item_type_mandatory(actor=_manager(), item_type="x", expected_is_mandatory=False, is_mandatory=True),
@@ -1000,7 +1000,7 @@ def test_assignment_serializes_with_enrollment_and_compliance_mutations(qa_db, m
     _make_load(qa_db, 524)
     with db_client.get_engine(qa_db).connect() as conn:
         item_type = conn.execute(text("select item_type from compliance_item_types order by item_type limit 1")).scalar_one()
-    item = compliance_commands.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type)
+    item = compliance_commands.upsert_compliance_item(expected_current_item_id=None, expected_current_version=None, actor=_manager(), driver_id=d.driver_id, item_type=item_type)
     held, release, started, finished = Event(), Event(), Event(), Event()
     real_check = assignment_commands.get_dispatch_eligibility
     def pause_after_check(driver_id, *, conn):
@@ -1029,7 +1029,7 @@ def test_assignment_serializes_with_enrollment_and_compliance_mutations(qa_db, m
             elif other == "suitability":
                 compliance_commands.verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision="Rejected")
             elif other == "renewal":
-                compliance_commands.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type)
+                compliance_commands.upsert_compliance_item(expected_current_item_id=item.item_id, expected_current_version=1, actor=_manager(), driver_id=d.driver_id, item_type=item_type)
             else:
                 compliance_commands.set_item_type_mandatory(actor=_manager(), item_type=item_type, expected_is_mandatory=False, is_mandatory=True)
             return "committed"
@@ -1065,7 +1065,7 @@ def test_assignment_rechecks_after_concurrent_mutation_commits(qa_db, monkeypatc
     _make_load(qa_db, 525)
     with db_client.get_engine(qa_db).connect() as conn:
         item_type = conn.execute(text("select item_type from compliance_item_types order by item_type limit 1")).scalar_one()
-    item = compliance.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type)
+    item = compliance.upsert_compliance_item(expected_current_item_id=None, expected_current_version=None, actor=_manager(), driver_id=d.driver_id, item_type=item_type)
     compliance.verify_compliance_item(actor=_manager(), item_id=item.item_id, expected_version=1, decision="Verified")
     if other in {"compliance", "renewal"}:
         with db_client.get_engine(qa_db).begin() as conn:
@@ -1095,7 +1095,7 @@ def test_assignment_rechecks_after_concurrent_mutation_commits(qa_db, monkeypatc
         if other == "suitability":
             return compliance.verify_vehicle_suitability(actor=_manager(), vehicle_history_id=d.vehicle_history_id, expected_version=2, decision="Rejected")
         if other == "renewal":
-            return compliance.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type)
+            return compliance.upsert_compliance_item(expected_current_item_id=item.item_id, expected_current_version=2, actor=_manager(), driver_id=d.driver_id, item_type=item_type)
         return compliance.set_item_type_mandatory(actor=_manager(), item_type=item_type, expected_is_mandatory=False, is_mandatory=True)
     def propose():
         started.set()
@@ -1163,7 +1163,7 @@ def test_alert_sweep_can_run_during_assignment_without_changing_eligibility(qa_d
     _make_load(qa_db, 529)
     with db_client.get_engine(qa_db).connect() as conn:
         item_type = conn.execute(text("select item_type from compliance_item_types order by item_type limit 1")).scalar_one()
-    item = compliance.upsert_compliance_item(actor=_manager(), driver_id=d.driver_id, item_type=item_type,
+    item = compliance.upsert_compliance_item(expected_current_item_id=None, expected_current_version=None, actor=_manager(), driver_id=d.driver_id, item_type=item_type,
                                             expires_on=(date.today() + timedelta(days=7)).isoformat())
     compliance.verify_compliance_item(actor=_manager(), item_id=item.item_id, expected_version=1, decision="Verified")
     with db_client.get_engine(qa_db).begin() as conn:

@@ -134,7 +134,7 @@ describe("compliance query consumers", () => {
 
 describe("compliance mutation hooks - success invalidates driverKeys.all", () => {
   it.each([
-    ["useUpsertComplianceItem", () => useUpsertComplianceItem(7), { item_type: "CDL" }, () => postMock.mockResolvedValue({ item_id: 1, supersedes_item_id: null })],
+    ["useUpsertComplianceItem", () => useUpsertComplianceItem(7), { item_type: "CDL", expected_current_item_id: null, expected_current_version: null }, () => postMock.mockResolvedValue({ item_id: 1, supersedes_item_id: null })],
     ["useVerifyComplianceItem", () => useVerifyComplianceItem(1), { expected_version: 1, decision: "Verified" }, () => postMock.mockResolvedValue({ item_id: 1, new_version: 2 })],
     ["useVerifySuitability", () => useVerifySuitability(5), { expected_version: 1, decision: "Verified" }, () => postMock.mockResolvedValue({ vehicle_history_id: 5, new_version: 2 })],
   ] as const)("%s invalidates driverKeys.all on success", async (_name, useHook, payload, arrange) => {

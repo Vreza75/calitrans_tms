@@ -28,6 +28,10 @@ cross-origin-PATCH), generalized here and in `DEFINITION_OF_DONE.md`'s
   `expected_version` never gets silently swapped by a background
   realtime refresh. See `DriverProfileForm.tsx`/`EnrollmentPanel.tsx`/
   `VehiclePanel.tsx` for the reference pattern.
+- **Superseding a current record requires an optimistic precondition.**
+  Pin the current identity/version or explicit absence at first input.
+  Compare against locked authoritative state before inserting or retiring
+  a cycle. On a known change, preserve the draft and block submission.
 - **A 409 requires an explicit discard before a new edit.** Never
   auto-retry with a silently refreshed token. A no-draft, single-click
   action (verify/reject/toggle) doesn't need a pinned snapshot at all —
@@ -38,8 +42,10 @@ cross-origin-PATCH), generalized here and in `DEFINITION_OF_DONE.md`'s
   `drivers/[id]/page.tsx`'s `canLoad` composition.
 - **Clear the query-cache client (not just invalidate) on sign-out and
   on credential/role change** — a new session must never read a prior
-  session's cached sensitive response. See `AuthContext.tsx`'s
-  `queryClient.clear()` calls in `signIn`/`signOut`.
+  session's cached sensitive response. Bind transport responses to the
+  originating credential generation. Ignore obsolete successes and 401s,
+  including when a session reuses the same token. Exercise credential
+  changes with requests and body parsing still in flight.
 - **New cross-origin mutation verbs (PATCH/PUT/DELETE) go into the CORS
   allowed-methods config in the same change that adds the route** — not
   discovered later from a failed preflight.

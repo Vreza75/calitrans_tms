@@ -10,8 +10,6 @@ When called standalone (no conn - today's only caller, the driver-detail
 projection) it is a plain unlocked read, correct for a point-in-time
 display value, not a correctness-critical transactional check."""
 
-from datetime import date
-
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
@@ -22,6 +20,7 @@ from application.compliance.models import (
     ComplianceItemType,
     EligibilityBlockingReason,
     EligibilityResult,
+    effective_compliance_status,
 )
 
 _ITEM_COLUMNS = (
@@ -87,7 +86,7 @@ def get_current_compliance_item(driver_id: int, item_type: str) -> ComplianceIte
 
 def list_compliance_alerts(*, driver_id: int | None = None, unacknowledged_only: bool = True) -> list[ComplianceAlertRecord]:
     sql = (
-        "select a.id, a.compliance_item_id, a.threshold_days, a.triggered_at, "
+        "select a.id, a.compliance_item_id, i.item_type, i.is_current, a.threshold_days, a.triggered_at, "
         "a.acknowledged_at, a.acknowledged_by "
         "from driver_compliance_alerts a join driver_compliance_items i on i.id = a.compliance_item_id "
         "where 1 = 1"
@@ -104,7 +103,8 @@ def list_compliance_alerts(*, driver_id: int | None = None, unacknowledged_only:
         rows = conn.execute(text(sql), params).fetchall()
     return [
         ComplianceAlertRecord(
-            id=r.id, compliance_item_id=r.compliance_item_id, threshold_days=r.threshold_days,
+            id=r.id, compliance_item_id=r.compliance_item_id, item_type=r.item_type,
+            is_current=r.is_current, threshold_days=r.threshold_days,
             triggered_at=str(r.triggered_at), acknowledged_at=str(r.acknowledged_at) if r.acknowledged_at else None,
             acknowledged_by=r.acknowledged_by,
         )
@@ -172,12 +172,14 @@ def _evaluate_dispatch_eligibility(driver_id: int, *, conn: Connection, lock: bo
         code = None
         if row is None:
             code = "COMPLIANCE_MISSING"
-        elif row.status == "Rejected":
-            code = "COMPLIANCE_REJECTED"
-        elif row.status == "Expired" or (row.expires_on is not None and row.expires_on < date.today()):
-            code = "COMPLIANCE_EXPIRED"
-        elif row.status != "Verified":
-            code = "COMPLIANCE_UNVERIFIED"
+        else:
+            status = effective_compliance_status(row.status, row.expires_on)
+            if status == "Rejected":
+                code = "COMPLIANCE_REJECTED"
+            elif status == "Expired":
+                code = "COMPLIANCE_EXPIRED"
+            elif status != "Verified":
+                code = "COMPLIANCE_UNVERIFIED"
         if code:
             blocking.append(item.item_type)
             reasons.append(EligibilityBlockingReason(code, item.item_type))

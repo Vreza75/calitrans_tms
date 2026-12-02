@@ -46,7 +46,7 @@ export function CompliancePanel({ driverId }: Props) {
   }
 
   if (itemTypes.isLoading || items.isLoading) return <p role="status">Loading compliance records...</p>;
-  if (itemTypes.isError || items.isError) {
+  if ((itemTypes.isError && !itemTypes.data) || (items.isError && !items.data)) {
     return (
       <p role="alert" className="field-error">
         Unable to load compliance records.
@@ -98,12 +98,27 @@ type RowProps = {
 // can go stale between render and click.
 function ComplianceItemRow({ driverId, itemType, item, canManage }: RowProps) {
   const [formOpen, setFormOpen] = useState(false);
+  const [draft, setDraft] = useState<{ id: number | null; version: number | null } | null>(null);
   const [form, setForm] = useState(EMPTY_RECORD_FORM);
   const upsert = useUpsertComplianceItem(driverId);
   const detailItem = isDetail(item) ? item : null;
   const verify = useVerifyComplianceItem(detailItem?.id ?? 0);
 
+  const conflict = upsert.error instanceof ApiError && upsert.error.status === 409;
+  const targetChanged = draft !== null && (
+    draft.id !== (detailItem?.id ?? null) || draft.version !== (detailItem?.version ?? null)
+  );
+  const draftBlocked = conflict || targetChanged;
+  const renewing = draft ? draft.id !== null : item !== null;
+
+  function editField(field: keyof typeof EMPTY_RECORD_FORM, value: string) {
+    if (draftBlocked || upsert.isPending) return;
+    setDraft((previous) => previous ?? { id: detailItem?.id ?? null, version: detailItem?.version ?? null });
+    setForm((previous) => ({ ...previous, [field]: value }));
+  }
+
   function openForm() {
+    setDraft(null);
     setForm(EMPTY_RECORD_FORM);
     upsert.reset();
     setFormOpen(true);
@@ -111,16 +126,20 @@ function ComplianceItemRow({ driverId, itemType, item, canManage }: RowProps) {
 
   function closeForm() {
     setFormOpen(false);
+    setDraft(null);
     setForm(EMPTY_RECORD_FORM);
     upsert.reset();
   }
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (upsert.isPending) return;
+    if (draftBlocked || upsert.isPending) return;
+    const expected = draft ?? { id: detailItem?.id ?? null, version: detailItem?.version ?? null };
     upsert.mutate(
       {
         item_type: itemType.item_type,
+        expected_current_item_id: expected.id,
+        expected_current_version: expected.version,
         identifier: form.identifier || null,
         issued_on: form.issued_on || null,
         expires_on: form.expires_on || null,
@@ -134,7 +153,7 @@ function ComplianceItemRow({ driverId, itemType, item, canManage }: RowProps) {
     verify.mutate({ expected_version: detailItem.version, decision });
   }
 
-  const statusLabel = !item ? "No record" : isDetail(item) ? item.status : item.eligible ? "Eligible" : "Not eligible";
+  const statusLabel = !item ? "No record" : isDetail(item) ? item.effective_status : item.eligible ? "Eligible" : "Not eligible";
 
   return (
     <>
@@ -146,25 +165,28 @@ function ComplianceItemRow({ driverId, itemType, item, canManage }: RowProps) {
           {detailItem && (
             <span>
               {" "}
-              ({detailItem.identifier ?? "no identifier"}, expires {detailItem.expires_on ?? "unknown"})
+              ({detailItem.effective_status !== detailItem.status && `Decision: ${detailItem.status}, `}
+              {detailItem.identifier ?? "no identifier"}, expires {detailItem.expires_on ?? "unknown"})
             </span>
           )}
         </td>
         {canManage && (
           <td>
-            {detailItem && detailItem.status === "Pending Verification" && (
+            {detailItem?.is_current && (
               <>
-                <button type="button" onClick={() => handleVerify("Verified")} disabled={verify.isPending}>
-                  Verify
+                <button type="button" onClick={() => handleVerify("Verified")} disabled={verify.isPending || upsert.isPending}>
+                  {detailItem.status === "Pending Verification" ? "Verify" : "Reverify"}
                 </button>{" "}
-                <button type="button" onClick={() => handleVerify("Rejected")} disabled={verify.isPending}>
+                <button type="button" onClick={() => handleVerify("Rejected")} disabled={verify.isPending || upsert.isPending || detailItem.status === "Rejected"}>
                   Reject
                 </button>{" "}
               </>
             )}
-            <button type="button" onClick={formOpen ? closeForm : openForm} disabled={verify.isPending}>
-              {item ? "Renew" : "Add Record"}
-            </button>
+            {!formOpen && (
+              <button type="button" onClick={openForm} disabled={verify.isPending || upsert.isPending}>
+                {item ? "Renew" : "Add Record"}
+              </button>
+            )}
           </td>
         )}
       </tr>
@@ -184,14 +206,14 @@ function ComplianceItemRow({ driverId, itemType, item, canManage }: RowProps) {
       {formOpen && canManage && (
         <tr>
           <td colSpan={4}>
-            <form onSubmit={handleSubmit} aria-label={`${item ? "Renew" : "Add"} ${itemType.display_name} record`}>
+            <form onSubmit={handleSubmit} aria-label={`${renewing ? "Renew" : "Add"} ${itemType.display_name} record`}>
               <div className="field">
                 <label htmlFor={`compliance-identifier-${itemType.item_type}`}>Identifier</label>
                 <input
                   id={`compliance-identifier-${itemType.item_type}`}
                   value={form.identifier}
-                  onChange={(event) => setForm((prev) => ({ ...prev, identifier: event.target.value }))}
-                  disabled={upsert.isPending}
+                  onChange={(event) => editField("identifier", event.target.value)}
+                  disabled={upsert.isPending || draftBlocked}
                 />
               </div>
               <div className="field">
@@ -200,8 +222,8 @@ function ComplianceItemRow({ driverId, itemType, item, canManage }: RowProps) {
                   id={`compliance-issued-${itemType.item_type}`}
                   type="date"
                   value={form.issued_on}
-                  onChange={(event) => setForm((prev) => ({ ...prev, issued_on: event.target.value }))}
-                  disabled={upsert.isPending}
+                  onChange={(event) => editField("issued_on", event.target.value)}
+                  disabled={upsert.isPending || draftBlocked}
                 />
               </div>
               <div className="field">
@@ -210,26 +232,26 @@ function ComplianceItemRow({ driverId, itemType, item, canManage }: RowProps) {
                   id={`compliance-expires-${itemType.item_type}`}
                   type="date"
                   value={form.expires_on}
-                  onChange={(event) => setForm((prev) => ({ ...prev, expires_on: event.target.value }))}
-                  disabled={upsert.isPending}
+                  onChange={(event) => editField("expires_on", event.target.value)}
+                  disabled={upsert.isPending || draftBlocked}
                 />
               </div>
 
-              {upsert.isError && (
+              {(draftBlocked || upsert.isError) && (
                 <p role="alert" className="field-error">
-                  {upsert.error instanceof ApiError
-                    ? upsert.error.status === 409
-                      ? "A current record for this item already exists or was just created - refresh and try again."
-                      : upsert.error.message
+                  {draftBlocked
+                    ? "The current record changed. Discard this draft before starting again."
+                    : upsert.error instanceof ApiError
+                      ? upsert.error.message
                     : "Unable to save this record."}
                 </p>
               )}
 
               <button type="button" onClick={closeForm} disabled={upsert.isPending}>
-                Cancel
+                Discard Draft
               </button>{" "}
-              <button type="submit" disabled={upsert.isPending}>
-                {upsert.isPending ? "Saving..." : item ? "Submit Renewal" : "Add Record"}
+              <button type="submit" disabled={draftBlocked || upsert.isPending}>
+                {upsert.isPending ? "Saving..." : renewing ? "Submit Renewal" : "Add Record"}
               </button>
             </form>
           </td>

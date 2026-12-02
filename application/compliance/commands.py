@@ -56,7 +56,7 @@ def _select_current_for_update(conn, driver_id: int, item_type: str):
     twice in sequence."""
     return conn.execute(
         text(
-            "select id from driver_compliance_items "
+            "select id, version from driver_compliance_items "
             "where driver_id = :driver_id and item_type = :item_type and is_current for update"
         ),
         {"driver_id": driver_id, "item_type": item_type},
@@ -68,6 +68,8 @@ def upsert_compliance_item(
     actor: AuthenticatedActor,
     driver_id: int,
     item_type: str,
+    expected_current_item_id: int | None,
+    expected_current_version: int | None,
     identifier: str | None = None,
     issued_on: str | None = None,
     expires_on: str | None = None,
@@ -76,7 +78,8 @@ def upsert_compliance_item(
     updates an existing row's expires_on/identifier in place. If a
     current row exists for (driver_id, item_type), it is flipped to
     is_current=false and the new row's supersedes_item_id points at it -
-    all in one transaction, so the renewal is atomic. The new row always
+    all in one transaction, after comparing the locked current ID/version
+    with the caller's snapshot (or explicitly expected absence). The new row
     starts status='Pending Verification' (RESOLVED-2: never defaults to
     Valid/Verified), even if the prior cycle was already Verified.
 
@@ -88,6 +91,9 @@ def upsert_compliance_item(
     require_permission(actor, Permission.DRIVER_COMPLIANCE_VERIFY)
     assert_owner_operator_writable()
 
+    if (expected_current_item_id is None) != (expected_current_version is None):
+        raise ValidationError("Supply both current item ID and version, or null for both.")
+
     if issued_on is not None and expires_on is not None and str(expires_on) < str(issued_on):
         raise ValidationError("expires_on cannot be before issued_on.")
 
@@ -97,6 +103,10 @@ def upsert_compliance_item(
             raise NotFoundError(f"Driver {driver_id} not found.")
 
         current = _select_current_for_update(conn, driver_id, item_type)
+
+        actual = (current.id, current.version) if current is not None else (None, None)
+        if actual != (expected_current_item_id, expected_current_version):
+            raise ConflictError("The current compliance record changed. Discard the draft and start again.")
 
         supersedes_item_id = current.id if current is not None else None
         if current is not None:
@@ -273,23 +283,34 @@ def run_compliance_alert_sweep() -> AlertSweepResult:
     (new id, is_current=true) is independently eligible for all three
     thresholds again, even though the prior cycle already triggered
     them - the uniqueness is keyed on the item's own id, not the
-    (driver_id, item_type) pair."""
+    (driver_id, item_type) pair. Each affected driver gets one empty
+    invalidation event in the same transaction."""
     assert_owner_operator_writable()
     created = 0
+    affected_drivers: set[int] = set()
     with db_client.transaction() as conn:
         for threshold in _ALERT_THRESHOLDS_DAYS:
             result = conn.execute(
                 text(
                     """
-                    insert into driver_compliance_alerts (compliance_item_id, threshold_days)
-                    select id, :threshold from driver_compliance_items
-                    where is_current and expires_on is not null
-                      and expires_on <= (current_date + :threshold)
-                    on conflict (compliance_item_id, threshold_days) do nothing
+                    with inserted as (
+                        insert into driver_compliance_alerts (compliance_item_id, threshold_days)
+                        select id, :threshold from driver_compliance_items
+                        where is_current and expires_on is not null
+                          and expires_on <= (current_date + :threshold)
+                        on conflict (compliance_item_id, threshold_days) do nothing
+                        returning compliance_item_id
+                    )
+                    select i.driver_id from inserted
+                    join driver_compliance_items i on i.id = inserted.compliance_item_id
                     """
                 ),
                 {"threshold": threshold},
             )
-            created += result.rowcount or 0
+            drivers = result.scalars().all()
+            created += len(drivers)
+            affected_drivers.update(drivers)
+        for driver_id in sorted(affected_drivers):
+            emit_change(conn, "driver.compliance_alerts_changed", "driver", driver_id)
 
     return AlertSweepResult(checked_thresholds=len(_ALERT_THRESHOLDS_DAYS), alerts_created=created)

@@ -34,14 +34,18 @@ export function ComplianceAlertsList({ driverId }: Props) {
       <table className="data-table">
         <thead>
           <tr>
+            <th>Compliance Type</th>
+            <th>Cycle</th>
             <th>Threshold</th>
             <th>Triggered</th>
             <th>Acknowledged</th>
           </tr>
         </thead>
         <tbody>
-          {data.map((alert) => (
+          {[...data].sort((a, b) => Number(b.is_current) - Number(a.is_current)).map((alert) => (
             <tr key={alert.id}>
+              <td>{alert.item_type}</td>
+              <td>{alert.is_current ? "Current" : "Superseded (history)"}</td>
               <td>{alert.threshold_days} days</td>
               <td>{alert.triggered_at}</td>
               <td>{alert.acknowledged_at ?? "No"}</td>

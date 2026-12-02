@@ -33,10 +33,19 @@ export function setUnauthorizedHandler(handler: Unauthorized401Handler | null): 
   onUnauthorized = handler;
 }
 
+// A credential transition ends the request session even if the token is reused.
+let sessionGeneration = 0;
 let getToken: () => string | null = () => null;
 
 export function setTokenGetter(getter: () => string | null): void {
   getToken = getter;
+  sessionGeneration += 1;
+}
+
+function assertRequestSession(generation: number, token: string | null): void {
+  if (generation !== sessionGeneration || token !== getToken()) {
+    throw new DOMException("The request session ended.", "AbortError");
+  }
 }
 
 async function parseErrorBody(response: Response): Promise<ApiError> {
@@ -66,6 +75,7 @@ type RequestOptions = {
 };
 
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const generation = sessionGeneration;
   const token = getToken();
   const headers: Record<string, string> = { Accept: "application/json" };
   // FormData (Phase 10C: document upload) is sent as-is - fetch sets its
@@ -87,19 +97,21 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     signal: options.signal,
   });
 
-  if (response.status === 401) {
-    onUnauthorized?.();
-  }
-
+  assertRequestSession(generation, token);
   if (!response.ok) {
-    throw await parseErrorBody(response);
+    const error = await parseErrorBody(response);
+    assertRequestSession(generation, token);
+    if (response.status === 401) onUnauthorized?.();
+    throw error;
   }
 
   if (response.status === 204) {
     return undefined as T;
   }
 
-  return (await response.json()) as T;
+  const data = (await response.json()) as T;
+  assertRequestSession(generation, token);
+  return data;
 }
 
 export const apiClient = {
@@ -154,6 +166,7 @@ export async function openAttachment(attachmentRef: string, workItemId: number):
     throw new PopupBlockedError();
   }
 
+  const generation = sessionGeneration;
   const token = getToken();
   const headers: Record<string, string> = {};
   if (token) {
@@ -173,11 +186,12 @@ export async function openAttachment(attachmentRef: string, workItemId: number):
       { headers },
     );
 
-    if (response.status === 401) {
-      onUnauthorized?.();
-    }
+    assertRequestSession(generation, token);
     if (!response.ok) {
-      throw await parseErrorBody(response);
+      const error = await parseErrorBody(response);
+      assertRequestSession(generation, token);
+      if (response.status === 401) onUnauthorized?.();
+      throw error;
     }
 
     // Security: attachment bytes are customer-supplied (email
@@ -196,6 +210,7 @@ export async function openAttachment(attachmentRef: string, workItemId: number):
 
     const rawBlob = await response.blob();
     const blob = safeType === rawBlob.type ? rawBlob : new Blob([await rawBlob.arrayBuffer()], { type: safeType });
+    assertRequestSession(generation, token);
     blobUrl = URL.createObjectURL(blob);
     tab.location.href = blobUrl;
   } catch (error) {

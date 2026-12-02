@@ -3,7 +3,7 @@ import pytest
 
 
 @pytest.mark.parametrize('path,payload', [
-    ('/api/v1/drivers/1/compliance', {'item_type': 'CDL', 'unexpected': 'x'}),
+    ('/api/v1/drivers/1/compliance', {'item_type': 'CDL', 'expected_current_item_id': None, 'expected_current_version': None, 'unexpected': 'x'}),
     ('/api/v1/compliance/1/verify', {'expected_version': 1, 'decision': 'Verified', 'unexpected': 'x'}),
     ('/api/v1/vehicle-history/1/suitability', {'expected_version': 1, 'decision': 'Verified', 'unexpected': 'x'}),
     ('/api/v1/compliance/item-types/CDL/mandatory', {'expected_is_mandatory': False, 'is_mandatory': True, 'unexpected': 'x'}),
@@ -39,7 +39,7 @@ def test_compliance_endpoints_require_authentication(monkeypatch, method, path):
 def test_upsert_compliance_item_missing_item_type_rejected(monkeypatch):
     monkeypatch.setenv('API_AUTH_DEV_MODE', 'true')
     from api.main import app
-    response = TestClient(app).post('/api/v1/drivers/1/compliance', json={})
+    response = TestClient(app).post('/api/v1/drivers/1/compliance', json={'expected_current_item_id': None, 'expected_current_version': None})
     assert response.status_code == 422
 
 
@@ -59,3 +59,20 @@ def test_eligibility_role_projection(monkeypatch, role, expected):
     if expected == 200:
         assert response.json() == {'eligible': False, 'decision': 'UNCONFIGURED', 'blocking_item_types': [],
                                    'blocking_reasons': [{'code': 'REQUIREMENTS_UNCONFIGURED', 'item_type': None}]}
+
+
+
+@pytest.mark.parametrize("precondition", [
+    {},
+    {"expected_current_item_id": None},
+    {"expected_current_version": None},
+    {"expected_current_item_id": 1, "expected_current_version": None},
+    {"expected_current_item_id": None, "expected_current_version": 1},
+    {"expected_current_item_id": 1, "expected_current_version": 0},
+])
+def test_compliance_requires_explicit_valid_precondition(monkeypatch, precondition):
+    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    from api.main import app
+
+    response = TestClient(app).post("/api/v1/drivers/1/compliance", json={"item_type": "CDL", **precondition})
+    assert response.status_code == 422

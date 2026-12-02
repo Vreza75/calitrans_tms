@@ -1,5 +1,5 @@
 
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import DriverDetailPage from "@/app/app/drivers/[id]/page";
@@ -11,9 +11,33 @@ import { useQueryClient } from "@tanstack/react-query";
 
 let routeId = "1";
 vi.mock("next/navigation", () => ({ useParams: () => ({ id: routeId }), useRouter: () => ({ push: vi.fn() }) }));
-vi.mock("@/lib/realtime/useRealtimeChannels", () => ({
-  useRealtimeChannels: () => "disconnected",
+let publishDriverEvent: (eventType: string, payload: object) => void;
+vi.mock("@/lib/realtime/client", () => ({
+  subscribeToChannel: (topic: string, onEvent: typeof publishDriverEvent) => {
+    if (topic === "drivers") publishDriverEvent = onEvent;
+    return () => {};
+  },
 }));
+
+function publish(eventType: string, eventId = 1) {
+  publishDriverEvent(eventType, { event_id: eventId, aggregate_type: "driver", aggregate_id: "1" });
+}
+
+const complianceItem = { id: 41, item_type: "CDL", identifier: "PRIVATE-CDL", expires_on: null,
+  is_current: true, version: 1, status: "Pending Verification", effective_status: "Pending Verification" };
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((resolveResponse) => { resolve = resolveResponse; });
+  return { promise, resolve };
+}
+
+type ComplianceFixture = {
+  item: typeof complianceItem | null;
+  alerts?: object[];
+  write?: Promise<Response>;
+  history?: Promise<Response>;
+};
 
 const driver = {
   driver_id: 1,
@@ -30,7 +54,7 @@ const enrollments = [
   { id: 9, driver_number: 69, status: "Ended", availability: "Inactive", ended_at: "2026-07-01" },
 ];
 
-function renderPage(options: { visible?: boolean; view?: boolean; missing?: boolean; create?: boolean } = {}) {
+function renderPage(options: { visible?: boolean; view?: boolean; missing?: boolean; create?: boolean; compliance?: ComplianceFixture } = {}) {
   let nextRole = options.create ? "dispatcher" : "manager";
   const requests = vi.fn();
   sessionStorage.setItem("calitrans_web_session_token", nextRole);
@@ -42,6 +66,10 @@ function renderPage(options: { visible?: boolean; view?: boolean; missing?: bool
     if (path === "/api/v1/me") {
       const permissions = options.view === false ? [] : ["driver:operational_view"];
       if (role === "manager") permissions.push("driver_compliance:view_sensitive", "driver_enrollment:manage");
+      if (options.compliance && ["manager", "dispatcher"].includes(role ?? "")) {
+        permissions.push("driver_compliance:view_summary");
+        if (role === "manager") permissions.push("driver_compliance:verify");
+      }
       return Response.json({ role, permissions, owner_operator_workspace_visible: options.visible ?? true });
     }
     if (path === "/api/v1/drivers/1") {
@@ -55,6 +83,18 @@ function renderPage(options: { visible?: boolean; view?: boolean; missing?: bool
     if (path === "/api/v1/enrollments/10/vehicle-history") {
       return Response.json([{ id: 3, truck_number: "HISTORY-CURRENT", vin: "CURRENT-HISTORY-VIN" }]);
     }
+    if (options.compliance) {
+      const { item, alerts, write, history } = options.compliance;
+      if (init?.method === "POST") {
+        requests("compliance payload", JSON.parse(String(init.body)));
+        return write ?? Response.json({ item_id: 42 });
+      }
+      if (path.endsWith("/item-types")) return Response.json([{ item_type: "CDL", display_name: "CDL", is_mandatory_for_dispatch: true }]);
+      if (path.endsWith("/eligibility")) return Response.json({ decision: "INELIGIBLE", blocking_reasons: [] });
+      if (path.endsWith("/compliance")) return Response.json(!item ? [] : role === "manager" ? [item] : [{ item_type: "CDL", eligible: false }]);
+      if (path.endsWith("/history")) return history ?? Response.json([]);
+      if (path.endsWith("/alerts")) return Response.json(alerts ?? []);
+    }
     throw new Error("Unexpected request " + path);
   });
   function SessionPage() {
@@ -67,6 +107,9 @@ function renderPage(options: { visible?: boolean; view?: boolean; missing?: bool
         <button onClick={() => requests("cached detail", client.getQueryData(driverKeys.detail(1)),
           client.getQueryData(driverKeys.vehicleHistory(10)))}>
           Inspect detail cache
+        </button>
+        <button onClick={() => requests("cached compliance history", client.getQueryData(driverKeys.complianceHistory(1)))}>
+          Inspect compliance history cache
         </button>
         {auth.isAuthenticated && (options.create ? <NewDriverPage /> : <DriverDetailPage />)}
       </>
@@ -143,5 +186,117 @@ describe("driver vehicle history and session boundaries", () => {
     expect(requests.mock.calls.filter(([path, actor]) =>
       path.includes("vehicle-history") && actor === role,
     )).toEqual([]);
+  });
+});
+
+
+describe("compliance route with actual queries and realtime invalidation", () => {
+  async function openCompliance() {
+    fireEvent.click(await screen.findByRole("button", { name: "Compliance" }));
+    await screen.findByRole("row", { name: /^CDL Yes/ });
+  }
+
+  it.each(["Add Record", "Renew"])("preserves and blocks a stale %s draft until discard", async (action) => {
+    const fixture: ComplianceFixture = { item: action === "Renew" ? complianceItem : null };
+    const { requests } = renderPage({ compliance: fixture });
+    await openCompliance();
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    const form = screen.getByRole("form");
+    const input = within(form).getByLabelText("Identifier");
+    fireEvent.change(input, { target: { value: "preserved draft" } });
+
+    fixture.item = { ...complianceItem, version: 2, identifier: "NEWER-CDL" };
+    await act(async () => publish("driver.eligibility_changed"));
+    await screen.findByText(/NEWER-CDL/);
+    expect(input).toHaveValue("preserved draft");
+    expect(within(form).getByRole("button", { name: /submit renewal|add record/i })).toBeDisabled();
+    expect(within(form).getByRole("alert")).toHaveTextContent(/discard/i);
+    expect(requests.mock.calls.filter(([path]) => path === "compliance payload")).toEqual([]);
+
+    fireEvent.click(within(form).getByRole("button", { name: "Discard Draft" }));
+    fireEvent.click(screen.getByRole("button", { name: "Renew" }));
+    fireEvent.change(screen.getByLabelText("Identifier"), { target: { value: "new draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Submit Renewal" }));
+    await waitFor(() => expect(requests).toHaveBeenCalledWith("compliance payload", expect.objectContaining({
+      expected_current_item_id: 41, expected_current_version: 2, identifier: "new draft",
+    })));
+  });
+
+  it.each(["Add Record", "Renew"])("preserves and locks a %s draft after an API 409", async (action) => {
+    const item = action === "Renew" ? complianceItem : null;
+    const submit = action === "Renew" ? "Submit Renewal" : "Add Record";
+    const fixture: ComplianceFixture = { item, write: Promise.resolve(Response.json({}, { status: 409 })) };
+    const { requests } = renderPage({ compliance: fixture });
+    await openCompliance();
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    const form = screen.getByRole("form");
+    fireEvent.change(within(form).getByLabelText("Identifier"), { target: { value: "draft" } });
+    fireEvent.click(within(form).getByRole("button", { name: submit }));
+    expect(await within(form).findByRole("alert")).toHaveTextContent(/discard/i);
+    expect(requests).toHaveBeenCalledWith("compliance payload", expect.objectContaining({
+      expected_current_item_id: item?.id ?? null, expected_current_version: item?.version ?? null, identifier: "draft",
+    }));
+    expect(within(form).getByLabelText("Identifier")).toHaveValue("draft");
+    expect(within(form).getByRole("button", { name: submit })).toBeDisabled();
+  });
+
+  it("pins the current version at first input after refreshing an untouched form", async () => {
+    const fixture: ComplianceFixture = { item: complianceItem };
+    const { requests } = renderPage({ compliance: fixture });
+    await openCompliance();
+    fireEvent.click(screen.getByRole("button", { name: "Renew" }));
+    fixture.item = { ...complianceItem, version: 2, identifier: "REFRESHED-CDL" };
+    await act(async () => publish("driver.eligibility_changed"));
+    await screen.findByText(/REFRESHED-CDL/);
+    fireEvent.change(screen.getByLabelText("Identifier"), { target: { value: "first input" } });
+    fireEvent.click(screen.getByRole("button", { name: "Submit Renewal" }));
+    await waitFor(() => expect(requests).toHaveBeenCalledWith("compliance payload", expect.objectContaining({
+      expected_current_item_id: 41, expected_current_version: 2, identifier: "first input",
+    })));
+  });
+
+  it("refetches and renders sweep alerts through the mounted query", async () => {
+    const fixture: ComplianceFixture = { item: complianceItem, alerts: [] };
+    renderPage({ compliance: fixture });
+    await openCompliance();
+    await screen.findByText("No compliance alerts.");
+    fixture.alerts = [{ id: 1, compliance_item_id: 41, item_type: "CDL", is_current: true, threshold_days: 30,
+      triggered_at: "synthetic time", acknowledged_at: null }];
+    await act(async () => publish("driver.compliance_alerts_changed"));
+    expect(await screen.findByRole("row", { name: /CDL Current 30 days/ })).toBeInTheDocument();
+  });
+
+  it("ignores an obsolete manager write 401 and late sensitive success after a role change", async () => {
+    const write = deferredResponse();
+    const history = deferredResponse();
+    const { requests, setNextRole } = renderPage({
+      compliance: { item: complianceItem, write: write.promise, history: history.promise },
+    });
+    await openCompliance();
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+    await waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/compliance/41/verify", "manager"));
+    expect(requests).toHaveBeenCalledWith("/api/v1/drivers/1/compliance/history", "manager");
+    setNextRole("dispatcher");
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Sign in test session" })));
+    await openCompliance();
+    await act(async () => {
+      write.resolve(Response.json({}, { status: 401 }));
+      history.resolve(Response.json([{ ...complianceItem, identifier: "LATE-PRIVATE" }]));
+    });
+    expect(screen.getByText("Not eligible")).toBeInTheDocument();
+    expect(screen.queryByText(/PRIVATE/)).not.toBeInTheDocument();
+    expect(sessionStorage.getItem("calitrans_web_session_token")).toBe("dispatcher");
+    fireEvent.click(screen.getByRole("button", { name: "Inspect compliance history cache" }));
+    expect(requests).toHaveBeenCalledWith("cached compliance history", undefined);
+    expect(requests.mock.calls.filter(([path, role]) =>
+      /compliance\/(alerts|history)/.test(path) && role === "dispatcher")).toEqual([]);
+  });
+
+  it("still signs out on a current-session compliance 401", async () => {
+    renderPage({ compliance: { item: complianceItem, write: Promise.resolve(Response.json({}, { status: 401 })) } });
+    await openCompliance();
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+    await waitFor(() => expect(sessionStorage.getItem("calitrans_web_session_token")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Compliance" })).not.toBeInTheDocument();
   });
 });

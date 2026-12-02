@@ -786,9 +786,8 @@ export interface paths {
          * List Driver Compliance Alerts Endpoint
          * @description 90/60/30-day expiration alerts (threshold_days, triggered_at,
          *     acknowledgement) - dates, so DRIVER_COMPLIANCE_VIEW_SENSITIVE only,
-         *     same tier as the history endpoint above. Thin wrapper over the
-         *     already-certified application.compliance.queries::list_compliance_alerts
-         *     (10D-3) - no new business logic.
+         *     same tier as the history endpoint above. Includes current and
+         *     superseded cycles so the consumer can distinguish them.
          */
         get: operations["list_driver_compliance_alerts_endpoint_api_v1_drivers__driver_id__compliance_alerts_get"];
         put?: never;
@@ -1261,6 +1260,10 @@ export interface components {
             id: number;
             /** Compliance Item Id */
             compliance_item_id: number;
+            /** Item Type */
+            item_type: string;
+            /** Is Current */
+            is_current: boolean;
             /** Threshold Days */
             threshold_days: number;
             /** Triggered At */
@@ -1291,6 +1294,8 @@ export interface components {
             supersedes_item_id: number | null;
             /** Status */
             status: string;
+            /** Effective Status */
+            effective_status: string;
             /** Is Current */
             is_current: boolean;
             /** Verified By */
@@ -2297,6 +2302,10 @@ export interface components {
         UpsertComplianceItemIn: {
             /** Item Type */
             item_type: string;
+            /** Expected Current Item Id */
+            expected_current_item_id: number | null;
+            /** Expected Current Version */
+            expected_current_version: number | null;
             /** Identifier */
             identifier?: string | null;
             /** Issued On */

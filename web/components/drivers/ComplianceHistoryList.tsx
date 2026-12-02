@@ -46,7 +46,7 @@ export function ComplianceHistoryList({ driverId }: Props) {
             <th>Identifier</th>
             <th>Issued</th>
             <th>Expires</th>
-            <th>Status</th>
+            <th>Recorded Decision</th>
             <th>Current</th>
           </tr>
         </thead>

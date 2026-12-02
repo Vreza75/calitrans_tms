@@ -3,13 +3,14 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, PositiveInt
 
 from application.compliance.models import (
     ComplianceAlertRecord,
     ComplianceItemRecord,
     ComplianceItemType,
     EligibilityResult,
+    effective_compliance_status,
 )
 
 
@@ -35,9 +36,8 @@ class ComplianceItemSummaryOut(BaseModel):
 
     @classmethod
     def from_domain(cls, item: ComplianceItemRecord) -> "ComplianceItemSummaryOut":
-        eligible = item.status == "Verified" and (
-            item.expires_on is None or item.expires_on >= str(date.today())
-        )
+        expires_on = date.fromisoformat(item.expires_on) if item.expires_on else None
+        eligible = effective_compliance_status(item.status, expires_on) == "Verified"
         return cls(item_type=item.item_type, is_current=item.is_current, eligible=eligible)
 
 
@@ -52,6 +52,7 @@ class ComplianceItemDetailOut(BaseModel):
     expires_on: str | None
     supersedes_item_id: int | None
     status: str
+    effective_status: str
     is_current: bool
     verified_by: int | None
     verified_at: str | None
@@ -59,12 +60,15 @@ class ComplianceItemDetailOut(BaseModel):
 
     @classmethod
     def from_domain(cls, item: ComplianceItemRecord) -> "ComplianceItemDetailOut":
-        return cls(**item.__dict__)
+        expires_on = date.fromisoformat(item.expires_on) if item.expires_on else None
+        return cls(**item.__dict__, effective_status=effective_compliance_status(item.status, expires_on))
 
 
 class ComplianceAlertOut(BaseModel):
     id: int
     compliance_item_id: int
+    item_type: str
+    is_current: bool
     threshold_days: int
     triggered_at: str
     acknowledged_at: str | None
@@ -96,6 +100,8 @@ class UpsertComplianceItemIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     item_type: str
+    expected_current_item_id: PositiveInt | None
+    expected_current_version: PositiveInt | None
     identifier: str | None = None
     issued_on: str | None = None
     expires_on: str | None = None

@@ -780,6 +780,8 @@ HEAD `83c988a59b09c22912b964665fa6b012cc368f8b` on `phase-10d-owner-operator-man
 
 ## Phase 10D-5C implementation evidence (compliance overview/detail workspace)
 
+This entry describes the original review HEAD. The remediation below supersedes its concurrency, status, and realtime design claims.
+
 Builds on 10D-5B's closure baseline (HEAD `83c988a`). Every mutation and query below is a thin UI wrapper over an already-certified `application/compliance/{commands,queries}.py` function from 10D-3 (not new business logic). Two small additive backend gaps, both pre-existing from 10D-2/10D-3 and surfaced only by building this UI, were closed:
 
 - `driver_vehicle_history.version` was never projected past the database (`application/enrollments/models.py::VehicleRecord`, `queries.py`, `api/schemas/enrollments.py::VehicleRecordOut`) even though `verify_vehicle_suitability` has required an `expected_version` since 10D-3 — there was no way for any client to ever supply one. Added as a plain additive field (no behavior change to any existing command).
@@ -798,4 +800,24 @@ Builds on 10D-5B's closure baseline (HEAD `83c988a`). Every mutation and query b
 
 **Regression at this entry:** backend `pytest -q` **1683 passed, 200 skipped** (1676→1683: 7 new compliance-alerts HTTP tests; no regressions); `python -m compileall` clean; frontend `vitest run` **202 passed, 21 files** (172→202: 30 new); `tsc --noEmit` clean; `eslint .` clean; `openapi-typescript` regeneration diff reviewed and confirmed additive-only (one new path, one new schema, one new field).
 
-**CLOSED — PASS** for 10D-5C's own bounded scope (compliance overview/detail, record creation/renewal/verification/rejection, history, 90/60/30-day alerts, current-vehicle suitability verification, server-authoritative eligibility/blocking reasons, role-based sensitive-information protection). Does not by itself satisfy the plan's full "10D-5 gate" — 10D-5D/E (assignment UI, planned-window dialog extension, e2e specs) remain open. Production activation and regulatory approval remain untouched.
+**Independent disposition at `62109636f96978171a08ce9ff68556e28ac360ef`: HOLD.** The implementation entry's premature PASS was superseded by C01–C06. 10D-5D/E and production certification remain open.
+
+
+## Phase 10D-5C independent review remediation (C01–C06)
+
+Review baseline: `62109636f96978171a08ce9ff68556e28ac360ef`. The accepted 10D-5B baseline remains `83c988a59b09c22912b964665fa6b012cc368f8b`.
+
+| Finding | Correction and verification |
+|---|---|
+| C01 (P1) | Compliance creation requires explicit expected absence or the current cycle's ID and version. The command checks them under `FOR UPDATE` before retiring a row and retains the first-insert unique constraint. The form pins on first input and retains the draft until discard on a detected refresh conflict or HTTP 409. Real PostgreSQL races exercised first inserts, competing renewals, and both commit orders for renewal versus verification and rejection. The competing writers in the latter races were observed waiting via `pg_blocking_pids`. Losing writes produced no history or event changes. Real HTTP and mounted route tests cover stale Add Record and stale renewal, including initial refresh on an untouched form. |
+| C02 (P2) | Manager/admin can reverse or reverify the current item and current vehicle. The application still enforces the version, permissions, maintenance and historical-row guards. Component actions and real HTTP reversals used refreshed versions. |
+| C03 (P2) | The server computes `effective_status` using the same date/status rules as dispatch eligibility. Sensitive detail still carries the recorded `status`, which history displays. Real HTTP coverage verifies a past expiration with a recorded `Verified` decision and a dispatcher summary of ineligible. |
+| C04 (P2) | Sensitive alerts include `item_type` and `is_current`. The UI identifies each cycle and puts current alerts first. Real sweep renewal coverage preserves and distinguishes alerts from each cycle. The alerts HTTP role matrix and acknowledgement filter remain covered. |
+| C05 (P2) | The sweep writes one `driver.compliance_alerts_changed` outbox event per affected driver per transaction with empty metadata. Idempotent repeats write no events. The synthetic PostgreSQL test verifies rollback of alerts and events together and publication through the existing `drivers` channel with a mocked broadcast transport. An injected event refetches a mounted alert query through the actual subscription and invalidation hooks. |
+| C06 (P2) | The API client scopes responses to the request's originating credential generation, including attachment responses and delayed body parsing. The same-tab page tests hold a manager write 401 and a sensitive history success across a dispatcher sign-in. The obsolete responses leave the dispatcher signed in with no prior history in cache. A current-session 401 still signs out. Transport tests include reuse of the same token. |
+
+**Caller inventory.** The driver compliance POST and its web mutation/form now supply the required precondition pair. In-repository direct command callers are the compliance and assignment integration suites. Current and historical compliance GETs and the web overview/history consume the detail projection. The driver alerts GET and its web list consume the alert cycle projection. The sweep worker retains the same command and job contract. The driver subscription consumes the new outbox event via the existing driver invalidation group. The shared API client applies the response guard to JSON calls and attachment downloads. The contract delta is two required nullable request fields and three additive response fields. No migration or flag changes are required.
+
+**Regression results.** Default backend pytest: 1,689 passed, 207 skipped. Verified disposable PostgreSQL 17 owner-operator compliance, assignment, enrollment and dispatch-concurrency suites: 99 passed. The clean loopback instance had its own volume and guard marker and was removed after testing. Frontend Vitest: 213 passed across 21 files. Python compilation, ESLint, TypeScript, independent OpenAPI regeneration from a credential-free source export, and git diff checks passed.
+
+**Disposition.** PASS for the local C01â€“C06 remediation gates. Formal independent acceptance of this remediation and the full 10D-5 release gates remain HOLD. Browser E2E and live transport certification remain deferred to 10D-5E/6. Persistent operational QA and production were not used.
