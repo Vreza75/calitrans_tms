@@ -86,51 +86,102 @@ async function selectDriverAndFillWindow(page: Page, start: string, end: string)
 test("full proposal, accept, dispatch progression, completion, and release lifecycle", async ({ page }) => {
   const state: State = { load: loadItem(), assignments: [] };
   await mockAssignmentBackend(page, state);
-  // The propose/accept mutation endpoints need their own success routes -
-  // mockAssignmentBackend only covers reads (me, stages, drivers, loads
-  // search, the assignment list). Without these, the dialog's POST falls
-  // through to a real, nonexistent backend and the mutation rejects with
-  // a generic (non-ApiError) failure instead of succeeding.
-  await page.route("**/api/v1/loads/50/assign-driver", (route) =>
-    route.fulfill({ json: { ok: true, reason: "", status: "Booking Verified", closeout_stage: "" } }),
-  );
+
+  // Every mutation handler updates `state` itself, synchronously with the
+  // fulfilled response - never after the test has already awaited it -
+  // so the refetch each mutation's own invalidation triggers always
+  // observes the new state instead of racing it (see owner-operator-
+  // management.spec.ts's enrollment-lifecycle test for the failure mode
+  // this avoids).
+  await page.route("**/api/v1/loads/50/assign-driver", async (route) => {
+    state.load = { ...state.load, driver_name: "Jordan Hauler", truck_assigned: "TX-700" };
+    state.assignments = [{ id: 100, enrollment_id: 20, load_id: 50, planned_starts_at: "2026-12-10T14:00:00.000Z",
+      planned_ends_at: "2026-12-10T18:00:00.000Z", appointment_at: null, actual_start_at: null, actual_end_at: null,
+      status: "Proposed", decline_reason: null, version: 1, created_at: "2026-12-01T00:00:00.000Z", responded_at: null }];
+    await route.fulfill({ json: { ok: true, reason: "", status: "Booking Verified", closeout_stage: "" } });
+  });
+  await page.route("**/api/v1/assignments/100/accept", async (route) => {
+    state.assignments = state.assignments.map((a) => ({ ...a, status: "Accepted", version: 2 }));
+    await route.fulfill({ json: { assignment_id: 100, status: "Accepted", version: 2, changed: true } });
+  });
+  await page.route("**/api/v1/loads/50/transition", async (route) => {
+    const { new_status } = route.request().postDataJSON() as { new_status: string };
+    state.load = { ...state.load, status: new_status };
+    // Mirrors the certified real-Postgres behavior (assignment reaches
+    // Completed when its load's status reaches its terminal stage, set
+    // inside the same write) - tests/test_dispatch_assignment_p1_fixes.py
+    // already proves this against real Postgres; this mock only lets the
+    // browser layer surface the resulting UI state, not re-prove it.
+    if (new_status === "Completed") {
+      state.assignments = state.assignments.map((a) => ({ ...a, status: "Completed", version: 3 }));
+    }
+    await route.fulfill({ json: { ok: true, reason: "", status: new_status, closeout_stage: "" } });
+  });
+  await page.route("**/api/v1/assignments/100/release", async (route) => {
+    state.assignments = state.assignments.map((a) => ({ ...a, status: "Released", version: 4 }));
+    await route.fulfill({ json: { assignment_id: 100, status: "Released", version: 4, changed: true } });
+  });
+
   await loginAs(page, MANAGER_ME);
   await openAssignDialog(page);
 
   await selectDriverAndFillWindow(page, "2026-12-10T08:00", "2026-12-10T12:00");
   const proposeRequest = page.waitForResponse("**/api/v1/loads/50/assign-driver");
   await page.getByRole("button", { name: "Assign" }).click();
-  const body = (await proposeRequest).request().postDataJSON();
-  expect(body).toMatchObject({
+  const proposeBody = (await proposeRequest).request().postDataJSON();
+  expect(proposeBody).toMatchObject({
     driver_id: 7, planned_starts_at: "2026-12-10T14:00:00.000Z", planned_ends_at: "2026-12-10T18:00:00.000Z",
   });
 
   // Local, non-broadcast refresh: the dialog's own success handler
   // invalidates the assignment list query - re-opening it immediately
   // shows the outstanding proposal with no realtime event involved.
-  state.load = loadItem({ driver_name: "Jordan Hauler", truck_assigned: "TX-700" });
-  state.assignments = [{ id: 100, enrollment_id: 20, load_id: 50, planned_starts_at: "2026-12-10T14:00:00.000Z",
-    planned_ends_at: "2026-12-10T18:00:00.000Z", appointment_at: null, actual_start_at: null, actual_end_at: null,
-    status: "Proposed", decline_reason: null, version: 1, created_at: "2026-12-01T00:00:00.000Z", responded_at: null }];
-  await page.route("**/api/v1/assignments/100/accept", (route) =>
-    route.fulfill({ json: { assignment_id: 100, status: "Accepted", version: 2, changed: true } }),
-  );
   await page.goto("/app/dispatch");
   await page.getByRole("button", { name: "Assign" }).click();
   await expect(page.getByText("Current Proposal")).toBeVisible();
 
   const acceptRequest = page.waitForResponse("**/api/v1/assignments/100/accept");
   await page.getByRole("button", { name: "Accept" }).click();
-  await acceptRequest;
+  const acceptBody = (await acceptRequest).request().postDataJSON();
+  expect(acceptBody).toMatchObject({ expected_version: 1 });
+  // Scoped to the outstanding-proposal panel's own Status row - the
+  // assignment history table below also renders a "Accepted" badge for
+  // the same (still-outstanding) row, which would otherwise make this
+  // an ambiguous match.
+  await expect(page.getByRole("definition").filter({ hasText: "Accepted" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Accept" })).not.toBeVisible();
   await page.getByRole("button", { name: "Close" }).click();
 
-  // Dispatch is refused before the proposal is accepted at the server
-  // (per the certified apply_transition integration) - already covered
-  // against real Postgres in the backend's own test suite; here only
-  // the UI's surfacing of the server's rejection is exercised.
-  await page.getByRole("button", { name: "Transition" }).click();
-  await expect(page.getByRole("button", { name: /Advance to "Ready to Dispatch"/ })).toBeVisible();
-  await page.getByRole("button", { name: "Close" }).click();
+  // Dispatch progression: the Transition menu only ever offers the
+  // server's own next stage - each advance is a separate menu open/click,
+  // matching how a real dispatcher drives the board one stage at a time,
+  // not a single bulk jump to the end state.
+  const card = page.locator(".dispatch-card").filter({ hasText: "BKG-050" });
+  for (const stage of STAGES) {
+    await page.getByRole("button", { name: "Transition" }).click();
+    await page.getByRole("button", { name: `Advance to "${stage}"` }).click();
+    await expect(card.locator(".status-badge")).toHaveText(stage);
+  }
+
+  // Completion and release: the load reaching its terminal stage
+  // completes the outstanding assignment; Release is a distinct,
+  // separately callable action, not an automatic side effect of
+  // completion. A plain stage transition only invalidates the load
+  // list/detail/timeline (lib/api/useDispatch.ts::useInvalidateLoad) -
+  // in production the assignment list's own refresh comes from the
+  // realtime channel, not from the transition mutation itself. This
+  // mocked suite has no live realtime channel, so a hard reload stands
+  // in for that event - the same "local, non-broadcast refresh" idiom
+  // already used above for the initial proposal.
+  await page.goto("/app/dispatch");
+  await page.getByRole("button", { name: "Assign" }).click();
+  await expect(page.getByRole("cell", { name: "Completed", exact: true })).toBeVisible();
+  const releaseRequest = page.waitForResponse("**/api/v1/assignments/100/release");
+  await page.getByRole("button", { name: "Release Assignment" }).click();
+  const releaseBody = (await releaseRequest).request().postDataJSON();
+  expect(releaseBody).toMatchObject({ expected_version: 3 });
+  await expect(page.getByRole("cell", { name: "Released", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Release Assignment" })).not.toBeVisible();
 });
 
 test("decline requires an explicit reason and pins identity/version until the target changes", async ({ page }) => {

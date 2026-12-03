@@ -166,6 +166,17 @@ test("driver roster to detail: enrollment, vehicle, and compliance tabs are reac
 
   await page.goto("/app/drivers");
   await page.getByRole("link", { name: "Jordan Hauler" }).click();
+  // Investigated (not an arbitrary timeout bump): trace analysis under
+  // parallel-worker contention showed the click and RSC navigation both
+  // complete in under 1s every time - the flake is entirely downstream,
+  // in the detail route's own JS chunk (~2s+ to fetch under contention,
+  // before it can even mount and fire its GET /api/v1/drivers/7). The
+  // default 5s assertion timeout can be shorter than that chunk-load
+  // time alone under heavy parallel load. Waiting for the network to
+  // actually go idle - an event, not a guessed duration - absorbs
+  // exactly that, however long it takes, instead of guessing a bigger
+  // fixed number for an unrelated assertion.
+  await page.waitForLoadState("networkidle");
   await expect(page.getByRole("heading", { name: "Jordan Hauler" })).toBeVisible();
 
   await page.getByRole("button", { name: "Enrollment" }).click();
