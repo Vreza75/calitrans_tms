@@ -1,18 +1,21 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
+
+import { useQueryClient } from "@tanstack/react-query";
 
 import { useAuth } from "@/lib/auth/AuthContext";
 import { ApiError } from "@/lib/api/client";
 import { useActiveDrivers, useAssignDriver } from "@/lib/api/useDispatch";
-import { useDriverDetail } from "@/lib/api/useDrivers";
+import { driverDetailQuery, useDriverDetail } from "@/lib/api/useDrivers";
 import {
   useAcceptAssignment,
   useCancelAssignment,
   useDeclineAssignment,
   useLoadAssignments,
+  useReleaseAssignment,
 } from "@/lib/api/useAssignments";
-import { isoToLocalDateTimeInputValue, localDateTimeInputToIso } from "@/lib/datetime";
+import { DISPATCH_TIME_ZONE, formatPlannedTime, plannedTimeChoices } from "@/lib/datetime";
 import { EligibilityBadge } from "@/components/drivers/EligibilityBadge";
 import type { AssignmentRecord, LoadListItem } from "@/lib/api/types";
 
@@ -31,19 +34,15 @@ function optionValue(driver: { driver_id?: number | null; driver_name: string })
   return driver.driver_id != null ? String(driver.driver_id) : `name:${driver.driver_name}`;
 }
 
-// Phase 10D-5D: extends the Phase 10B dialog (the only active
-// assignment UI entry point - rendered from DispatchCard.tsx, already
-// gated there on dispatch:transition, the same permission every
-// assignment command below requires) with stable driver-id selection,
-// an explicit planned window, authoritative availability/eligibility/
-// vehicle display, and the outstanding assignment's lifecycle actions
-// and history - all additive to the existing POST /assign-driver path
-// (api/schemas/loads.py::AssignDriverIn already carries driver_id/
-// planned_starts_at/planned_ends_at from 10D-4; this dialog is the
-// first caller to actually populate them). When
-// owner_operator_features_enabled is false, every new control below is
-// hidden and the dialog behaves exactly as before - driver_id is still
-// sent (harmless; the server only acts on it when the flag is on).
+type DriverSelection = {
+  driverId: number;
+  enrollmentId: number;
+  enrollmentVersion: number;
+  truck: string;
+};
+
+type DeclineDraft = { id: number; version: number; reason: string; conflicted?: boolean };
+
 export function AssignDriverDialog({ load, onClose }: Props) {
   const { currentUser } = useAuth();
   const featuresEnabled = Boolean(currentUser?.owner_operator_features_enabled);
@@ -53,81 +52,99 @@ export function AssignDriverDialog({ load, onClose }: Props) {
   const assignDriver = useAssignDriver(load.id);
   const assignments = useLoadAssignments(load.id, { enabled: featuresEnabled });
 
-  const [driverId, setDriverId] = useState<number | null>(null);
-  const [driverName, setDriverName] = useState(load.driver_name || "");
-  const [truck, setTruck] = useState(load.truck_assigned || "");
-  const [plannedStartsAt, setPlannedStartsAt] = useState("");
-  const [plannedEndsAt, setPlannedEndsAt] = useState("");
+  const queryClient = useQueryClient();
+  const selectionRequest = useRef(0);
+  const [driver, setDriver] = useState<{ id: number | null; name: string; truck: string } | null>(null);
+  const [selection, setSelection] = useState<DriverSelection | null>(null);
+  const [selectionLoading, setSelectionLoading] = useState(false);
+  const [truckEdit, setTruckEdit] = useState<string | null>(null);
+  const [start, setStart] = useState({ wallTime: "", iso: "" });
+  const [end, setEnd] = useState({ wallTime: "", iso: "" });
   const [snapshot, setSnapshot] = useState<{ driver: string; truck: string } | null>(null);
+  const [declineDraft, setDeclineDraft] = useState<DeclineDraft | null>(null);
 
-  const conflict = assignDriver.error instanceof ApiError && assignDriver.error.status === 409;
-
+  const driverId = driver?.id ?? null;
+  const driverName = driver?.name ?? load.driver_name ?? "";
+  const showLegacyCurrent = !featuresEnabled && driver === null && Boolean(driverName);
+  const driverOption = driver?.name ? optionValue({ driver_id: driver.id, driver_name: driver.name }) :
+    showLegacyCurrent ? "current" : "";
+  const truck = featuresEnabled ? selection?.truck ?? driver?.truck ?? "" :
+    truckEdit ?? driver?.truck ?? load.truck_assigned ?? "";
+  const rejection = assignDriver.error instanceof ApiError ? assignDriver.error : null;
+  const conflict = rejection?.details?.reason === "stale_assignment" ||
+    rejection?.details?.reason === "assignment_outstanding";
+  const identityRejected = rejection?.details?.reason === "assignment_identity_changed";
   const driverDetail = useDriverDetail(driverId, { enabled: featuresEnabled && driverId !== null });
-
   const outstanding = (assignments.data ?? []).find((a) => OUTSTANDING_STATUSES.has(a.status));
+  const declineTargetChanged = declineDraft !== null && (declineDraft.id !== outstanding?.id ||
+    declineDraft.version !== outstanding.version || outstanding.status !== "Proposed");
+  const detail = driverDetail.data;
+  const driverChanged = selection !== null && (driverDetail.isError ||
+    detail?.enrollment_status !== "Active" || detail.enrollment_id !== selection.enrollmentId ||
+    detail.enrollment_version !== selection.enrollmentVersion || detail.vehicle_truck_number !== selection.truck ||
+    detail.driver_name !== driverName || !drivers?.some((candidate) => candidate.driver_id === selection.driverId));
+  const readySelection = !featuresEnabled || (selection !== null && !driverChanged &&
+    !identityRejected && !selectionLoading);
 
   function startDraft() {
-    if (conflict) return;
-    setSnapshot((prev) => prev ?? { driver: load.driver_name, truck: load.truck_assigned });
+    setSnapshot((previous) => previous ?? { driver: load.driver_name, truck: load.truck_assigned });
   }
 
-  function handleDriverSelect(value: string) {
-    if (conflict) return;
+  async function handleDriverSelect(value: string, reselect = false) {
+    const request = ++selectionRequest.current;
+    const match = drivers?.find((candidate) => optionValue(candidate) === value);
     startDraft();
-    if (!value) {
-      setDriverId(null);
-      setDriverName("");
-      setTruck("");
+    setSelection(null);
+    setTruckEdit(null);
+    setSelectionLoading(false);
+    if (identityRejected) assignDriver.reset();
+    if (!match) {
+      setDriver({ id: null, name: "", truck: "" });
       return;
     }
-    if (value.startsWith("name:")) {
-      const name = value.slice("name:".length);
-      const match = drivers?.find((d) => d.driver_name === name && d.driver_id == null);
-      setDriverId(null);
-      setDriverName(name);
-      setTruck(match?.truck_number ?? "");
-      return;
+    const id = match.driver_id ?? null;
+    setDriver({ id, name: match.driver_name, truck: match.truck_number });
+    if (!featuresEnabled || id === null) return;
+
+    setSelectionLoading(true);
+    try {
+      const current = await queryClient.fetchQuery({ ...driverDetailQuery(id), staleTime: 0 });
+      if (selectionRequest.current !== request) return;
+      if (current.driver_id !== id || current.enrollment_status !== "Active" ||
+          current.enrollment_id == null || current.enrollment_version == null || !current.vehicle_truck_number ||
+          (!reselect && (current.vehicle_truck_number !== match.truck_number || current.driver_name !== match.driver_name))) return;
+      setDriver({ id, name: current.driver_name, truck: current.vehicle_truck_number });
+      setSelection({ driverId: id, enrollmentId: current.enrollment_id,
+        enrollmentVersion: current.enrollment_version, truck: current.vehicle_truck_number });
+    } catch {
+      // The detail query exposes the error and the form remains blocked.
+    } finally {
+      if (selectionRequest.current === request) setSelectionLoading(false);
     }
-    const id = Number(value);
-    const match = drivers?.find((d) => d.driver_id === id);
-    setDriverId(id);
-    setDriverName(match?.driver_name ?? "");
-    setTruck(match?.truck_number ?? "");
-  }
-
-  function handleTruckChange(value: string) {
-    if (conflict) return;
-    startDraft();
-    setTruck(value);
-  }
-
-  function handleWindowChange(field: "start" | "end", value: string) {
-    if (conflict) return;
-    startDraft();
-    if (field === "start") setPlannedStartsAt(value);
-    else setPlannedEndsAt(value);
   }
 
   function discardDraft() {
+    selectionRequest.current += 1;
     setSnapshot(null);
-    setDriverId(null);
-    setDriverName(load.driver_name || "");
-    setTruck(load.truck_assigned || "");
-    setPlannedStartsAt("");
-    setPlannedEndsAt("");
+    setDriver(null);
+    setSelection(null);
+    setSelectionLoading(false);
+    setTruckEdit(null);
+    setStart({ wallTime: "", iso: "" });
+    setEnd({ wallTime: "", iso: "" });
     assignDriver.reset();
   }
 
   const truckIsBlank = !truck.trim();
-  const windowRequired = featuresEnabled && driverId !== null;
-  const windowMissing = windowRequired && (!plannedStartsAt || !plannedEndsAt);
-  const windowInverted =
-    Boolean(plannedStartsAt) && Boolean(plannedEndsAt) &&
-    new Date(plannedStartsAt).getTime() >= new Date(plannedEndsAt).getTime();
+  const windowMissing = featuresEnabled && (!start.iso || !end.iso);
+  const windowInverted = Boolean(start.iso && end.iso && start.iso >= end.iso);
+  const canSubmit = Boolean(driverName.trim()) && !truckIsBlank && !conflict &&
+    !windowMissing && !windowInverted && !assignDriver.isPending && readySelection &&
+    (!featuresEnabled || (!assignments.isLoading && !assignments.isError));
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (!driverName.trim() || truckIsBlank || conflict || windowMissing || windowInverted || assignDriver.isPending) return;
+    if (!canSubmit) return;
     const expected = snapshot ?? { driver: load.driver_name, truck: load.truck_assigned };
     assignDriver.mutate(
       {
@@ -136,8 +153,12 @@ export function AssignDriverDialog({ load, onClose }: Props) {
         expected_driver: expected.driver,
         expected_truck: expected.truck,
         driver_id: driverId,
-        planned_starts_at: localDateTimeInputToIso(plannedStartsAt),
-        planned_ends_at: localDateTimeInputToIso(plannedEndsAt),
+        planned_starts_at: featuresEnabled ? start.iso : null,
+        planned_ends_at: featuresEnabled ? end.iso : null,
+        ...(featuresEnabled && selection ? {
+          expected_enrollment_id: selection.enrollmentId,
+          expected_enrollment_version: selection.enrollmentVersion,
+        } : {}),
       },
       { onSuccess: onClose },
     );
@@ -145,12 +166,23 @@ export function AssignDriverDialog({ load, onClose }: Props) {
 
   return (
     <div className="dispatch-dialog" aria-label={`Assign driver for load ${load.booking_number}`}>
-      {featuresEnabled && (
+      {featuresEnabled && !outstanding && (
         <AuthoritativeDriverStatus driverId={driverId} driverDetail={driverDetail} eligibilityEnforced={eligibilityEnforced} />
       )}
 
+      {featuresEnabled && declineDraft && (declineTargetChanged || declineDraft.conflicted) && (
+        <div role="alert" className="field-error">
+          The decline target changed. Discard the reason before declining again.
+          <p>{declineDraft.reason}</p>
+          <button type="button" onClick={() => setDeclineDraft(null)}>Discard decline draft</button>
+        </div>
+      )}
+
       {featuresEnabled && outstanding ? (
-        <OutstandingAssignmentPanel load={load} assignment={outstanding} onChanged={() => assignments.refetch()} />
+        <OutstandingAssignmentPanel key={outstanding.id} load={load} assignment={outstanding}
+          declineDraft={declineDraft} setDeclineDraft={setDeclineDraft}
+          declineBlocked={declineTargetChanged || Boolean(declineDraft?.conflicted)}
+          onChanged={() => assignments.refetch()} />
       ) : (
         <form onSubmit={handleSubmit} aria-label={`Propose driver for load ${load.booking_number}`}>
           <div className="field">
@@ -160,12 +192,15 @@ export function AssignDriverDialog({ load, onClose }: Props) {
             {drivers && (
               <select
                 id={`driver-${load.id}`}
-                value={driverId !== null ? String(driverId) : driverName ? `name:${driverName}` : ""}
-                onChange={(event) => handleDriverSelect(event.target.value)}
+                value={driverOption}
+                onChange={(event) => void handleDriverSelect(event.target.value)}
                 disabled={assignDriver.isPending || conflict}
               >
                 <option value="">Select a driver...</option>
-                {drivers.map((driver) => (
+                {showLegacyCurrent && <option value="current">{driverName} ({truck || "no truck on file"})</option>}
+                {drivers.filter((candidate) => !featuresEnabled ||
+                  (candidate.driver_id != null && Number.isSafeInteger(candidate.driver_id) && candidate.driver_id > 0))
+                  .map((driver) => (
                   <option key={optionValue(driver)} value={optionValue(driver)}>
                     {driver.driver_name} ({driver.truck_number || "no truck on file"})
                   </option>
@@ -179,39 +214,32 @@ export function AssignDriverDialog({ load, onClose }: Props) {
             <input
               id={`truck-${load.id}`}
               value={truck}
-              onChange={(event) => handleTruckChange(event.target.value)}
+              onChange={(event) => { startDraft(); setTruckEdit(event.target.value); }}
+              readOnly={featuresEnabled}
               disabled={assignDriver.isPending || conflict}
             />
           </div>
 
           {featuresEnabled && driverId !== null && (
             <>
-              <div className="field">
-                <label htmlFor={`window-start-${load.id}`}>Planned Start</label>
-                <input
-                  id={`window-start-${load.id}`}
-                  type="datetime-local"
-                  value={plannedStartsAt}
-                  onChange={(event) => handleWindowChange("start", event.target.value)}
-                  disabled={assignDriver.isPending || conflict}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor={`window-end-${load.id}`}>Planned End</label>
-                <input
-                  id={`window-end-${load.id}`}
-                  type="datetime-local"
-                  value={plannedEndsAt}
-                  onChange={(event) => handleWindowChange("end", event.target.value)}
-                  disabled={assignDriver.isPending || conflict}
-                />
-              </div>
-              {windowMissing && (
-                <p role="alert" className="field-error">
-                  An explicit planned start and end time are required to propose this driver - no all-day default.
-                </p>
+              {selectionLoading && <p role="status">Checking selected driver...</p>}
+              {!selectionLoading && !readySelection && (
+                <div role="alert" className="field-error">
+                  The selected driver&apos;s enrollment or current vehicle is unavailable or changed.
+                  <button type="button" onClick={() => void handleDriverSelect(String(driverId), true)}>
+                    Reselect current driver
+                  </button>
+                </div>
               )}
-              {!windowMissing && windowInverted && (
+              <p>Planned times use {DISPATCH_TIME_ZONE}.</p>
+              <PlannedTimeField id={"window-start-" + load.id} label="Planned Start" value={start}
+                disabled={assignDriver.isPending || conflict} onChange={(value) => { startDraft(); setStart(value); }} />
+              <PlannedTimeField id={"window-end-" + load.id} label="Planned End" value={end}
+                disabled={assignDriver.isPending || conflict} onChange={(value) => { startDraft(); setEnd(value); }} />
+              {windowMissing && (!start.wallTime || !end.wallTime) && (
+                <p role="alert" className="field-error">An explicit planned start and end time are required.</p>
+              )}
+              {windowInverted && (
                 <p role="alert" className="field-error">Planned end must be after the planned start.</p>
               )}
             </>
@@ -226,7 +254,7 @@ export function AssignDriverDialog({ load, onClose }: Props) {
 
           {conflict && (
             <p role="alert" className="field-error">
-              This load changed while you were editing.{" "}
+              {rejection?.message}{" "}
               <button type="button" onClick={discardDraft}>
                 Discard this draft and review the current assignment
               </button>
@@ -245,7 +273,7 @@ export function AssignDriverDialog({ load, onClose }: Props) {
             </button>
             <button
               type="submit"
-              disabled={!driverName.trim() || truckIsBlank || conflict || windowMissing || windowInverted || assignDriver.isPending}
+              disabled={!canSubmit}
             >
               {assignDriver.isPending ? "Assigning..." : "Assign"}
             </button>
@@ -254,10 +282,10 @@ export function AssignDriverDialog({ load, onClose }: Props) {
       )}
 
       {featuresEnabled && (
-        <AssignmentHistory assignments={assignments.data} isLoading={assignments.isLoading} isError={assignments.isError} />
+        <AssignmentHistory loadId={load.id} assignments={assignments.data} isLoading={assignments.isLoading} isError={assignments.isError} />
       )}
 
-      {!featuresEnabled && (
+      {(!featuresEnabled || Boolean(outstanding)) && (
         <div className="dispatch-dialog__actions">
           <button type="button" onClick={onClose}>Close</button>
         </div>
@@ -303,16 +331,15 @@ function AuthoritativeDriverStatus({ driverId, driverDetail, eligibilityEnforced
 type OutstandingAssignmentPanelProps = {
   load: LoadListItem;
   assignment: AssignmentRecord;
+  declineDraft: DeclineDraft | null;
+  setDeclineDraft: (draft: DeclineDraft | null) => void;
+  declineBlocked: boolean;
   onChanged: () => void;
 };
 
-// Accept/decline/cancel read `version` straight from the live
-// assignment prop at click time, not a stored snapshot - a single
-// lifecycle action has no multi-field draft to protect from a
-// background refresh, the same reasoning compliance verify/reject
-// uses (DEFINITION_OF_DONE.md).
-function OutstandingAssignmentPanel({ load, assignment, onChanged }: OutstandingAssignmentPanelProps) {
-  const [declineReason, setDeclineReason] = useState("");
+function OutstandingAssignmentPanel({
+  load, assignment, declineDraft, setDeclineDraft, declineBlocked, onChanged,
+}: OutstandingAssignmentPanelProps) {
   const accept = useAcceptAssignment(load.id, assignment.id);
   const decline = useDeclineAssignment(load.id, assignment.id);
   const cancel = useCancelAssignment(load.id, assignment.id);
@@ -333,8 +360,8 @@ function OutstandingAssignmentPanel({ load, assignment, onChanged }: Outstanding
         <div className="detail-grid__row">
           <dt>Planned Window</dt>
           <dd>
-            {isoToLocalDateTimeInputValue(assignment.planned_starts_at)} &rarr;{" "}
-            {isoToLocalDateTimeInputValue(assignment.planned_ends_at)}
+            {formatPlannedTime(assignment.planned_starts_at)} &rarr;{" "}
+            {formatPlannedTime(assignment.planned_ends_at)}
           </dd>
         </div>
         <div className="detail-grid__row">
@@ -361,24 +388,40 @@ function OutstandingAssignmentPanel({ load, assignment, onChanged }: Outstanding
             Accept
           </button>
         )}
-        {assignment.status === "Proposed" && (
+        {assignment.status === "Proposed" && !declineBlocked && (
           <>
             <input
               aria-label="Decline reason"
               placeholder="Reason for declining"
-              value={declineReason}
-              onChange={(event) => setDeclineReason(event.target.value)}
+              value={declineDraft?.reason ?? ""}
+              onChange={(event) => {
+                setDeclineDraft({
+                  id: declineDraft?.id ?? assignment.id,
+                  version: declineDraft?.version ?? assignment.version,
+                  reason: event.target.value,
+                });
+              }}
               disabled={active}
             />
             <button
               type="button"
-              disabled={active || !declineReason.trim()}
-              onClick={() =>
+              disabled={active || !declineDraft?.reason.trim()}
+              onClick={() => {
+                if (!declineDraft || declineDraft.id !== assignment.id ||
+                    declineDraft.version !== assignment.version) return;
                 decline.mutate(
-                  { expected_version: assignment.version, decline_reason: declineReason.trim() },
-                  { onSuccess: onChanged },
-                )
-              }
+                  { expected_version: declineDraft.version, decline_reason: declineDraft.reason.trim() },
+                  {
+                    onSuccess: () => { setDeclineDraft(null); onChanged(); },
+                    onError: (error) => {
+                      if (error instanceof ApiError && [409, 422].includes(error.status)) {
+                        setDeclineDraft({ ...declineDraft, conflicted: true });
+                        onChanged();
+                      }
+                    },
+                  },
+                );
+              }}
             >
               Decline
             </button>
@@ -398,12 +441,13 @@ function OutstandingAssignmentPanel({ load, assignment, onChanged }: Outstanding
 }
 
 type AssignmentHistoryProps = {
+  loadId: number;
   assignments: AssignmentRecord[] | undefined;
   isLoading: boolean;
   isError: boolean;
 };
 
-function AssignmentHistory({ assignments, isLoading, isError }: AssignmentHistoryProps) {
+function AssignmentHistory({ loadId, assignments, isLoading, isError }: AssignmentHistoryProps) {
   if (isLoading) return <p role="status">Loading assignment history...</p>;
   if (isError) return <p role="alert" className="field-error">Unable to load assignment history.</p>;
   if (!assignments || assignments.length === 0) return <p>No assignment history for this load.</p>;
@@ -417,21 +461,77 @@ function AssignmentHistory({ assignments, isLoading, isError }: AssignmentHistor
             <th>Window</th>
             <th>Status</th>
             <th>Decline Reason</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
           {assignments.map((assignment) => (
             <tr key={assignment.id}>
               <td>
-                {isoToLocalDateTimeInputValue(assignment.planned_starts_at)} &rarr;{" "}
-                {isoToLocalDateTimeInputValue(assignment.planned_ends_at)}
+                {formatPlannedTime(assignment.planned_starts_at)} &rarr;{" "}
+                {formatPlannedTime(assignment.planned_ends_at)}
               </td>
               <td><span className="status-badge">{assignment.status}</span></td>
               <td>{assignment.decline_reason ?? "-"}</td>
+              <td>{assignment.status === "Completed" && <ReleaseAssignment loadId={loadId} assignment={assignment} />}</td>
             </tr>
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+
+function ReleaseAssignment({ loadId, assignment }: { loadId: number; assignment: AssignmentRecord }) {
+  const release = useReleaseAssignment(loadId, assignment.id);
+  return (
+    <>
+      <button type="button" disabled={release.isPending}
+        onClick={() => release.mutate({ expected_version: assignment.version })}>
+        Release Assignment
+      </button>
+      {release.error && <p role="alert" className="field-error">
+        {release.error instanceof ApiError ? release.error.message : "Unable to release assignment."}
+      </p>}
+    </>
+  );
+}
+
+type PlannedTimeValue = { wallTime: string; iso: string };
+
+function PlannedTimeField({ id, label, value, disabled, onChange }: {
+  id: string;
+  label: string;
+  value: PlannedTimeValue;
+  disabled: boolean;
+  onChange: (value: PlannedTimeValue) => void;
+}) {
+  const choices = plannedTimeChoices(value.wallTime);
+  return (
+    <div className="field">
+      <label htmlFor={id}>{label}</label>
+      <input id={id} type="datetime-local" value={value.wallTime} disabled={disabled}
+        onChange={(event) => {
+          const wallTime = event.target.value;
+          const options = plannedTimeChoices(wallTime);
+          onChange({ wallTime, iso: options.length === 1 ? options[0].iso : "" });
+        }} />
+      {value.wallTime && choices.length === 0 && (
+        <p role="alert" className="field-error">This local time does not exist in {DISPATCH_TIME_ZONE}.</p>
+      )}
+      {choices.length > 1 && (
+        <>
+          <label htmlFor={id + "-offset"}>{label} occurrence</label>
+          <select id={id + "-offset"} value={value.iso} disabled={disabled}
+            onChange={(event) => onChange({ ...value, iso: event.target.value })}>
+            <option value="">Choose occurrence...</option>
+            {choices.map(({ iso, offset }, index) => (
+              <option key={iso} value={iso}>{index === 0 ? "First" : "Second"} ({offset})</option>
+            ))}
+          </select>
+        </>
+      )}
     </div>
   );
 }

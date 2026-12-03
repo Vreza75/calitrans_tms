@@ -32,7 +32,10 @@ cross-origin-PATCH), generalized here and in `DEFINITION_OF_DONE.md`'s
   Pin the current identity/version or explicit absence at first input.
   Compare against locked authoritative state before inserting or retiring
   a cycle. On a known change, preserve the draft and block submission.
-- **A 409 requires an explicit discard before a new edit.** Never
+- **A stale-draft 409 requires explicit discard before a new edit.**
+  Identify conflict reasons from the server contract. A scheduling overlap
+  keeps the proposed window editable. A reason-bearing lifecycle action
+  pins the record identity and version at first input. Never
   auto-retry with a silently refreshed token. A no-draft, single-click
   action (verify/reject/toggle) doesn't need a pinned snapshot at all —
   read the version straight from the latest query data at click time.
@@ -49,3 +52,9 @@ cross-origin-PATCH), generalized here and in `DEFINITION_OF_DONE.md`'s
 - **New cross-origin mutation verbs (PATCH/PUT/DELETE) go into the CORS
   allowed-methods config in the same change that adds the route** — not
   discovered later from a failed preflight.
+
+
+- **Operational scheduling uses an explicit timezone.** Label the zone in
+  the form, reject nonexistent wall times, and require a choice between
+  repeated instants. Invalidate affected queries after a local write so
+  the workflow can continue before realtime delivery.

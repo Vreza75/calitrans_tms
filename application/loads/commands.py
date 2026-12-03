@@ -73,6 +73,8 @@ def transition_load(
     override_reason: str = "",
     expected_driver: str | None = None,
     expected_truck: str | None = None,
+    expected_enrollment_id: int | None = None,
+    expected_enrollment_version: int | None = None,
     driver_id: int | None = None,
     planned_starts_at: str | None = None,
     planned_ends_at: str | None = None,
@@ -152,6 +154,8 @@ def transition_load(
         actor_display_name=actor.actor,
         expected_driver=expected_driver,
         expected_truck=expected_truck,
+        expected_enrollment_id=expected_enrollment_id,
+        expected_enrollment_version=expected_enrollment_version,
         actor=actor if driver_id is not None else None,
         driver_id=driver_id,
         planned_starts_at=planned_starts_at,
@@ -163,7 +167,7 @@ def transition_load(
         reason = str(result.get("reason") or "")
         if "not found" in reason.lower():
             raise NotFoundError(reason)
-        raise ConflictError(reason)
+        raise ConflictError(reason, reason=result.get("conflict_reason"))
 
     return TransitionResult(
         ok=True,

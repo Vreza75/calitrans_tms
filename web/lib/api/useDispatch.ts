@@ -51,7 +51,12 @@ function useInvalidateLoad(loadId: number) {
 }
 
 export function useAssignDriver(loadId: number) {
-  const invalidate = useInvalidateLoad(loadId);
+  const invalidateLoad = useInvalidateLoad(loadId);
+  const queryClient = useQueryClient();
+  function invalidate() {
+    invalidateLoad();
+    return queryClient.invalidateQueries({ queryKey: loadKeys.assignments(loadId) });
+  }
   return useMutation({
     mutationFn: (payload: AssignDriverRequest) =>
       apiClient.post<TransitionResult>(`/api/v1/loads/${loadId}/assign-driver`, payload),
@@ -63,7 +68,7 @@ export function useAssignDriver(loadId: number) {
     // instead of leaving the stale card/dialog on screen with no hint
     // anything changed underneath it.
     onError: (error) => {
-      if (error instanceof ApiError && error.status === 409) invalidate();
+      if (error instanceof ApiError && error.status === 409) return invalidate();
     },
   });
 }

@@ -1,30 +1,43 @@
-// Phase 10D-5D: `<input type="datetime-local">` carries no timezone
-// designator - both the browser and JS Date parsing (ECMA-262's Date
-// Time String Format) treat that string as the viewer's local
-// wall-clock time, never UTC. `driver_assignments.planned_starts_at`/
-// `planned_ends_at` are `timestamptz` columns, so what reaches the
-// server must be an unambiguous instant (an ISO string with a `Z`/
-// offset) - never the bare local string, which a Postgres session
-// would otherwise parse in whatever timezone *it* is configured for,
-// not the dispatcher's browser timezone. These two pure helpers are
-// the only place that conversion happens, so every caller (the
-// assignment dialog's form state and its display of an already-
-// persisted window) goes through the same logic.
+// The Dispatch Board uses one operational timezone on every workstation.
+export const DISPATCH_TIME_ZONE = "America/Chicago";
 
-export function localDateTimeInputToIso(value: string): string | null {
-  if (!value) return null;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
-  return date.toISOString();
+const formatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: DISPATCH_TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset",
+});
+
+function localParts(instant: Date) {
+  const { year, month, day, hour, minute, second, timeZoneName } = Object.fromEntries(
+    formatter.formatToParts(instant).map(({ type, value }) => [type, value]),
+  );
+  return { wallTime: year + "-" + month + "-" + day + "T" + hour + ":" + minute + ":" + second,
+    offset: timeZoneName };
 }
 
-export function isoToLocalDateTimeInputValue(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return (
-    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
-    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
-  );
+export function plannedTimeChoices(value: string): { iso: string; offset: string }[] {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return [];
+  const wallTime = value + ":00";
+  const utc = Date.parse(wallTime + "Z");
+  if (!Number.isFinite(utc)) return [];
+
+  // Sample each side of the local date to obtain the Chicago offsets
+  // on both sides of a transition. Round-trip each candidate through Intl.
+  const day = 86_400_000;
+  const offsets = new Set([-day, day].map((delta) => {
+    const sample = utc + delta;
+    return Date.parse(localParts(new Date(sample)).wallTime + "Z") - sample;
+  }));
+  return Array.from(offsets, (offset) => new Date(utc - offset))
+    .sort((a, b) => a.getTime() - b.getTime())
+    .flatMap((instant) => {
+      const local = localParts(instant);
+      return local.wallTime === wallTime ? [{ iso: instant.toISOString(), offset: local.offset }] : [];
+    });
+}
+
+export function formatPlannedTime(iso: string | null | undefined): string {
+  const instant = new Date(iso ?? "");
+  if (!Number.isFinite(instant.getTime())) return "";
+  const local = localParts(instant);
+  return local.wallTime.replace("T", " ") + " " + local.offset;
 }

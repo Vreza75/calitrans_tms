@@ -1127,6 +1127,10 @@ export interface components {
             expected_driver?: string | null;
             /** Expected Truck */
             expected_truck?: string | null;
+            /** Expected Enrollment Id */
+            expected_enrollment_id?: number | null;
+            /** Expected Enrollment Version */
+            expected_enrollment_version?: number | null;
             /** Driver Id */
             driver_id?: number | null;
             /** Planned Starts At */

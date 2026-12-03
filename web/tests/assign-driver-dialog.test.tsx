@@ -4,9 +4,11 @@
 // lifecycle actions/history, and cancel-then-reassign. Mirrors
 // tests/driver-detail-forms.test.tsx's depth.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { DispatchCard } from "@/components/dispatch/DispatchCard";
+import { invalidateForEvent } from "@/lib/realtime/invalidationMap";
 import { AssignDriverDialog } from "@/components/dispatch/AssignDriverDialog";
 import { loadKeys } from "@/lib/api/queryKeys";
 import type { LoadListItem } from "@/lib/api/types";
@@ -22,9 +24,11 @@ vi.mock("@/lib/api/client", () => ({
   },
   ApiError: class ApiError extends Error {
     status: number;
-    constructor(status: number, message = "error") {
+    details?: { reason: string };
+    constructor(status: number, message = "error", reason?: string) {
       super(message);
       this.status = status;
+      this.details = reason ? { reason } : undefined;
     }
   },
 }));
@@ -44,7 +48,7 @@ function withFlags(overrides: { featuresEnabled?: boolean; eligibilityEnforced?:
 }
 
 function renderWithClient(ui: React.ReactElement) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
   return { queryClient, ...render(ui, { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> }) };
 }
 
@@ -67,7 +71,13 @@ const DRIVERS = [JOHN_A, JOHN_B];
 function mockDefaultFetches(overrides: Record<string, unknown> = {}) {
   getMock.mockImplementation((url: string) => {
     if (url === "/api/v1/drivers/active") return Promise.resolve(overrides.drivers ?? DRIVERS);
-    if (url.startsWith("/api/v1/drivers/")) return Promise.resolve(overrides.driverDetail ?? {});
+    if (url.startsWith("/api/v1/drivers/")) {
+      const driver = DRIVERS.find((candidate) => url.endsWith("/" + candidate.driver_id));
+      return Promise.resolve({ driver_id: driver?.driver_id, driver_name: driver?.driver_name,
+        vehicle_truck_number: driver?.truck_number, enrollment_id: 10, enrollment_version: 1,
+        enrollment_status: "Active", eligibility_summary: "eligible",
+        ...(overrides.driverDetail as object ?? {}) });
+    }
     if (url.endsWith("/assignments")) return Promise.resolve(overrides.assignments ?? []);
     throw new Error(`Unexpected GET ${url}`);
   });
@@ -98,6 +108,7 @@ describe("AssignDriverDialog - feature-off compatibility", () => {
 
     await screen.findByLabelText("Driver");
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "101" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Assign" }));
 
     await waitFor(() => expect(postMock).toHaveBeenCalled());
@@ -134,6 +145,7 @@ describe("AssignDriverDialog - duplicate driver names resolved by id", () => {
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "102" } });
     fireEvent.change(await screen.findByLabelText("Planned Start"), { target: { value: "2026-12-10T08:00" } });
     fireEvent.change(screen.getByLabelText("Planned End"), { target: { value: "2026-12-10T12:00" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Assign" }));
 
     await waitFor(() => expect(postMock).toHaveBeenCalled());
@@ -150,13 +162,13 @@ describe("AssignDriverDialog - planned-window validation and timezone correctnes
     await screen.findByLabelText("Driver");
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "101" } });
     expect(screen.getByRole("button", { name: "Assign" })).toBeDisabled();
-    expect(screen.getByText(/no all-day default/i)).toBeInTheDocument();
+    expect(screen.getByText(/explicit planned start and end/i)).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("Planned Start"), { target: { value: "2026-12-10T08:00" } });
     expect(screen.getByRole("button", { name: "Assign" })).toBeDisabled();
 
     fireEvent.change(screen.getByLabelText("Planned End"), { target: { value: "2026-12-10T12:00" } });
-    expect(screen.getByRole("button", { name: "Assign" })).not.toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
   });
 
   it("rejects an end time at or before the start time, client-side, before ever submitting", async () => {
@@ -187,7 +199,8 @@ describe("AssignDriverDialog - planned-window validation and timezone correctnes
       fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "101" } });
       fireEvent.change(screen.getByLabelText("Planned Start"), { target: { value: "2026-12-10T08:00" } });
       fireEvent.change(screen.getByLabelText("Planned End"), { target: { value: "2026-12-10T12:00" } });
-      fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Assign" }));
 
       await waitFor(() => expect(postMock).toHaveBeenCalled());
       const [, body] = postMock.mock.calls[0];
@@ -371,16 +384,24 @@ describe("AssignDriverDialog - scheduling, eligibility, and maintenance conflict
     withFlags({ featuresEnabled: true });
     mockDefaultFetches({ driverDetail: { availability: "Active", eligibility_summary: "eligible" } });
     const { ApiError } = await import("@/lib/api/client");
-    postMock.mockRejectedValue(new ApiError(409, "Overlapping assignment window for this driver."));
+    postMock.mockRejectedValue(new ApiError(409, "Overlapping assignment window for this driver.", "assignment_overlap"));
     renderWithClient(<AssignDriverDialog load={load()} onClose={vi.fn()} />);
 
     await screen.findByLabelText("Driver");
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "101" } });
     fireEvent.change(screen.getByLabelText("Planned Start"), { target: { value: "2026-12-10T08:00" } });
     fireEvent.change(screen.getByLabelText("Planned End"), { target: { value: "2026-12-10T12:00" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Assign" }));
 
-    expect(await screen.findByText(/changed while you were editing/i)).toBeInTheDocument();
+    expect(await screen.findByText(/overlapping assignment window/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Planned Start")).toBeEnabled();
+    expect(screen.getByLabelText("Planned End")).toHaveValue("2026-12-10T12:00");
+    postMock.mockResolvedValue({});
+    fireEvent.change(screen.getByLabelText("Planned Start"), { target: { value: "2026-12-10T09:00" } });
+    fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+    await waitFor(() => expect(postMock).toHaveBeenLastCalledWith("/api/v1/loads/42/assign-driver",
+      expect.objectContaining({ planned_starts_at: "2026-12-10T15:00:00.000Z", expected_driver: "" })));
   });
 
   it("displays an eligibility-block validation error verbatim", async () => {
@@ -394,6 +415,7 @@ describe("AssignDriverDialog - scheduling, eligibility, and maintenance conflict
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "101" } });
     fireEvent.change(screen.getByLabelText("Planned Start"), { target: { value: "2026-12-10T08:00" } });
     fireEvent.change(screen.getByLabelText("Planned End"), { target: { value: "2026-12-10T12:00" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Assign" }));
 
     expect(await screen.findByText(/not eligible for dispatch/i)).toBeInTheDocument();
@@ -410,6 +432,7 @@ describe("AssignDriverDialog - scheduling, eligibility, and maintenance conflict
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "101" } });
     fireEvent.change(screen.getByLabelText("Planned Start"), { target: { value: "2026-12-10T08:00" } });
     fireEvent.change(screen.getByLabelText("Planned End"), { target: { value: "2026-12-10T12:00" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Assign" }));
 
     expect(await screen.findByText(/maintenance mode/i)).toBeInTheDocument();
@@ -424,6 +447,7 @@ describe("AssignDriverDialog - scheduling, eligibility, and maintenance conflict
 
     await screen.findByLabelText("Driver");
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "101" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Assign" }));
 
     expect(await screen.findByText(/do not have permission/i)).toBeInTheDocument();
@@ -445,6 +469,7 @@ describe("AssignDriverDialog - stale draft preserved across a background refresh
     const refreshed = load({ driver_name: "Someone Else", truck_assigned: "TX-999" });
     rerender(<AssignDriverDialog load={refreshed} onClose={vi.fn()} />);
 
+    await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Assign" }));
     await waitFor(() => expect(postMock).toHaveBeenCalled());
     const [, body] = postMock.mock.calls[0];
@@ -456,14 +481,15 @@ describe("AssignDriverDialog - stale draft preserved across a background refresh
     withFlags({ featuresEnabled: false });
     mockDefaultFetches();
     const { ApiError } = await import("@/lib/api/client");
-    postMock.mockRejectedValue(new ApiError(409, "This load's driver assignment was changed by someone else. Refresh and try again."));
+    postMock.mockRejectedValue(new ApiError(409, "This load's driver assignment was changed by someone else. Refresh and try again.", "stale_assignment"));
     renderWithClient(<AssignDriverDialog load={load()} onClose={vi.fn()} />);
 
     await screen.findByLabelText("Driver");
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "101" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Assign" }));
 
-    expect(await screen.findByText(/changed while you were editing/i)).toBeInTheDocument();
+    expect(await screen.findByText(/was changed by someone else/i)).toBeInTheDocument();
     expect(screen.getByLabelText("Driver")).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: /discard this draft/i }));
@@ -507,4 +533,163 @@ describe("AssignDriverDialog - realtime refresh", () => {
       expect(postMock).toHaveBeenCalledWith("/api/v1/assignments/7/accept", { expected_version: 5 }),
     );
   });
+});
+
+const proposal = {
+  id: 7, version: 1, status: "Proposed", load_id: 42, enrollment_id: 10,
+  planned_starts_at: "2026-12-10T14:00:00Z", planned_ends_at: "2026-12-10T18:00:00Z",
+};
+
+function setWindow(start = "2026-12-10T08:00", end = "2026-12-10T12:00") {
+  fireEvent.change(screen.getByLabelText("Planned Start"), { target: { value: start } });
+  fireEvent.change(screen.getByLabelText("Planned End"), { target: { value: end } });
+}
+
+async function publishChange(client: QueryClient, type: string, aggregate_type: string, id: string) {
+  await act(async () => invalidateForEvent(client, type, {
+    event_id: 1, aggregate_type, aggregate_id: id, occurred_at: "", version: null, metadata: { load_id: 42 },
+  }));
+}
+
+it("runs proposal, acceptance, ordinary dispatch transition and completed release from the card without broadcast", async () => {
+  withFlags({ featuresEnabled: true });
+  const state = { assignments: [] as typeof proposal[] };
+  mockDefaultFetches(state);
+  const fetch = getMock.getMockImplementation()!;
+  getMock.mockImplementation((url: string) => url.includes("/stages") ?
+    Promise.resolve({ stages: ["Ready to Dispatch", "En Route to Pickup", "Completed"] }) : fetch(url));
+  postMock.mockImplementation(async (url: string) => {
+    if (url.endsWith("assign-driver")) state.assignments = [proposal];
+    if (url.endsWith("accept")) state.assignments = [{ ...proposal, version: 2, status: "Accepted" }];
+    if (url.endsWith("release")) state.assignments = [{ ...proposal, version: 4, status: "Released" }];
+    return { ok: true };
+  });
+  const { rerender, queryClient } = renderWithClient(<DispatchCard load={load()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+  await screen.findByText("No assignment history for this load.");
+  fireEvent.change(await screen.findByLabelText("Driver"), { target: { value: "101" } });
+  setWindow();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+  await screen.findByRole("button", { name: "Transition" });
+  fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+  await screen.findAllByText("Accepted");
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  fireEvent.click(screen.getByRole("button", { name: "Transition" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Advance to "Ready to Dispatch"/ }));
+  await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/loads/42/transition",
+    expect.objectContaining({ new_status: "Ready to Dispatch", override: false })));
+  await screen.findByRole("button", { name: "Transition" });
+
+  state.assignments = [{ ...proposal, version: 3, status: "Completed" }];
+  rerender(<DispatchCard load={load({ status: "Completed" })} />);
+  await publishChange(queryClient, "assignment.status_changed", "driver_assignment", "7");
+  fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Release Assignment" }));
+  await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/assignments/7/release", { expected_version: 3 }));
+  await screen.findByText("Released");
+});
+
+it.each([{ id: 7, version: 8 }, { id: 8, version: 1 }, { id: 7, version: 2, status: "Cancelled" }])(
+  "preserves an obsolete decline reason until explicit discard (%j)", async (replacement) => {
+    withFlags({ featuresEnabled: true });
+    const state = { assignments: [proposal] };
+    mockDefaultFetches(state);
+    const { queryClient } = renderWithClient(<AssignDriverDialog load={load()} onClose={vi.fn()} />);
+    fireEvent.change(await screen.findByLabelText("Decline reason"), { target: { value: "original reason" } });
+    state.assignments = [{ ...proposal, ...replacement }];
+    await publishChange(queryClient, "assignment.status_changed", "driver_assignment", String(replacement.id));
+    expect(await screen.findByText("original reason")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Decline$/ })).not.toBeInTheDocument();
+    expect(postMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Discard decline draft" }));
+    expect(screen.queryByText("original reason")).not.toBeInTheDocument();
+  },
+);
+
+it.each([false, true])("uses current preconditions after an untouched refresh with features=%s", async (featuresEnabled) => {
+  withFlags({ featuresEnabled });
+  mockDefaultFetches();
+  postMock.mockResolvedValue({ ok: true });
+  const { rerender } = renderWithClient(<AssignDriverDialog
+    load={load({ driver_name: "Old", truck_assigned: "OLD" })} onClose={vi.fn()} />);
+  await screen.findByLabelText("Driver");
+  rerender(<AssignDriverDialog load={load({ driver_name: "New", truck_assigned: "NEW" })} onClose={vi.fn()} />);
+  if (featuresEnabled) {
+    expect(screen.getByRole("button", { name: "Assign" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "101" } });
+    setWindow();
+  } else {
+    expect(screen.getByLabelText("Truck")).toHaveValue("NEW");
+  }
+  await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+  await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/loads/42/assign-driver",
+    expect.objectContaining({ expected_driver: "New", expected_truck: "NEW",
+      driver: featuresEnabled ? "John Smith" : "New", truck: featuresEnabled ? "TX-101" : "NEW" })));
+});
+
+it("requires stable ID and explicit reselection after the same-number vehicle changes", async () => {
+  withFlags({ featuresEnabled: true });
+  const state = { drivers: [...DRIVERS, { driver_id: null, driver_name: "No ID", truck_number: "X" }],
+    driverDetail: { enrollment_version: 1 } };
+  mockDefaultFetches(state);
+  postMock.mockResolvedValue({ ok: true });
+  const { queryClient, rerender } = renderWithClient(<AssignDriverDialog load={load()} onClose={vi.fn()} />);
+  fireEvent.change(await screen.findByLabelText("Driver"), { target: { value: "101" } });
+  expect(screen.queryByRole("option", { name: /No ID/ })).not.toBeInTheDocument();
+  setWindow();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
+  state.driverDetail = { enrollment_version: 2 };
+  rerender(<AssignDriverDialog load={load({ driver_name: "New", truck_assigned: "NEW" })} onClose={vi.fn()} />);
+  await publishChange(queryClient, "driver.eligibility_changed", "driver", "101");
+  const reselect = await screen.findByRole("button", { name: "Reselect current driver" });
+  expect(screen.getByRole("button", { name: "Assign" })).toBeDisabled();
+  fireEvent.click(reselect);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+  await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/loads/42/assign-driver",
+    expect.objectContaining({ driver_id: 101, truck: "TX-101", expected_enrollment_version: 2,
+      expected_driver: "", expected_truck: "" })));
+});
+
+it("blocks DST gaps and requires choosing the repeated time before submission", async () => {
+  withFlags({ featuresEnabled: true });
+  mockDefaultFetches();
+  postMock.mockResolvedValue({ ok: true });
+  renderWithClient(<AssignDriverDialog load={load()} onClose={vi.fn()} />);
+  fireEvent.change(await screen.findByLabelText("Driver"), { target: { value: "101" } });
+  setWindow("2026-03-08T02:30", "2026-03-08T04:00");
+  expect(screen.getByText(/local time does not exist/i)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Assign" })).toBeDisabled();
+  setWindow("2026-11-01T01:30", "2026-11-01T02:00");
+  expect(screen.getByRole("button", { name: "Assign" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Planned Start occurrence"), { target: { value: "2026-11-01T07:30:00.000Z" } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+  await waitFor(() => expect(postMock).toHaveBeenCalledWith("/api/v1/loads/42/assign-driver",
+    expect.objectContaining({ planned_starts_at: "2026-11-01T07:30:00.000Z" })));
+});
+
+
+it("refreshes assignments on a proposal conflict without waiting on realtime", async () => {
+  withFlags({ featuresEnabled: true });
+  const state = { assignments: [] as typeof proposal[] };
+  mockDefaultFetches(state);
+  const { ApiError } = await import("@/lib/api/client");
+  const conflict = new ApiError(409, "Load already has an outstanding assignment.");
+  Object.assign(conflict, { details: { reason: "assignment_outstanding" } });
+  postMock.mockImplementation(async () => {
+    state.assignments = [proposal];
+    throw conflict;
+  });
+  renderWithClient(<AssignDriverDialog load={load()} onClose={vi.fn()} />);
+  await screen.findByText("No assignment history for this load.");
+  fireEvent.change(await screen.findByLabelText("Driver"), { target: { value: "101" } });
+  setWindow();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Assign" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Assign" }));
+  expect(await screen.findByRole("button", { name: "Accept" })).toBeInTheDocument();
+  expect(getMock.mock.calls.filter(([url]) => url.endsWith("/assignments"))).toHaveLength(2);
 });

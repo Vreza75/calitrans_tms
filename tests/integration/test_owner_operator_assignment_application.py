@@ -1272,3 +1272,59 @@ def test_chassis_passthrough_has_no_assignment_side_effects(qa_db):
         chassis = conn.execute(text("select chassis from loads where id = 18")).scalar_one()
     assert chassis == "CHS-100"
     assert list_assignments_for_load(18) == []
+
+
+
+def test_board_proposal_identity_conflicts_and_normal_dispatch_lifecycle(qa_db, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+    from application.assignments.queries import list_assignments_for_load
+    from application.enrollments.commands import replace_truck
+
+    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    monkeypatch.setenv("OWNER_OPERATOR_ELIGIBILITY_ENFORCED", "false")
+    driver = _make_eligible_driver(qa_db)
+    _make_load(qa_db, 601, status="Booking Verified")
+    _make_load(qa_db, 602, status="Booking Verified")
+    client = TestClient(app)
+    path = "/api/v1/loads/601"
+    request = {
+        "driver": "Synthetic Assignment Driver", "truck": "OLD", "driver_id": driver.driver_id,
+        "expected_enrollment_id": driver.enrollment_id, "expected_enrollment_version": 1,
+        "expected_driver": "", "expected_truck": "",
+        "planned_starts_at": "2098-01-02T08:00:00Z", "planned_ends_at": "2098-01-02T09:00:00Z",
+    }
+
+    # A replacement can reuse the truck number. The older enrollment version
+    # still has to conflict before any proposal is inserted.
+    change = replace_truck(actor=_manager(), enrollment_id=driver.enrollment_id,
+                           expected_enrollment_version=1, truck_number="OLD")
+    stale = client.post(path + "/assign-driver", json=request)
+    assert stale.status_code == 409
+    assert stale.json()["error"]["details"] == {"reason": "assignment_identity_changed"}
+    assert list_assignments_for_load(601) == []
+
+    request["expected_enrollment_version"] = change.new_enrollment_version
+    assert client.post(path + "/assign-driver", json=request).status_code == 200
+    stale = client.post(path + "/assign-driver", json=request)
+    assert stale.status_code == 409
+    assert stale.json()["error"]["details"] == {"reason": "stale_assignment"}
+    overlap = client.post("/api/v1/loads/602/assign-driver", json=request)
+    assert overlap.status_code == 409
+    assert overlap.json()["error"]["details"] == {"reason": "assignment_overlap"}
+    assert list_assignments_for_load(602) == []
+
+    (assignment,) = list_assignments_for_load(601)
+    lifecycle = f"/api/v1/assignments/{assignment.id}"
+    assert client.post(path + "/transition", json={"new_status": "Ready to Dispatch"}).status_code == 422
+    assert client.post(lifecycle + "/accept", json={"expected_version": 1}).status_code == 200
+    for stage in ("Ready to Dispatch", "En Route to Pickup", "At Pickup",
+                  "En Route to Delivery", "At Delivery", "Completed"):
+        transition = client.post(path + "/transition", json={"new_status": stage, "override": False})
+        assert transition.status_code == 200, transition.text
+    (completed,) = list_assignments_for_load(601)
+    assert completed.status == "Completed"
+    response = client.post(lifecycle + "/release", json={"expected_version": completed.version})
+    assert response.status_code == 200
+    assert response.json()["status"] == "Released"

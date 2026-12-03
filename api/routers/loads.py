@@ -233,6 +233,8 @@ def assign_driver_endpoint(
         truck=payload.truck,
         expected_driver=payload.expected_driver,
         expected_truck=payload.expected_truck,
+        expected_enrollment_id=payload.expected_enrollment_id,
+        expected_enrollment_version=payload.expected_enrollment_version,
         driver_id=payload.driver_id,
         planned_starts_at=payload.planned_starts_at,
         planned_ends_at=payload.planned_ends_at,

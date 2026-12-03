@@ -40,7 +40,7 @@ def register_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ConflictError)
     async def _conflict(request: Request, exc: ConflictError) -> JSONResponse:
-        return _envelope(409, "CONFLICT", str(exc))
+        return _envelope(409, "CONFLICT", str(exc), {"reason": exc.reason} if exc.reason else None)
 
     @app.exception_handler(AuthorizationError)
     async def _authorization(request: Request, exc: AuthorizationError) -> JSONResponse:

@@ -97,6 +97,8 @@ def apply_transition(
     actor_display_name: str = "dispatcher",
     expected_driver: str | None = None,
     expected_truck: str | None = None,
+    expected_enrollment_id: int | None = None,
+    expected_enrollment_version: int | None = None,
     actor: AuthenticatedActor | None = None,
     driver_id: int | None = None,
     planned_starts_at: str | None = None,
@@ -208,6 +210,7 @@ def apply_transition(
         if expected_driver is not None and existing_driver != expected_driver.strip():
             return {
                 "ok": False,
+                "conflict_reason": "stale_assignment",
                 "reason": "This load's driver assignment was changed by someone else. Refresh and try again.",
                 "status": current_status,
                 "closeout_stage": closeout_stage,
@@ -215,6 +218,7 @@ def apply_transition(
         if expected_truck is not None and existing_truck != expected_truck.strip():
             return {
                 "ok": False,
+                "conflict_reason": "stale_assignment",
                 "reason": "This load's truck assignment was changed by someone else. Refresh and try again.",
                 "status": current_status,
                 "closeout_stage": closeout_stage,
@@ -271,16 +275,26 @@ def apply_transition(
                 raise ValueError("driver_id and actor must both be supplied together, or neither.")
             if safeguards_enabled:
                 from application.assignments.commands import create_assignment
-                from application.exceptions import ValidationError
+                from application.exceptions import ConflictError, ValidationError
 
                 identity = conn.execute(text("""
-                    select d.driver_name, v.truck_number
+                    select d.driver_name, v.truck_number, e.id as enrollment_id, e.version as enrollment_version
                     from driver_enrollments e join drivers d on d.id=e.driver_id
                     join driver_vehicle_history v on v.enrollment_id=e.id
                         and v.ended_at is null and not v.ended_at_unknown
                     where e.driver_id=:driver_id and e.status='Active'
                     for update of e
                 """), {"driver_id": driver_id}).first()
+                expected = (expected_enrollment_id, expected_enrollment_version)
+                if (expected_enrollment_id is None) != (expected_enrollment_version is None):
+                    raise ValidationError("Supply both expected enrollment ID and version.")
+                if expected_enrollment_id is not None and (
+                    identity is None or expected != (identity.enrollment_id, identity.enrollment_version)
+                ):
+                    raise ConflictError(
+                        "The selected driver's enrollment or current truck changed. Select the driver again.",
+                        reason="assignment_identity_changed",
+                    )
                 if identity is None or not identity.truck_number:
                     raise ValidationError("Driver must have an active enrollment and current truck.")
                 if driver is not None and driver.strip() != (identity.driver_name or '').strip():

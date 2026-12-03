@@ -68,6 +68,8 @@ class AssignDriverIn(BaseModel):
     # existing callers that don't send them keep today's behavior.
     expected_driver: str | None = None
     expected_truck: str | None = None
+    expected_enrollment_id: int | None = None
+    expected_enrollment_version: int | None = None
     # Phase 10D-4 (plan Sec2.4c/Sec2.11) - additive, all optional. A caller
     # that omits driver_id gets today's unchanged behavior regardless of
     # any flag. driver_id, when present, MUST come with both window

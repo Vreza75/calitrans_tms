@@ -183,7 +183,9 @@ def create_assignment(
                 attempted_starts_at=planned_starts_at, attempted_ends_at=planned_ends_at,
                 reason=reason, actor=actor,
             )
-            raise ConflictError(reason) from exc
+            raise ConflictError(reason, reason=(
+                "assignment_overlap" if "driver_assignments_no_overlap" in message else "assignment_outstanding"
+            )) from exc
         raise
 
     _emit_assignment_status_changed(conn, assignment_id=row.id, load_id=load_id,
