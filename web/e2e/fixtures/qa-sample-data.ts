@@ -6,6 +6,8 @@ import { join } from "node:path";
 
 import { expect } from "@playwright/test";
 
+import { PYTHON_EXE, QA_DATABASE_IDENTITY, QA_PSYCOPG2_DSN, QA_SQLALCHEMY_URL, REPO_ROOT } from "./live-env";
+
 // Shared helper for live acceptance specs (REAL backend, the real
 // persistent operational QA Postgres - see docs/SAMPLE_DATA_GUIDE.md and
 // docs/architecture/TESTING_MATRIX.md's port-5433 correction note; this
@@ -26,19 +28,15 @@ import { expect } from "@playwright/test";
 // new write path and never touches application/, api/, services/, or
 // repositories/.
 
-const PYTHON_EXE = "C:/GitHub/calitrans_tms_postgres_upgrade_clean/.venv/Scripts/python.exe";
-const REPO_ROOT = "C:/GitHub/calitrans_tms_postgres_upgrade_clean";
-
-// Same persistent operational QA Postgres used by
-// web/e2e/inbox-realtime.spec.ts - not disposable (see this file's own
-// header comment and TESTING_MATRIX.md's port-5433 correction note).
-const QA_SQLALCHEMY_URL = "postgresql+psycopg2://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa";
-const QA_PSYCOPG2_DSN = "postgresql://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa";
+// PYTHON_EXE, REPO_ROOT, QA_SQLALCHEMY_URL, QA_PSYCOPG2_DSN imported
+// from ./live-env - the single source of truth for these settings (no
+// longer a machine-specific absolute path hardcoded separately in this
+// file, inbox-realtime.spec.ts, and live-global-setup.ts).
 
 const QA_ENV = {
   ...process.env,
   CALITRANS_ALLOW_QA_DATA: "YES_I_UNDERSTAND_QA_DATA_ONLY",
-  CALITRANS_QA_DATABASE_IDENTITY: "127.0.0.1:5433/calitrans_qa",
+  CALITRANS_QA_DATABASE_IDENTITY: QA_DATABASE_IDENTITY,
 };
 
 /** Matches scripts/sample_data.py's DATASET_RE: ^[a-z0-9][a-z0-9-]{2,39}$. */

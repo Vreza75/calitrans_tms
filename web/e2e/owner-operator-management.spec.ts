@@ -251,6 +251,17 @@ test("enrollment lifecycle: end the current enrollment, then re-enroll as a sepa
   // not a cosmetic re-label of the ended one.
   await expect(enrollmentStatusRow).toHaveText(/Active/);
   await expect(page.getByRole("heading", { name: "End Enrollment" })).toBeVisible();
+
+  // New enrollment identity, not a mutated row: the history table
+  // (keyed by enrollment.id, see EnrollmentHistoryList.tsx) now carries
+  // two separate rows for this driver - the original enrollment #20,
+  // Ended, and the new enrollment #21, Active. A reactivation of the
+  // same row would still show only one row; two rows is the only UI
+  // signal that a genuinely distinct enrollment record was created.
+  const historyRows = page.locator(".data-table tbody tr");
+  await expect(historyRows).toHaveCount(2);
+  await expect(historyRows.nth(0)).toContainText("Ended");
+  await expect(historyRows.nth(1)).toContainText("Active");
 });
 
 test("vehicle management: truck replacement is visible in current-vehicle display and history", async ({ page }) => {
@@ -300,11 +311,18 @@ test("vehicle management: truck replacement is visible in current-vehicle displa
 
 test("compliance lifecycle: creation, verification, reversal, and expiration are all visible", async ({ page }) => {
   const state = defaultState();
+  // state.compliance mirrors the real overview endpoint's contract:
+  // current records only, one per item_type. state.complianceHistory
+  // mirrors the separate history endpoint: every cycle, current and
+  // superseded (see ComplianceHistoryList.tsx's own comment). The CDL
+  // item starts identical in both since it is, at this point, the only
+  // cycle that exists.
   state.compliance = [
     { id: 40, driver_id: 7, item_type: "CDL", identifier: "CDL-1", issued_on: "2020-01-01", expires_on: "2020-06-01",
       supersedes_item_id: null, status: "Verified", effective_status: "Expired", is_current: true,
       verified_by: 2, verified_at: "2020-01-02T00:00:00Z", version: 1 },
   ];
+  state.complianceHistory = [...state.compliance];
   await mockOwnerOperatorBackend(page, state);
   // Both mutations update state synchronously in the route handler
   // (TECH_DEBT #16 precedent), registered after mockOwnerOperatorBackend
@@ -314,13 +332,31 @@ test("compliance lifecycle: creation, verification, reversal, and expiration are
   // fixture the earlier default handlers would have kept returning.
   await page.route("**/api/v1/compliance/40/verify", async (route) => {
     state.compliance = [{ ...state.compliance[0], status: "Rejected", effective_status: "Rejected", version: 2 }];
+    state.complianceHistory = [{ ...state.complianceHistory[0], status: "Rejected", effective_status: "Rejected", version: 2 }];
     await route.fulfill({ json: { item_id: 40, new_version: 2 } });
   });
   await page.route("**/api/v1/drivers/7/compliance", async (route) => {
     if (route.request().method() !== "POST") return route.fulfill({ json: state.compliance });
-    state.compliance = [...state.compliance, { id: 41, driver_id: 7, item_type: "TWIC", identifier: "TWIC-1",
-      issued_on: null, expires_on: null, supersedes_item_id: null, status: "Pending Verification",
-      effective_status: "Pending Verification", is_current: true, verified_by: null, verified_at: null, version: 1 }];
+    const body = route.request().postDataJSON() as { item_type: string; identifier: string | null };
+    if (body.item_type === "CDL") {
+      // Renewal: supersedes the current (now-Rejected) CDL cycle. The
+      // superseded row drops out of the current-only overview but stays
+      // in history, not_current - proving a real new cycle exists
+      // rather than the old row being relabeled in place.
+      const superseded = { ...state.compliance[0], is_current: false };
+      const renewed = { id: 42, driver_id: 7, item_type: "CDL", identifier: body.identifier, issued_on: null,
+        expires_on: null, supersedes_item_id: 40, status: "Pending Verification",
+        effective_status: "Pending Verification", is_current: true, verified_by: null, verified_at: null, version: 1 };
+      state.compliance = [renewed];
+      state.complianceHistory = [superseded, renewed];
+      await route.fulfill({ json: { item_id: 42, supersedes_item_id: 40 } });
+      return;
+    }
+    const created = { id: 41, driver_id: 7, item_type: "TWIC", identifier: body.identifier, issued_on: null,
+      expires_on: null, supersedes_item_id: null, status: "Pending Verification",
+      effective_status: "Pending Verification", is_current: true, verified_by: null, verified_at: null, version: 1 };
+    state.compliance = [...state.compliance, created];
+    state.complianceHistory = [...state.complianceHistory, created];
     await route.fulfill({ json: { item_id: 41, supersedes_item_id: null } });
   });
   await loginAs(page, state.me);
@@ -343,14 +379,50 @@ test("compliance lifecycle: creation, verification, reversal, and expiration are
   // row shows Rejected (not the pre-mutation Expired/Verified pair), and
   // Reject is now disabled - rejecting an already-rejected record is a
   // no-op the UI should not offer.
-  // Scoped via the item-name <td> specifically, not the row's whole
-  // accessible name - a "Renew CDL record"/"Add TWIC record" form row
-  // (rendered as a sibling <tr> while open) carries the same item name
-  // in its own aria-label, which would otherwise make getByRole("row",
-  // { name }) ambiguous (strict-mode violation) the moment that form is open.
-  const cdlRow = page.locator("tr").filter({ has: page.locator("td", { hasText: "CDL" }) });
+  // Scoped to the Overview table specifically (CompliancePanel's own
+  // <table>, the first of the two .data-table elements on this tab -
+  // the second is ComplianceHistoryList's, which also carries a "CDL"
+  // row once any history exists and would otherwise make a page-wide
+  // search ambiguous). Within that table, scoped via the item-name
+  // <td> specifically, not the row's whole accessible name - a "Renew
+  // CDL record"/"Add TWIC record" form row (rendered as a sibling <tr>
+  // while open) carries the same item name in its own aria-label, which
+  // would otherwise make getByRole("row", { name }) ambiguous too.
+  const overviewTable = page.locator(".data-table").first();
+  const cdlRow = overviewTable.locator("tr").filter({ has: page.locator("td", { hasText: "CDL" }) });
   await expect(cdlRow).toContainText("Rejected");
   await expect(cdlRow.getByRole("button", { name: "Reject" })).toBeDisabled();
+
+  // Actual renewal: a Rejected-but-current CDL record can still be
+  // renewed (is_current), opening a fresh cycle rather than editing the
+  // rejected one in place.
+  await cdlRow.getByRole("button", { name: "Renew" }).click();
+  await page.getByLabel("Identifier").fill("CDL-2");
+  const renewRequest = page.waitForResponse("**/api/v1/drivers/7/compliance");
+  await page.getByRole("button", { name: "Submit Renewal" }).click();
+  const renewBody = (await renewRequest).request().postDataJSON();
+  expect(renewBody).toMatchObject({ item_type: "CDL", expected_current_item_id: 40, expected_current_version: 2, identifier: "CDL-2" });
+
+  // Resulting UI state after the renewal's own refetch: the overview's
+  // CDL row shows the new cycle (Pending Verification, CDL-2), not the
+  // superseded Rejected one - "Renew" again confirms a current record
+  // still exists to renew from.
+  await expect(cdlRow).toContainText("Pending Verification");
+  await expect(cdlRow).toContainText("CDL-2");
+  await expect(cdlRow).not.toContainText("Rejected");
+  await expect(cdlRow.getByRole("button", { name: "Renew" })).toBeVisible();
+
+  // Superseded history: the separate Compliance History table (not the
+  // current-only overview above) still carries the Rejected cycle
+  // (Current: No) alongside the new one (Current: Yes) - a renewal
+  // creates a new cycle, it does not erase the old one's record.
+  const historyTable = page.locator(".data-table").last();
+  const supersededHistoryRow = historyTable.getByRole("row", { name: /CDL-1/ });
+  await expect(supersededHistoryRow).toContainText("Rejected");
+  await expect(supersededHistoryRow).toContainText("No");
+  const currentHistoryRow = historyTable.getByRole("row", { name: /CDL-2/ });
+  await expect(currentHistoryRow).toContainText("Pending Verification");
+  await expect(currentHistoryRow).toContainText("Yes");
 
   // Creation/renewal for the still-missing TWIC item type.
   await page.getByRole("button", { name: "Add Record" }).nth(0).click();
@@ -363,7 +435,7 @@ test("compliance lifecycle: creation, verification, reversal, and expiration are
   // Resulting UI state after the create mutation's own refetch: the
   // TWIC row has moved from "No record" to the new Pending Verification
   // item, with its own Verify/Reject actions now available (is_current).
-  const twicRow = page.locator("tr").filter({ has: page.locator("td", { hasText: "TWIC" }) });
+  const twicRow = overviewTable.locator("tr").filter({ has: page.locator("td", { hasText: "TWIC" }) });
   await expect(twicRow).toContainText("Pending Verification");
   await expect(twicRow).toContainText("TWIC-1");
   await expect(twicRow.getByRole("button", { name: "Verify" })).toBeVisible();

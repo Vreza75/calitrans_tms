@@ -15,6 +15,7 @@ import {
   updateDomainEventStatus,
   waitForDomainEventPublished,
 } from "./fixtures/qa-sample-data";
+import { PYTHON_EXE, QA_SQLALCHEMY_URL, REPO_ROOT, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL } from "./fixtures/live-env";
 
 // REAL local Supabase Realtime stack (remapped ports 64320-64329, avoiding
 // the pre-existing unrelated victor-ai-os project's default-port instance -
@@ -79,19 +80,23 @@ async function findMarkerWorkItemId(page: import("@playwright/test").Page, datas
 // those rows are actually immune to it (see insertDomainEvent's
 // available_at doc comment in qa-sample-data.ts).
 function runRealtimePublisher(): string {
-  const repoRoot = process.cwd().replace(/web$/, "");
+  // PYTHON_EXE/REPO_ROOT/QA_SQLALCHEMY_URL/SUPABASE_URL/
+  // SUPABASE_SERVICE_ROLE_KEY imported from ./fixtures/live-env - the
+  // single source of truth for these settings (Phase 10D-5E Codex-review
+  // E04 remediation; previously hardcoded separately here, in
+  // qa-sample-data.ts, and in live-global-setup.ts, including a
+  // machine-specific absolute interpreter path).
   return execFileSync(
-    "C:/GitHub/calitrans_tms_postgres_upgrade_clean/.venv/Scripts/python.exe",
+    PYTHON_EXE,
     ["scripts/process_realtime_events.py", "process"],
     {
-      cwd: repoRoot,
+      cwd: REPO_ROOT,
       env: {
         ...process.env,
-        DATABASE_URL: "postgresql+psycopg2://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa",
+        DATABASE_URL: QA_SQLALCHEMY_URL,
         REALTIME_ENABLED: "true",
-        SUPABASE_URL: "http://127.0.0.1:64321",
-        SUPABASE_SERVICE_ROLE_KEY:
-          "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU",
+        SUPABASE_URL: SUPABASE_URL,
+        SUPABASE_SERVICE_ROLE_KEY: SUPABASE_SERVICE_ROLE_KEY,
       },
     },
   ).toString();

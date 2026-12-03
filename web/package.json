@@ -12,6 +12,7 @@
     "test:e2e": "playwright test",
     "test:e2e:mocked": "playwright test",
     "test:e2e:live": "playwright test --config=playwright.live.config.ts",
+    "test:e2e:live:certify": "cross-env CALITRANS_E2E_LIVE_CERTIFY=1 playwright test --config=playwright.live.config.ts",
     "api:dump": "cd .. && python -c \"import json, os; os.environ.setdefault('API_AUTH_DEV_MODE', 'true'); from api.main import app; json.dump(app.openapi(), open('web/openapi.json', 'w'))\"",
     "api:types": "openapi-typescript openapi.json -o lib/api/generated.ts",
     "api:generate": "npm run api:dump && npm run api:types"
@@ -31,6 +32,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^6.0.5",
+    "cross-env": "^10.1.0",
     "eslint": "^9",
     "eslint-config-next": "16.3.1",
     "jsdom": "^30.0.1",

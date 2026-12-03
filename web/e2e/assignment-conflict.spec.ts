@@ -216,6 +216,15 @@ test("decline requires an explicit reason and pins identity/version until the ta
   // to show the now-declined proposal as if it were still live.
   await expect(page.getByText("Current Proposal")).not.toBeVisible();
   await expect(page.getByLabel("Driver", { exact: true })).toHaveValue("");
+
+  // The Assignment History table (always rendered alongside the
+  // form - AssignDriverDialog.tsx's AssignmentHistory - independent of
+  // whether a proposal is currently outstanding) now carries the
+  // declined row with its status and the actual reason that was sent,
+  // not just a generic "something happened" signal.
+  const declinedRow = page.locator(".data-table").getByRole("row", { name: /Declined/ });
+  await expect(declinedRow).toContainText("Declined");
+  await expect(declinedRow).toContainText("Driver unavailable");
 });
 
 test("decline target/version change: accepting mid-draft invalidates the pinned decline target", async ({ page }) => {
