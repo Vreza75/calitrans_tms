@@ -208,6 +208,18 @@ test("enrollment lifecycle: end the current enrollment, then re-enroll as a sepa
     state.detail = driverSensitive({ enrollment_status: "Ended" });
     await route.fulfill({ json: { ok: true } });
   });
+  // Re-enroll's own route also updates state synchronously, the same
+  // rule the comment above describes - otherwise the post-invalidation
+  // refetch below would observe the still-Ended detail instead of the
+  // new enrollment, and the resulting-UI-state assertions would pass
+  // for the wrong reason (a GET that was never actually exercised).
+  await page.route("**/api/v1/drivers/7/enrollments", async (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: state.enrollments });
+    state.enrollments = [...state.enrollments, { id: 21, driver_id: 7, driver_number: 12, started_at: null,
+      started_at_unknown: true, ended_at: null, ended_at_unknown: false, status: "Active", availability: "Active", version: 1 }];
+    state.detail = driverSensitive({ enrollment_id: 21, enrollment_version: 1, enrollment_status: "Active" });
+    await route.fulfill({ json: { enrollment_id: 21, driver_number: 12 } });
+  });
   await loginAs(page, state.me);
   await page.goto("/app/drivers/7");
   await page.getByRole("button", { name: "Enrollment" }).click();
@@ -218,16 +230,52 @@ test("enrollment lifecycle: end the current enrollment, then re-enroll as a sepa
   const endBody = (await endRequest).request().postDataJSON();
   expect(endBody).toMatchObject({ expected_version: 1, ended_at_unknown: true });
 
+  // Resulting UI state after the mutation's own refetch: the detail
+  // header reflects Ended (not just the request that was sent), and the
+  // panel has swapped from the End-enrollment form to the Re-enroll form.
+  // Scoped to the "Enrollment" row specifically - "Active"/"Ended" would
+  // otherwise also match the separate Availability row.
+  const enrollmentStatusRow = page.locator(".detail-grid__row").filter({ hasText: "Enrollment" });
+  await expect(enrollmentStatusRow).toHaveText(/Ended/);
+  await expect(page.getByRole("heading", { name: "Re-enroll" })).toBeVisible();
+
   await page.getByLabel("Start date unknown").check();
   const enrollRequest = page.waitForResponse("**/api/v1/drivers/7/enrollments");
   await page.getByRole("button", { name: "Re-enroll" }).click();
   const enrollBody = (await enrollRequest).request().postDataJSON();
   expect(enrollBody).toMatchObject({ started_at: null, started_at_unknown: true });
+
+  // Resulting UI state after re-enrollment's own refetch: the detail
+  // header is back to Active and the panel has swapped back to the
+  // End-enrollment form - re-enrolling is a real, separate enrollment,
+  // not a cosmetic re-label of the ended one.
+  await expect(enrollmentStatusRow).toHaveText(/Active/);
+  await expect(page.getByRole("heading", { name: "End Enrollment" })).toBeVisible();
 });
 
 test("vehicle management: truck replacement is visible in current-vehicle display and history", async ({ page }) => {
   const state = defaultState();
   await mockOwnerOperatorBackend(page, state);
+  // Mirrors application/enrollments/commands.py::replace_truck: ends the
+  // current vehicle-history row and starts a new one Pending
+  // Verification, and the driver detail projection's own truck/VIN
+  // fields move to the replacement - updated synchronously in the
+  // route handler (TECH_DEBT #16 precedent) so the post-success refetch
+  // this test asserts on observes the real new state, not the stale
+  // defaultState() fixture.
+  await page.route("**/api/v1/enrollments/20/replace-truck", async (route) => {
+    state.vehicleHistory = [
+      { ...state.vehicleHistory[0], ended_at: "2026-12-03", ended_at_unknown: false },
+      { id: 31, enrollment_id: 20, truck_number: "TX-800", vin: null, license_plate: null, truck_year: null,
+        truck_make: null, truck_weight: null, truck_value: null, registration_number: null,
+        registration_expires_on: null, last_inspection_on: null, inspection_result: null,
+        suitability_status: "Pending Verification", ended_at: null, ended_at_unknown: false, version: 1 },
+    ];
+    state.detail = driverSensitive({ enrollment_version: 2, vehicle_truck_number: "TX-800", vehicle_vin: null,
+      vehicle_license_plate: null, vehicle_truck_year: null, vehicle_truck_make: null,
+      vehicle_suitability_status: "Pending Verification" });
+    await route.fulfill({ json: { new_vehicle_history_id: 31, ended_vehicle_history_id: 30, new_enrollment_version: 2 } });
+  });
   await loginAs(page, state.me);
   await page.goto("/app/drivers/7");
   await page.getByRole("button", { name: "Vehicle", exact: true }).click();
@@ -237,6 +285,17 @@ test("vehicle management: truck replacement is visible in current-vehicle displa
   await page.getByRole("button", { name: "Replace Truck" }).click();
   const body = (await replaceRequest).request().postDataJSON();
   expect(body).toMatchObject({ expected_enrollment_version: 1, truck_number: "TX-800" });
+
+  // Resulting UI state after the mutation's own refetch, not just the
+  // request sent: the current-vehicle display shows the new truck
+  // number and its not-yet-verified suitability, and the history table
+  // carries both the newly-ended previous truck and the new current row.
+  const currentVehicleRow = page.locator(".detail-grid__row").filter({ hasText: "Truck Number" });
+  await expect(currentVehicleRow).toHaveText(/TX-800/);
+  await expect(page.getByText("This replacement truck has not been verified suitable for dispatch.")).toBeVisible();
+  const historyTable = page.locator(".data-table");
+  await expect(historyTable.getByRole("row", { name: /TX-700/ })).toContainText("2026-12-03");
+  await expect(historyTable.getByRole("row", { name: /TX-800/ })).toContainText("Current");
 });
 
 test("compliance lifecycle: creation, verification, reversal, and expiration are all visible", async ({ page }) => {
@@ -247,6 +306,23 @@ test("compliance lifecycle: creation, verification, reversal, and expiration are
       verified_by: 2, verified_at: "2020-01-02T00:00:00Z", version: 1 },
   ];
   await mockOwnerOperatorBackend(page, state);
+  // Both mutations update state synchronously in the route handler
+  // (TECH_DEBT #16 precedent), registered after mockOwnerOperatorBackend
+  // so these override its defaults (Playwright dispatches to the most
+  // recently registered matching route) - the post-success refetch this
+  // test asserts on then observes the real new record, not the stale
+  // fixture the earlier default handlers would have kept returning.
+  await page.route("**/api/v1/compliance/40/verify", async (route) => {
+    state.compliance = [{ ...state.compliance[0], status: "Rejected", effective_status: "Rejected", version: 2 }];
+    await route.fulfill({ json: { item_id: 40, new_version: 2 } });
+  });
+  await page.route("**/api/v1/drivers/7/compliance", async (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: state.compliance });
+    state.compliance = [...state.compliance, { id: 41, driver_id: 7, item_type: "TWIC", identifier: "TWIC-1",
+      issued_on: null, expires_on: null, supersedes_item_id: null, status: "Pending Verification",
+      effective_status: "Pending Verification", is_current: true, verified_by: null, verified_at: null, version: 1 }];
+    await route.fulfill({ json: { item_id: 41, supersedes_item_id: null } });
+  });
   await loginAs(page, state.me);
   await page.goto("/app/drivers/7");
   await page.getByRole("button", { name: "Compliance" }).click();
@@ -263,6 +339,19 @@ test("compliance lifecycle: creation, verification, reversal, and expiration are
   const verifyBody = (await verifyRequest).request().postDataJSON();
   expect(verifyBody).toMatchObject({ expected_version: 1, decision: "Rejected" });
 
+  // Resulting UI state after the reject mutation's own refetch: the CDL
+  // row shows Rejected (not the pre-mutation Expired/Verified pair), and
+  // Reject is now disabled - rejecting an already-rejected record is a
+  // no-op the UI should not offer.
+  // Scoped via the item-name <td> specifically, not the row's whole
+  // accessible name - a "Renew CDL record"/"Add TWIC record" form row
+  // (rendered as a sibling <tr> while open) carries the same item name
+  // in its own aria-label, which would otherwise make getByRole("row",
+  // { name }) ambiguous (strict-mode violation) the moment that form is open.
+  const cdlRow = page.locator("tr").filter({ has: page.locator("td", { hasText: "CDL" }) });
+  await expect(cdlRow).toContainText("Rejected");
+  await expect(cdlRow.getByRole("button", { name: "Reject" })).toBeDisabled();
+
   // Creation/renewal for the still-missing TWIC item type.
   await page.getByRole("button", { name: "Add Record" }).nth(0).click();
   await page.getByLabel("Identifier").fill("TWIC-1");
@@ -270,6 +359,14 @@ test("compliance lifecycle: creation, verification, reversal, and expiration are
   await page.getByRole("button", { name: "Add Record" }).last().click();
   const createBody = (await createRequest).request().postDataJSON();
   expect(createBody).toMatchObject({ identifier: "TWIC-1" });
+
+  // Resulting UI state after the create mutation's own refetch: the
+  // TWIC row has moved from "No record" to the new Pending Verification
+  // item, with its own Verify/Reject actions now available (is_current).
+  const twicRow = page.locator("tr").filter({ has: page.locator("td", { hasText: "TWIC" }) });
+  await expect(twicRow).toContainText("Pending Verification");
+  await expect(twicRow).toContainText("TWIC-1");
+  await expect(twicRow.getByRole("button", { name: "Verify" })).toBeVisible();
 });
 
 test("permissions: dispatcher sees the compliance summary tier only, never sensitive fields or write actions", async ({ page }) => {

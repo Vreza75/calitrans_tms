@@ -18,8 +18,10 @@ import {
 
 // REAL local Supabase Realtime stack (remapped ports 64320-64329, avoiding
 // the pre-existing unrelated victor-ai-os project's default-port instance -
-// never touched), REAL FastAPI (REALTIME_ENABLED=true), REAL disposable
-// Postgres. No mocking. Proves items 8 (worker-to-UI) and 9 (cross-window)
+// never touched), REAL FastAPI (REALTIME_ENABLED=true), the real
+// persistent operational QA Postgres (safety-gated, not disposable -
+// see docs/architecture/TESTING_MATRIX.md's port-5433 correction note).
+// No mocking. Proves items 8 (worker-to-UI) and 9 (cross-window)
 // via the actual production chain: application/work_items/commands.py's
 // close_work_item() persists a pending domain_events row in the same
 // transaction -> scripts/process_realtime_events.py (the exact script the
@@ -206,7 +208,7 @@ test("worker-to-UI and cross-window realtime: both windows update without a manu
 
 // Regression coverage for waitForDomainEventPublished itself - the fix
 // for the race the test above used to have. These exercise the real
-// disposable QA Postgres directly (no mocking, same as the rest of this
+// persistent operational QA Postgres directly (no mocking, same as the rest of this
 // file) but need no browser, login, or the realtime publisher script:
 // the thing under test is the polling behavior against domain_events
 // state transitions, which is cheaper and more precise to drive directly
@@ -319,8 +321,8 @@ test("domain event polling: fails fast if the event reaches the terminal failed 
 // row, regardless of which of the three real lifecycle states
 // (pending/processing, published, failed) it's currently in. No browser,
 // login, or real command needed: the thing under test is the cleanup
-// predicate itself, exercised directly against the real disposable QA
-// Postgres the same way the polling tests above do.
+// predicate itself, exercised directly against the real persistent
+// operational QA Postgres the same way the polling tests above do.
 
 test("command-event cleanup: deletes only the owned pending event, leaves an unrelated pending event untouched", async () => {
   const ownedAggregateId = uniqueDataset("pr23-cleanup-owned-pending");

@@ -58,3 +58,23 @@ cross-origin-PATCH), generalized here and in `DEFINITION_OF_DONE.md`'s
   the form, reject nonexistent wall times, and require a choice between
   repeated instants. Invalidate affected queries after a local write so
   the workflow can continue before realtime delivery.
+- **A mutation that changes a *related* resource server-side must
+  invalidate that resource's query too, not only its own.** A load
+  transition that reaches a completion status completes its outstanding
+  assignment in the same server transaction (`apply_transition` →
+  `complete_assignment_for_load`) - `useTransitionLoad`'s invalidation
+  had to cover `loadKeys.assignments`, not just the load's own
+  list/detail/timeline, or the dispatcher's own screen silently waits on
+  a realtime broadcast that doesn't exist in a mocked/disconnected
+  session. Lesson from Phase 10D-5E's Codex-review E01 remediation
+  (`PHASE_10D_1_QA_PREP.md`) — when adding a new mutation, check every
+  query key a *different* mutation on the same aggregate already
+  invalidates, not only the ones that look locally obvious.
+- **Playwright E2E runs against a prebuilt server with an explicit
+  worker count, not `next dev`'s own default.** `next dev` compiles each
+  route on first request — under default (CPU-derived) worker
+  parallelism this is the root cause of cold-start navigation flakes
+  (TECH_DEBT #16 §3; Phase 10D-5E Codex-review E02). `web/playwright.config.ts`'s
+  `webServer` runs `next build && next start`, and `workers` is a fixed
+  number — carry this forward in any new Playwright config rather than
+  reintroducing `next dev` for speed of local iteration.

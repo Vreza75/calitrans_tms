@@ -1,18 +1,24 @@
 import { defineConfig, devices } from "@playwright/test";
 
-// Phase 10 STEP 39: one browser E2E flow (login -> loads -> load detail).
-// The backend and Supabase realtime are mocked per-test via page.route -
-// this suite must never require a live FastAPI process or live Supabase
-// project, so it runs the same in CI as it does locally.
+// Phase 10 STEP 39 / 10D-5E E03 remediation: this is the MOCKED browser
+// config. One browser E2E flow (login -> loads -> load detail) plus the
+// rest of e2e/ - the backend and Supabase realtime are mocked per-test
+// via page.route. This suite must never require a live FastAPI process,
+// live Postgres, or live Supabase project, so it runs the same in CI as
+// it does locally. The separate, deliberately-not-default
+// playwright.live.config.ts covers the live-only specs below - see that
+// file and docs/architecture/TESTING_MATRIX.md for why they are never
+// folded into this one.
 //
 // Live-only specs (require the persistent operational QA Postgres at
 // 127.0.0.1:5433/calitrans_qa - see docs/architecture/TESTING_MATRIX.md's
 // own mocked/live classification table) are excluded from the default
 // run via testIgnore below, not by hand-picking file args on the CLI
-// each time. Run them deliberately and separately, with that QA
-// Postgres target confirmed reachable first - never assume it, and
-// never run destructive/truncating operations against it as if it were
-// disposable (it is not; see TESTING_MATRIX.md).
+// each time. Run them deliberately and separately via
+// playwright.live.config.ts, with that QA Postgres target confirmed
+// reachable first - never assume it, and never run destructive/
+// truncating operations against it as if it were disposable (it is
+// not; see TESTING_MATRIX.md).
 export default defineConfig({
   testDir: "./e2e",
   testIgnore: [
@@ -24,16 +30,38 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
+  // Controlled, not left to Playwright's own CPU-derived default (half
+  // the machine's core count - 6 on a 12-core dev box). Phase 10D-5E E02
+  // remediation measured this suite at 54/54 passing, repeatably, cold,
+  // at exactly this worker count against the prebuilt server below
+  // (docs/architecture/PHASE_10D_1_QA_PREP.md has the evidence) - an
+  // explicit number means the suite's concurrency profile doesn't
+  // silently change (and re-expose cold-start contention) just because
+  // it happens to run on a machine with a different core count.
+  workers: process.env.CI ? 4 : 6,
   reporter: "list",
   use: {
     baseURL: "http://localhost:3000",
     trace: "retain-on-failure",
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  // Phase 10D-5E E02 remediation: prebuilt (next build && next start),
+  // not next dev. Evidence (docs/architecture/PHASE_10D_1_QA_PREP.md):
+  // two cold, 6-worker, zero-retry runs against the prebuilt server
+  // both passed 54/54 in ~40s; the equivalent dev-server cold run also
+  // passed 54/54 but took 3.1 minutes (4.6x slower, 11-20s per test vs
+  // 2-7s) - next dev compiles each route on first request, which is
+  // exactly the cold-start contention class TECH_DEBT #16 and this
+  // phase's E01/E02 findings root-caused. Prebuilt removes that latency
+  // class structurally instead of relying solely on this phase's
+  // per-route networkidle waits to catch every future instance of it.
+  // reuseExistingServer still lets a developer's own `npm run dev`
+  // (already listening on :3000) take precedence locally for fast
+  // iteration - this command only runs when nothing is already serving.
   webServer: {
-    command: "npm run dev",
+    command: "npm run build && npm run start",
     url: "http://localhost:3000",
     reuseExistingServer: !process.env.CI,
-    timeout: 60_000,
+    timeout: 180_000,
   },
 });

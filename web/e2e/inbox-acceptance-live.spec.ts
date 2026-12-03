@@ -1,4 +1,6 @@
-// REAL backend, REAL disposable QA Postgres. Each test seeds its OWN
+// REAL backend, the real persistent operational QA Postgres (safety-gated,
+// not disposable - see docs/architecture/TESTING_MATRIX.md's port-5433
+// correction note). Each test seeds its OWN
 // run-scoped dataset(s) through web/e2e/fixtures/qa-sample-data.ts (a
 // fresh, globally-unique dataset id every run/worker/retry) and discovers
 // every work-item id it needs by searching for that dataset's unique

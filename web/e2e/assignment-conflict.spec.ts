@@ -166,14 +166,11 @@ test("full proposal, accept, dispatch progression, completion, and release lifec
   // Completion and release: the load reaching its terminal stage
   // completes the outstanding assignment; Release is a distinct,
   // separately callable action, not an automatic side effect of
-  // completion. A plain stage transition only invalidates the load
-  // list/detail/timeline (lib/api/useDispatch.ts::useInvalidateLoad) -
-  // in production the assignment list's own refresh comes from the
-  // realtime channel, not from the transition mutation itself. This
-  // mocked suite has no live realtime channel, so a hard reload stands
-  // in for that event - the same "local, non-broadcast refresh" idiom
-  // already used above for the initial proposal.
-  await page.goto("/app/dispatch");
+  // completion. lib/api/useDispatch.ts::useInvalidateLoad invalidates
+  // the assignment list alongside load list/detail/timeline on every
+  // transition, so the dialog sees the server-completed assignment on
+  // reopen with no reload, no realtime broadcast, and no cache-reset
+  // navigation - the dispatch board is still the current page.
   await page.getByRole("button", { name: "Assign" }).click();
   await expect(page.getByRole("cell", { name: "Completed", exact: true })).toBeVisible();
   const releaseRequest = page.waitForResponse("**/api/v1/assignments/100/release");
@@ -192,9 +189,15 @@ test("decline requires an explicit reason and pins identity/version until the ta
       status: "Proposed", decline_reason: null, version: 1, created_at: "2026-12-01T00:00:00.000Z", responded_at: null }],
   };
   await mockAssignmentBackend(page, state);
-  await page.route("**/api/v1/assignments/101/decline", (route) =>
-    route.fulfill({ json: { assignment_id: 101, status: "Declined", version: 2, changed: true } }),
-  );
+  // Updates state synchronously in the route handler (TECH_DEBT #16
+  // precedent) so onChanged's refetch below observes the real decline,
+  // not the stale Proposed fixture - without this the resulting-UI-state
+  // assertions would pass for the wrong reason (a refetch that was
+  // never actually exercised against new data).
+  await page.route("**/api/v1/assignments/101/decline", async (route) => {
+    state.assignments = [{ ...state.assignments[0], status: "Declined", decline_reason: "Driver unavailable", version: 2 }];
+    await route.fulfill({ json: { assignment_id: 101, status: "Declined", version: 2, changed: true } });
+  });
   await loginAs(page, MANAGER_ME);
   await openAssignDialog(page);
 
@@ -206,6 +209,57 @@ test("decline requires an explicit reason and pins identity/version until the ta
   await page.getByRole("button", { name: "Decline" }).click();
   const body = (await declineRequest).request().postDataJSON();
   expect(body).toMatchObject({ expected_version: 1, decline_reason: "Driver unavailable" });
+
+  // Resulting UI state after the mutation's own refetch: Declined is not
+  // an outstanding status, so the dialog returns to a blank proposal
+  // form - same idiom as the cancel test below - rather than continuing
+  // to show the now-declined proposal as if it were still live.
+  await expect(page.getByText("Current Proposal")).not.toBeVisible();
+  await expect(page.getByLabel("Driver", { exact: true })).toHaveValue("");
+});
+
+test("decline target/version change: accepting mid-draft invalidates the pinned decline target", async ({ page }) => {
+  // Exercises the declineTargetChanged guard (AssignDriverDialog.tsx)
+  // that the happy-path decline test above never reaches: a dispatcher
+  // pins a decline draft (id/version/reason) at first keystroke, then a
+  // concurrent action on the same assignment - here, this same
+  // dispatcher accepting it, the simplest single-browser way to change
+  // the assignment's live version/status out from under the pinned
+  // draft - must force an explicit discard rather than silently
+  // resubmitting the stale reason against the new state.
+  const state: State = {
+    load: loadItem({ driver_name: "Jordan Hauler", truck_assigned: "TX-700" }),
+    assignments: [{ id: 103, enrollment_id: 20, load_id: 50, planned_starts_at: "2026-12-10T14:00:00.000Z",
+      planned_ends_at: "2026-12-10T18:00:00.000Z", appointment_at: null, actual_start_at: null, actual_end_at: null,
+      status: "Proposed", decline_reason: null, version: 1, created_at: "2026-12-01T00:00:00.000Z", responded_at: null }],
+  };
+  await mockAssignmentBackend(page, state);
+  await page.route("**/api/v1/assignments/103/accept", async (route) => {
+    state.assignments = [{ ...state.assignments[0], status: "Accepted", version: 2 }];
+    await route.fulfill({ json: { assignment_id: 103, status: "Accepted", version: 2, changed: true } });
+  });
+  await loginAs(page, MANAGER_ME);
+  await openAssignDialog(page);
+
+  await page.getByLabel("Decline reason").fill("Driver unavailable");
+  await expect(page.getByRole("button", { name: "Decline" })).toBeEnabled();
+
+  const acceptRequest = page.waitForResponse("**/api/v1/assignments/103/accept");
+  await page.getByRole("button", { name: "Accept" }).click();
+  await acceptRequest;
+  await expect(page.getByRole("definition").filter({ hasText: "Accepted" })).toBeVisible();
+
+  // The pinned draft (id 103, version 1, Proposed) no longer matches the
+  // refreshed assignment (version 2, Accepted) - the target-changed
+  // banner fires, the stale reason is still shown (not silently
+  // dropped), and the inner Decline control itself is gone because it
+  // only ever renders for a still-"Proposed" assignment.
+  await expect(page.getByText("The decline target changed. Discard the reason before declining again.")).toBeVisible();
+  await expect(page.getByText("Driver unavailable")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Decline", exact: true })).not.toBeVisible();
+
+  await page.getByRole("button", { name: "Discard decline draft" }).click();
+  await expect(page.getByText("The decline target changed")).not.toBeVisible();
 });
 
 test("cancelling a proposal returns to a blank form for a separate reassignment, not an auto-refilled retry", async ({ page }) => {

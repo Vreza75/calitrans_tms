@@ -6,12 +6,19 @@ import { join } from "node:path";
 
 import { expect } from "@playwright/test";
 
-// Shared helper for live acceptance specs (REAL backend, REAL disposable QA
-// Postgres - see docs/SAMPLE_DATA_GUIDE.md). Every dataset created through
+// Shared helper for live acceptance specs (REAL backend, the real
+// persistent operational QA Postgres - see docs/SAMPLE_DATA_GUIDE.md and
+// docs/architecture/TESTING_MATRIX.md's port-5433 correction note; this
+// target is safety-gated, not disposable). Every dataset created through
 // this module is run-scoped: a fresh, globally-unique dataset id per call,
 // seeded via scripts/sample_data.py (never raw application code), so
 // concurrent/parallel/repeated test runs each get their own independent,
-// mutable rows and never collide with or mutate another run's data.
+// mutable rows and never collide with or mutate another run's data - that
+// is what makes additive, synthetic-tagged writes through this module
+// safe on persistent infrastructure. It is not a disposable target: no
+// helper here may be used for destructive/constraint-violation/
+// schema-recreation testing - those require a separately provisioned
+// disposable instance per TESTING_MATRIX.md.
 //
 // This file only shells out to the already-existing, already-safety-gated
 // scripts/sample_data.py CLI (dataset name allow-list, QA-only database
@@ -22,7 +29,9 @@ import { expect } from "@playwright/test";
 const PYTHON_EXE = "C:/GitHub/calitrans_tms_postgres_upgrade_clean/.venv/Scripts/python.exe";
 const REPO_ROOT = "C:/GitHub/calitrans_tms_postgres_upgrade_clean";
 
-// Same disposable QA Postgres used by web/e2e/inbox-realtime.spec.ts.
+// Same persistent operational QA Postgres used by
+// web/e2e/inbox-realtime.spec.ts - not disposable (see this file's own
+// header comment and TESTING_MATRIX.md's port-5433 correction note).
 const QA_SQLALCHEMY_URL = "postgresql+psycopg2://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa";
 const QA_PSYCOPG2_DSN = "postgresql://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa";
 
@@ -506,8 +515,11 @@ export function cleanupDatasets(datasets: string[]): void {
       cleanupDataset(dataset);
     } catch (error) {
       // Best-effort: a cleanup failure must never mask the test's own
-      // pass/fail result, and disposable QA data left behind is harmless
-      // (never shared, always re-cleanable by dataset id).
+      // pass/fail result, and synthetic-tagged QA data left behind on
+      // this persistent target is harmless (never shared, always
+      // re-cleanable by dataset id) - not because the target is
+      // disposable, but because every row is isolated by dataset id and
+      // marked SYNTHETIC-CALITRANS-QA::<dataset>.
       console.error(`qa-sample-data: cleanup failed for dataset ${dataset}:`, error);
     }
   }

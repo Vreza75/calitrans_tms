@@ -10,6 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:e2e": "playwright test",
+    "test:e2e:mocked": "playwright test",
+    "test:e2e:live": "playwright test --config=playwright.live.config.ts",
     "api:dump": "cd .. && python -c \"import json, os; os.environ.setdefault('API_AUTH_DEV_MODE', 'true'); from api.main import app; json.dump(app.openapi(), open('web/openapi.json', 'w'))\"",
     "api:types": "openapi-typescript openapi.json -o lib/api/generated.ts",
     "api:generate": "npm run api:dump && npm run api:types"
