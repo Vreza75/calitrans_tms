@@ -110,12 +110,12 @@ describe("CompliancePanel - manager (sensitive + verify tier)", () => {
     renderWithClient(<CompliancePanel driverId={7} />);
 
     const renewButton = await screen.findByRole("button", { name: /renew/i });
-    renewButton.click();
+    fireEvent.click(renewButton);
 
     const form = await screen.findByRole("form", { name: /renew cdl record/i });
     fireEvent.change(within(form).getByLabelText("Identifier"), { target: { value: "CDL-2" } });
 
-    screen.getByRole("button", { name: /submit renewal/i }).click();
+    fireEvent.click(screen.getByRole("button", { name: /submit renewal/i }));
 
     await waitFor(() =>
       expect(postMock).toHaveBeenCalledWith("/api/v1/drivers/7/compliance", expect.objectContaining({
@@ -135,7 +135,7 @@ describe("CompliancePanel - manager (sensitive + verify tier)", () => {
     renderWithClient(<CompliancePanel driverId={7} />);
 
     const verifyButton = await screen.findByRole("button", { name: /^verify$/i });
-    verifyButton.click();
+    fireEvent.click(verifyButton);
 
     await waitFor(() =>
       expect(postMock).toHaveBeenCalledWith("/api/v1/compliance/1/verify", { expected_version: 4, decision: "Verified" }),
