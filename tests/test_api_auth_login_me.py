@@ -88,6 +88,42 @@ def test_me_reflects_owner_operator_workspace_visible_flag(client: TestClient, m
     assert enabled_response.json()["owner_operator_workspace_visible"] is True
 
 
+def test_me_reflects_owner_operator_features_and_eligibility_flags_independently(client: TestClient, monkeypatch) -> None:
+    """Phase 10D-5D: the assignment dialog's planned-window/eligibility UI
+    is gated on these two flags, read independently of each other and of
+    OWNER_OPERATOR_WORKSPACE_VISIBLE - neither flag's state should leak
+    into the other's reported value."""
+    import api.routers.auth as auth_router
+
+    monkeypatch.setattr(auth_queries, "get_user_by_email", lambda email: _stub_user())
+    monkeypatch.setattr(auth_router, "get_user_by_email", lambda email: _stub_user())
+    monkeypatch.delenv("OWNER_OPERATOR_FEATURES_ENABLED", raising=False)
+    monkeypatch.delenv("OWNER_OPERATOR_ELIGIBILITY_ENFORCED", raising=False)
+
+    token = client.post(
+        "/api/v1/auth/login", json={"email": "dispatcher@calitranscorp.com", "password": "correct-password"}
+    ).json()["token"]
+
+    default_response = client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"}).json()
+    assert default_response["owner_operator_features_enabled"] is False
+    assert default_response["owner_operator_eligibility_enforced"] is False
+
+    monkeypatch.setenv("OWNER_OPERATOR_FEATURES_ENABLED", "true")
+    features_only_response = client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"}).json()
+    assert features_only_response["owner_operator_features_enabled"] is True
+    assert features_only_response["owner_operator_eligibility_enforced"] is False
+
+    monkeypatch.setenv("OWNER_OPERATOR_ELIGIBILITY_ENFORCED", "true")
+    both_response = client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"}).json()
+    assert both_response["owner_operator_features_enabled"] is True
+    assert both_response["owner_operator_eligibility_enforced"] is True
+
+    monkeypatch.delenv("OWNER_OPERATOR_FEATURES_ENABLED", raising=False)
+    eligibility_only_response = client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"}).json()
+    assert eligibility_only_response["owner_operator_features_enabled"] is False
+    assert eligibility_only_response["owner_operator_eligibility_enforced"] is True
+
+
 def test_login_fails_with_wrong_password(client: TestClient, monkeypatch) -> None:
     monkeypatch.setattr(auth_queries, "get_user_by_email", lambda email: _stub_user())
 

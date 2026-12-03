@@ -72,6 +72,18 @@ Business discovery confirmed owner-operators work exclusively under CaliTrans' o
 
 `application/compliance/commands.py::run_compliance_alert_sweep` has a concurrent-sweep-vs-assignment-creation test (`test_alert_sweep_can_run_during_assignment_without_changing_eligibility`), but no test drives two concurrent invocations of the sweep itself against each other. `database/owner_operator_compliance_migration.sql`'s `driver_compliance_alerts unique(compliance_item_id, threshold_days)` constraint plus the sweep's `ON CONFLICT DO NOTHING` insert makes a duplicate-alert race structurally impossible regardless of timing, so this does not block any gate. Worth a dedicated two-thread test for completeness in a future pass. See `PHASE_10D_1_QA_PREP.md` Phase 10D-4R5.
 
+### 14. No dedicated test for `openAttachment`'s session-generation guard under a mid-download credential change (confirmed, 10D-5C independent review, 2026-12-01)
+
+**Classification:** Nonblocking technical debt — low risk, not a demonstrated defect.
+
+`web/lib/api/client.ts::openAttachment` gained the same `assertRequestSession` generation guard as `apiRequest` (10D-5C's C06 remediation), with three call sites (after fetch, after error-body parse, after blob conversion). No test exercises the specific "session changes while an attachment download is in flight" case for this function, unlike `apiRequest`'s own dedicated 200/401 delayed-body tests. The risk is low: any thrown `AbortError` from the guard follows the exact same `catch` block (close the temporary tab, revoke any created blob URL, rethrow) every other already-tested `openAttachment` failure path (network error, non-2xx, popup-blocked) already exercises — so this is a coverage gap, not an unverified code path shape. Add a dedicated test before this path carries meaningful production attachment-download volume.
+
+### 15. Cosmetic React `act()` warning in a 10D-5C compliance test (confirmed, 2026-12-01)
+
+**Classification:** Nonblocking technical debt — cosmetic, test still asserts correctly.
+
+`web/tests/compliance-panel.test.tsx`'s "submits the expected current ID and version alongside the renewal" test logs a React Testing Library `act()` warning (a state update inside `ComplianceItemRow` not wrapped in `act(...)`). The test's assertions still pass and are correct; this is a test-hygiene nit (a `fireEvent`/`waitFor` sequencing gap), not a product defect. Worth cleaning up opportunistically when next touching that file.
+
 ## Deferred by explicit prior-phase scope decisions (not new findings)
 
 - Motive integration, SMS sending, AI/dispatcher-feedback development — explicitly excluded from Phases 10B/10C; now scheduled as Phases 11/12/13 in `ROADMAP.md`.

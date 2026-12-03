@@ -2086,6 +2086,10 @@ export interface components {
             permissions: string[];
             /** Owner Operator Workspace Visible */
             owner_operator_workspace_visible: boolean;
+            /** Owner Operator Features Enabled */
+            owner_operator_features_enabled: boolean;
+            /** Owner Operator Eligibility Enforced */
+            owner_operator_eligibility_enforced: boolean;
         };
         /**
          * OperationalStagesOut

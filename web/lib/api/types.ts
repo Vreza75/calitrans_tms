@@ -79,6 +79,17 @@ export type VerifyComplianceItemResult = Schemas["VerifyComplianceItemOut"];
 export type VerifySuitabilityRequest = Schemas["VerifySuitabilityIn"];
 export type VerifySuitabilityResult = Schemas["VerifySuitabilityOut"];
 
+// Phase 10D-5D: assignment lifecycle (propose via the existing
+// AssignDriverIn/assign-driver path, extended with driver_id and an
+// explicit planned window - see AssignDriverRequest below) and
+// accept/decline/cancel/release, all thin wrappers over the
+// already-certified application/assignments/{commands,queries}.py
+// (10D-4, see api/routers/assignments.py).
+export type AssignmentRecord = Schemas["AssignmentOut"];
+export type AssignmentTransitionResult = Schemas["AssignmentTransitionOut"];
+export type AssignmentVersionRequest = Schemas["AssignmentVersionIn"];
+export type DeclineAssignmentRequest = Schemas["DeclineAssignmentIn"];
+
 export type WorkItemSummary = Schemas["WorkItemSummaryOut"];
 export type WorkItemPage = Schemas["WorkItemPageOut"];
 export type WorkItemDetail = Schemas["WorkItemDetailOut"];

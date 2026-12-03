@@ -12,7 +12,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from api.auth import AuthenticatedActor, require_auth
 from api.rate_limit import enforce_login_rate_limit
 from api.schemas.auth import LoginIn, LoginOut, MeOut
-from application.assignments.flags import owner_operator_workspace_visible
+from application.assignments.flags import (
+    owner_operator_eligibility_enforced,
+    owner_operator_features_enabled,
+    owner_operator_workspace_visible,
+)
 from application.auth.permissions import ROLE_PERMISSIONS
 from application.auth.queries import authenticate_user
 from application.auth.session_tokens import issue_session_token
@@ -51,4 +55,6 @@ def me(actor: AuthenticatedActor = Depends(require_auth)) -> MeOut:
     return MeOut(
         email=actor.actor, display_name=display_name, role=actor.role.value, permissions=permissions,
         owner_operator_workspace_visible=owner_operator_workspace_visible(),
+        owner_operator_features_enabled=owner_operator_features_enabled(),
+        owner_operator_eligibility_enforced=owner_operator_eligibility_enforced(),
     )

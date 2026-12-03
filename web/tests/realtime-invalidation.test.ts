@@ -32,6 +32,10 @@ describe("invalidateForEvent", () => {
     const spy = vi.spyOn(queryClient, "invalidateQueries");
     invalidateForEvent(queryClient, "assignment.status_changed", event({ aggregate_type: "driver_assignment", metadata: { load_id: 381 } }));
     expect(spy).toHaveBeenCalledWith({ queryKey: loadKeys.detail("381") });
+    // Phase 10D-5D: also refreshes the assignment dialog's own
+    // lifecycle/history list for this load, not only the load
+    // list/detail/timeline queries.
+    expect(spy).toHaveBeenCalledWith({ queryKey: loadKeys.assignments("381") });
   });
   it("invalidates only load list/detail/timeline queries for a load event - not the whole cache", () => {
     const queryClient = new QueryClient();

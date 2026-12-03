@@ -20,3 +20,9 @@ class MeOut(BaseModel):
     role: str
     permissions: list[str]
     owner_operator_workspace_visible: bool
+    # Phase 10D-5D: the client needs to know these two to decide whether
+    # to render the assignment dialog's planned-window/eligibility UI at
+    # all - neither has any enforcement implication on its own (the
+    # server enforces regardless), purely what the dialog shows.
+    owner_operator_features_enabled: bool
+    owner_operator_eligibility_enforced: bool

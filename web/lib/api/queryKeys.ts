@@ -27,6 +27,12 @@ export const loadKeys = {
   timeline: (id: number | string) => [...loadKeys.all, "timeline", String(id)] as const,
   communications: (id: number | string) => [...loadKeys.all, "communications", String(id)] as const,
   documents: (id: number | string) => [...loadKeys.all, "documents", String(id)] as const,
+  // Phase 10D-5D: the assignment dialog's lifecycle/history list for a
+  // load - nested under loadKeys.all so the existing broad patterns
+  // (lists()/detail()/timeline() already invalidated on load.* events)
+  // don't need to change; this key is additionally invalidated
+  // explicitly on assignment.status_changed (lib/realtime/invalidationMap.ts).
+  assignments: (id: number | string) => [...loadKeys.all, "assignments", String(id)] as const,
 };
 
 export type InboxFilters = {

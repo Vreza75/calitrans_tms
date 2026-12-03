@@ -26,6 +26,12 @@ export function invalidateForEvent(queryClient: QueryClient, eventType: string, 
     queryClient.invalidateQueries({ queryKey: loadKeys.lists() });
     queryClient.invalidateQueries({ queryKey: loadKeys.detail(String(event.metadata.load_id)) });
     queryClient.invalidateQueries({ queryKey: loadKeys.timeline(String(event.metadata.load_id)) });
+    // Phase 10D-5D: the assignment dialog's own lifecycle/history list
+    // for this load - nested under loadKeys.all already, but named
+    // explicitly here (not covered by lists()/detail()/timeline()
+    // alone) so an accept/decline/cancel/release on this load refreshes
+    // the dialog without waiting on a manual reopen.
+    queryClient.invalidateQueries({ queryKey: loadKeys.assignments(String(event.metadata.load_id)) });
     return;
   }
   if (LOAD_EVENT_TYPES.has(eventType)) {
