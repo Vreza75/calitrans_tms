@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { expect } from "@playwright/test";
 
 import { PYTHON_EXE, QA_DATABASE_IDENTITY, QA_PSYCOPG2_DSN, QA_SQLALCHEMY_URL, REPO_ROOT } from "./live-env";
+import { PYTHON_DSN_ENV_VAR, runPythonSnippet, sanitizeForDiagnostics } from "./python-exec";
 
 // Shared helper for live acceptance specs (REAL backend, the real
 // persistent operational QA Postgres - see docs/SAMPLE_DATA_GUIDE.md and
@@ -24,17 +25,21 @@ import { PYTHON_EXE, QA_DATABASE_IDENTITY, QA_PSYCOPG2_DSN, QA_SQLALCHEMY_URL, R
 //
 // This file only shells out to the already-existing, already-safety-gated
 // scripts/sample_data.py CLI (dataset name allow-list, QA-only database
-// identity check, `SYNTHETIC-CALITRANS-QA::` marker). It does not add any
-// new write path and never touches application/, api/, services/, or
-// repositories/.
-
-// PYTHON_EXE, REPO_ROOT, QA_SQLALCHEMY_URL, QA_PSYCOPG2_DSN imported
-// from ./live-env - the single source of truth for these settings (no
-// longer a machine-specific absolute path hardcoded separately in this
-// file, inbox-realtime.spec.ts, and live-global-setup.ts).
+// identity check, `SYNTHETIC-CALITRANS-QA::` marker) for seedDataset/
+// cleanupDataset, and to python -c snippets for direct reads/writes - see
+// each function's own comment for the specific database/row shape it
+// touches. It does not add any new write path and never touches
+// application/, api/, services/, or repositories/.
+//
+// Phase 10D-5E Codex-review E04-B remediation: every python -c snippet
+// below reads its DSN from an environment variable (via runPythonSnippet,
+// see ./python-exec.ts), never from sys.argv - a command-line argument is
+// visible in a process listing to any other process on the machine for
+// the subprocess's whole lifetime; an environment variable scoped to one
+// child process is not. Every thrown error is also sanitized before it
+// can propagate into a test failure report.
 
 const QA_ENV = {
-  ...process.env,
   CALITRANS_ALLOW_QA_DATA: "YES_I_UNDERSTAND_QA_DATA_ONLY",
   CALITRANS_QA_DATABASE_IDENTITY: QA_DATABASE_IDENTITY,
 };
@@ -49,21 +54,38 @@ export function marker(dataset: string): string {
   return `SYNTHETIC-CALITRANS-QA::${dataset}`;
 }
 
+// scripts/sample_data.py's own CLI contract requires --database-url as an
+// explicit flag (deliberately, so it never falls back to reading an
+// ambient DATABASE_URL-shaped env var the way the production app does -
+// see conftest.py's own doc comment on that exact production-leak risk).
+// That pre-existing, documented, approved interface is out of scope to
+// redesign here; this call still passes the DSN as an argument for that
+// reason alone. What this remediation DOES fix: the failure path. Without
+// this try/catch, a failed sample_data.py invocation's thrown error would
+// embed that same argv list (including the password) directly into
+// whatever captures it (CI log, Playwright trace) - sanitized the same
+// way runPythonSnippet's own failures are, so this is the one remaining
+// call site with a DSN in argv and it is still never exposed on failure.
 function runSampleData(command: "seed" | "cleanup", dataset: string): void {
-  execFileSync(
-    PYTHON_EXE,
-    [
-      "scripts/sample_data.py",
-      command,
-      "--database-url",
-      QA_SQLALCHEMY_URL,
-      "--environment",
-      "test",
-      "--dataset",
-      dataset,
-    ],
-    { cwd: REPO_ROOT, env: QA_ENV },
-  );
+  try {
+    execFileSync(
+      PYTHON_EXE,
+      [
+        "scripts/sample_data.py",
+        command,
+        "--database-url",
+        QA_SQLALCHEMY_URL,
+        "--environment",
+        "test",
+        "--dataset",
+        dataset,
+      ],
+      { cwd: REPO_ROOT, env: { ...process.env, ...QA_ENV } },
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(sanitizeForDiagnostics(message));
+  }
 }
 
 export function seedDataset(dataset: string): void {
@@ -88,20 +110,17 @@ export function cleanupDataset(dataset: string): void {
 export function setRequestType(dataset: string, requestType: string): void {
   const subject = `${marker(dataset)} New inbound order`;
   const snippet = [
-    "import sys",
+    "import os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
-    "cur.execute('update order_intake set request_type = %s where source_subject = %s', (sys.argv[2], sys.argv[3]))",
+    "cur.execute('update order_intake set request_type = %s where source_subject = %s', (sys.argv[1], sys.argv[2]))",
     "assert cur.rowcount == 1, f'expected exactly 1 row, updated {cur.rowcount}'",
     "conn.commit()",
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  execFileSync(PYTHON_EXE, ["-c", snippet, QA_PSYCOPG2_DSN, requestType, subject], {
-    cwd: REPO_ROOT,
-    env: QA_ENV,
-  });
+  runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [requestType, subject]);
 }
 
 // Seeds one real, run-scoped attachment onto seedDataset()'s own order_intake
@@ -129,25 +148,22 @@ export function seedAttachmentFixture(
     { filename: attachment.filename, file_path: filePath, content_type: attachment.contentType, is_pdf: false },
   ]);
   const snippet = [
-    "import json, sys",
+    "import json, os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
-    "cur.execute('select parsed_data from order_intake where source_subject = %s', (sys.argv[2],))",
+    "cur.execute('select parsed_data from order_intake where source_subject = %s', (sys.argv[1],))",
     "row = cur.fetchone()",
-    "assert row is not None, f'no order_intake row for subject {sys.argv[2]!r}'",
+    "assert row is not None, f'no order_intake row for subject {sys.argv[1]!r}'",
     "parsed = row[0] if isinstance(row[0], dict) else (json.loads(row[0]) if row[0] else {})",
-    "parsed['_operations_attachments'] = json.loads(sys.argv[3])",
-    "cur.execute('update order_intake set parsed_data = %s::jsonb where source_subject = %s', (json.dumps(parsed), sys.argv[2]))",
+    "parsed['_operations_attachments'] = json.loads(sys.argv[2])",
+    "cur.execute('update order_intake set parsed_data = %s::jsonb where source_subject = %s', (json.dumps(parsed), sys.argv[1]))",
     "assert cur.rowcount == 1, f'expected exactly 1 row, updated {cur.rowcount}'",
     "conn.commit()",
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  execFileSync(PYTHON_EXE, ["-c", snippet, QA_PSYCOPG2_DSN, subject, attachmentJson], {
-    cwd: REPO_ROOT,
-    env: QA_ENV,
-  });
+  runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [subject, attachmentJson]);
 
   return filePath;
 }
@@ -179,22 +195,17 @@ export function cleanupAttachmentFixture(filePath: string): void {
 // scripts/sample_data.py's dataset-scoped cleanup was never going to see.
 export function loadBookingNumber(loadId: number): string | null {
   const snippet = [
-    "import sys",
+    "import os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
-    "cur.execute('select booking_number from loads where id = %s', (sys.argv[2],))",
+    "cur.execute('select booking_number from loads where id = %s', (sys.argv[1],))",
     "row = cur.fetchone()",
     "print(row[0] if row and row[0] is not None else '')",
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  const output = execFileSync(PYTHON_EXE, ["-c", snippet, QA_PSYCOPG2_DSN, String(loadId)], {
-    cwd: REPO_ROOT,
-    env: QA_ENV,
-  })
-    .toString()
-    .trim();
+  const output = runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [String(loadId)]).trim();
   return output === "" ? null : output;
 }
 
@@ -220,19 +231,16 @@ export function cleanupCreatedLoad(loadId: number, dataset: string): void {
     );
   }
   const snippet = [
-    "import sys",
+    "import os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
-    "cur.execute('delete from loads where id = %s', (sys.argv[2],))",
+    "cur.execute('delete from loads where id = %s', (sys.argv[1],))",
     "conn.commit()",
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  execFileSync(PYTHON_EXE, ["-c", snippet, QA_PSYCOPG2_DSN, String(loadId)], {
-    cwd: REPO_ROOT,
-    env: QA_ENV,
-  });
+  runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [String(loadId)]);
 }
 
 export function loadExists(loadId: number): boolean {
@@ -247,30 +255,28 @@ export function loadExists(loadId: number): boolean {
 // "order_intake_item", aggregate_id str(work_item_id), event_type
 // "inbox.review_status_changed") - scoped tightly enough by the caller's
 // own dynamically-discovered work_item_id that another concurrent test's
-// unrelated event can never match.
+// unrelated event can never match. Always reads the persistent operational
+// QA Postgres (the one real application commands actually write to) -
+// unlike the direct-write functions below, this has no disposable-target
+// variant because there is nothing for it to read on a disposable instance.
 export function latestDomainEventId(aggregateType: string, aggregateId: string, eventType: string): number {
   const snippet = [
-    "import sys",
+    "import os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
     "cur.execute(",
     "    'select id from domain_events where aggregate_type = %s and aggregate_id = %s and event_type = %s "
       + "order by created_at desc, id desc limit 1',",
-    "    (sys.argv[2], sys.argv[3], sys.argv[4]),",
+    "    (sys.argv[1], sys.argv[2], sys.argv[3]),",
     ")",
     "row = cur.fetchone()",
-    "assert row is not None, f'no domain_events row for {sys.argv[2:]}'",
+    "assert row is not None, f'no domain_events row for {sys.argv[1:]}'",
     "print(row[0])",
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  const output = execFileSync(PYTHON_EXE, ["-c", snippet, QA_PSYCOPG2_DSN, aggregateType, aggregateId, eventType], {
-    cwd: REPO_ROOT,
-    env: QA_ENV,
-  })
-    .toString()
-    .trim();
+  const output = runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [aggregateType, aggregateId, eventType]).trim();
   return parseInt(output, 10);
 }
 
@@ -296,23 +302,22 @@ export function latestDomainEventId(aggregateType: string, aggregateId: string, 
 // that exact id can only ever match events this run's own commands
 // produced against this run's own row, regardless of which status
 // (pending/processing/published/failed) any of them are currently in.
-export function findCommandDomainEventIds(aggregateType: string, aggregateId: string): number[] {
+// Reads the persistent operational QA Postgres by default (the real
+// commands' own target) - pass `dsn` to scope against a different target
+// instead (used by the direct-fixture tests below, against their own
+// run-specific disposable instance).
+export function findCommandDomainEventIds(aggregateType: string, aggregateId: string, dsn: string = QA_PSYCOPG2_DSN): number[] {
   const snippet = [
-    "import sys",
+    "import os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
-    "cur.execute('select id from domain_events where aggregate_type = %s and aggregate_id = %s', (sys.argv[2], sys.argv[3]))",
+    "cur.execute('select id from domain_events where aggregate_type = %s and aggregate_id = %s', (sys.argv[1], sys.argv[2]))",
     "print(','.join(str(row[0]) for row in cur.fetchall()))",
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  const output = execFileSync(PYTHON_EXE, ["-c", snippet, QA_PSYCOPG2_DSN, aggregateType, aggregateId], {
-    cwd: REPO_ROOT,
-    env: QA_ENV,
-  })
-    .toString()
-    .trim();
+  const output = runPythonSnippet(snippet, dsn, [aggregateType, aggregateId]).trim();
   return output === "" ? [] : output.split(",").map((value) => parseInt(value, 10));
 }
 
@@ -321,10 +326,10 @@ export function findCommandDomainEventIds(aggregateType: string, aggregateId: st
 // that's still safe, not broad). Returns the ids actually deleted, so
 // callers can assert on the count/ids instead of just trusting this
 // function silently did the right thing.
-export function cleanupCommandDomainEvents(aggregateType: string, aggregateId: string): number[] {
-  const ids = findCommandDomainEventIds(aggregateType, aggregateId);
+export function cleanupCommandDomainEvents(aggregateType: string, aggregateId: string, dsn: string = QA_PSYCOPG2_DSN): number[] {
+  const ids = findCommandDomainEventIds(aggregateType, aggregateId, dsn);
   for (const id of ids) {
-    deleteDomainEvent(id);
+    deleteDomainEvent(id, dsn);
   }
   return ids;
 }
@@ -341,25 +346,23 @@ export function cleanupCommandDomainEvents(aggregateType: string, aggregateId: s
 // call returned. Callers that need to know the row's *eventual* outcome
 // must poll this (see waitForDomainEventPublished below), not call it
 // once and trust the result.
-export function domainEventStatus(id: number): { status: string; publishedAt: string | null; claimedAt: string | null } {
+export function domainEventStatus(
+  id: number,
+  dsn: string = QA_PSYCOPG2_DSN,
+): { status: string; publishedAt: string | null; claimedAt: string | null } {
   const snippet = [
-    "import sys",
+    "import os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
-    "cur.execute('select status, published_at, claimed_at from domain_events where id = %s', (sys.argv[2],))",
+    "cur.execute('select status, published_at, claimed_at from domain_events where id = %s', (sys.argv[1],))",
     "row = cur.fetchone()",
-    "assert row is not None, f'no domain_events row with id={sys.argv[2]}'",
+    "assert row is not None, f'no domain_events row with id={sys.argv[1]}'",
     "print(f'{row[0]}|{row[1]}|{row[2]}')",
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  const output = execFileSync(PYTHON_EXE, ["-c", snippet, QA_PSYCOPG2_DSN, String(id)], {
-    cwd: REPO_ROOT,
-    env: QA_ENV,
-  })
-    .toString()
-    .trim();
+  const output = runPythonSnippet(snippet, dsn, [String(id)]).trim();
   const [status, publishedAt, claimedAt] = output.split("|");
   return {
     status,
@@ -383,14 +386,15 @@ export function domainEventStatus(id: number): { status: string; publishedAt: st
 // nothing but this one id.
 export async function waitForDomainEventPublished(
   id: number,
-  options: { timeoutMs?: number; intervals?: number[] } = {},
+  options: { timeoutMs?: number; intervals?: number[]; dsn?: string } = {},
 ): Promise<void> {
   const timeoutMs = options.timeoutMs ?? 20_000;
   const intervals = options.intervals ?? [250, 500, 1_000, 2_000];
+  const dsn = options.dsn ?? QA_PSYCOPG2_DSN;
   await expect
     .poll(
       () => {
-        const { status } = domainEventStatus(id);
+        const { status } = domainEventStatus(id, dsn);
         if (status === "failed") {
           throw new Error(
             `domain_events id=${id} reached the terminal status 'failed' - it will never become ` +
@@ -404,50 +408,73 @@ export async function waitForDomainEventPublished(
     .toBe("published");
 }
 
-// Test-setup helpers for exercising waitForDomainEventPublished's own
-// polling/fail-fast/timeout behavior directly, without needing a live
-// browser, login, or the realtime publisher script - these manipulate
-// domain_events rows the same direct-SQL way domainEventStatus reads
-// them, scoped to a synthetic aggregate_id unique per call (uniqueDataset
-// reused purely as a globally-unique string generator here, not as a
-// seeded dataset), so a regression run can never collide with another
-// test's real row.
+// Phase 10D-5E Codex-review E04-A remediation: the run-specific disposable
+// database guard for every direct domain_events insert/update/delete below
+// (insertDomainEvent/updateDomainEventStatus/deleteDomainEvent). Those
+// three perform raw writes, unlike every read-only function above and
+// unlike seedDataset/cleanupDataset (additive, synthetic-tagged, already
+// approved safe on the persistent target) - this reuses db_client.py's
+// existing require_destructive_test_target() (the same mechanism
+// conftest.py and tests/test_dispatch_transition_concurrency.py already
+// use on the Python side - see tests/test_destructive_database_guard.py
+// for its own negative-control tests) rather than re-deriving an
+// equivalent check here. require_destructive_test_target() explicitly
+// rejects the persistent operational QA Postgres (port 5433) outright,
+// requires a run-specific calitrans_disposable_<token> database name, and
+// verifies a marker row inside that database matches
+// CALITRANS_DESTRUCTIVE_TEST_TOKEN before returning - a name match alone
+// is not accepted.
 //
-// Isolation from the real publisher's claim query: repositories/
-// domain_event_repo.py's claim_next_pending() only ever claims rows
-// matching `status = 'pending' and available_at <= now()` (a real,
-// unmodified application predicate - see that file). A fixture row
-// inserted with status 'pending' and the column's own now()-default
-// available_at is therefore real, fully eligible production-shaped
-// queue input, indistinguishable to that query from a real event - any
-// concurrently-running test's own publisher invocation (this file's
-// real `process_realtime_events.py process` calls claim whatever is
-// pending across the whole table, not just their own test's rows) could
-// claim and actually process it, mutating status/claimed_at out from
-// under a test that assumed it would stay untouched. Setting
-// available_at to a day in the future - the existing schema's own
-// column, no new column, no change to the claim predicate itself -
-// makes `available_at <= now()` false, so claim_next_pending's own
-// unmodified query can never select these rows, while every column this
-// module's read/write helpers touch (status, claimed_at, published_at)
-// remains the real, live table - still exercising real persisted state
-// transitions, just never claimable by anything other than this file's
-// own direct updateDomainEventStatus() calls.
+// MIGRATION_TEST_DATABASE_URL/CALITRANS_DESTRUCTIVE_TEST_TOKEN are the
+// same env vars the Python side already requires for this exact
+// guard (conftest.py::pytest_configure) - reused here rather than
+// inventing a JS-specific synonym.
+export function requireDestructiveTestTarget(): string {
+  const url = process.env.MIGRATION_TEST_DATABASE_URL;
+  if (!url) {
+    throw new Error(
+      "MIGRATION_TEST_DATABASE_URL is not set. The direct domain_events insert/update/delete " +
+        "tests (inbox-realtime.spec.ts's 'domain event polling'/'command-event cleanup' tests) " +
+        "require a run-specific, separately provisioned disposable Postgres instance - see " +
+        "db_client.py::require_destructive_test_target and tests/test_destructive_database_guard.py. " +
+        "The persistent operational QA Postgres is never an acceptable target for these tests.",
+    );
+  }
+  const identity = process.env.CALITRANS_QA_DATABASE_IDENTITY ?? "";
+  const snippet = [
+    "import os, sys",
+    "import db_client",
+    `print(db_client.require_destructive_test_target(os.environ["${PYTHON_DSN_ENV_VAR}"]))`,
+  ].join("\n");
+  // require_destructive_test_target() itself requires CALITRANS_ALLOW_QA_DATA
+  // and CALITRANS_QA_DATABASE_IDENTITY to already be set to an exact match
+  // for the *disposable* target's own identity - the operator must declare
+  // that identity explicitly (same positive-acknowledgement convention as
+  // every other QA-Postgres-identity check in this codebase), not have it
+  // silently inferred from the URL.
+  runPythonSnippet(snippet, url, [], {
+    CALITRANS_ALLOW_QA_DATA: "YES_I_UNDERSTAND_QA_DATA_ONLY",
+    CALITRANS_QA_DATABASE_IDENTITY: identity,
+  });
+  return url;
+}
+
 export function insertDomainEvent(
   eventType: string,
   aggregateType: string,
   aggregateId: string,
   status: "pending" | "processing" = "pending",
+  dsn: string = QA_PSYCOPG2_DSN,
 ): number {
   const snippet = [
-    "import sys",
+    "import os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
     "cur.execute(",
     "    'insert into domain_events (event_type, aggregate_type, aggregate_id, payload, idempotency_key, status, available_at) "
       + "values (%s, %s, %s, %s::jsonb, %s, %s, now() + interval \\'1 day\\') returning id',",
-    "    (sys.argv[2], sys.argv[3], sys.argv[4], '{}', sys.argv[4], sys.argv[5]),",
+    "    (sys.argv[1], sys.argv[2], sys.argv[3], '{}', sys.argv[3], sys.argv[4]),",
     ")",
     "row = cur.fetchone()",
     "conn.commit()",
@@ -455,56 +482,45 @@ export function insertDomainEvent(
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  const output = execFileSync(
-    PYTHON_EXE,
-    ["-c", snippet, QA_PSYCOPG2_DSN, eventType, aggregateType, aggregateId, status],
-    { cwd: REPO_ROOT, env: QA_ENV },
-  )
-    .toString()
-    .trim();
+  const output = runPythonSnippet(snippet, dsn, [eventType, aggregateType, aggregateId, status]).trim();
   return parseInt(output, 10);
 }
 
 export function updateDomainEventStatus(
   id: number,
   status: "pending" | "processing" | "published" | "failed",
+  dsn: string = QA_PSYCOPG2_DSN,
 ): void {
   const sql =
     status === "published"
       ? "update domain_events set status = %s, published_at = now() where id = %s"
       : "update domain_events set status = %s where id = %s";
   const snippet = [
-    "import sys",
+    "import os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
-    `cur.execute('${sql}', (sys.argv[2], sys.argv[3]))`,
+    `cur.execute('${sql}', (sys.argv[1], sys.argv[2]))`,
     "assert cur.rowcount == 1, f'expected exactly 1 row, updated {cur.rowcount}'",
     "conn.commit()",
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  execFileSync(PYTHON_EXE, ["-c", snippet, QA_PSYCOPG2_DSN, status, String(id)], {
-    cwd: REPO_ROOT,
-    env: QA_ENV,
-  });
+  runPythonSnippet(snippet, dsn, [status, String(id)]);
 }
 
-export function deleteDomainEvent(id: number): void {
+export function deleteDomainEvent(id: number, dsn: string = QA_PSYCOPG2_DSN): void {
   const snippet = [
-    "import sys",
+    "import os, sys",
     "import psycopg2",
-    "conn = psycopg2.connect(sys.argv[1])",
+    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
     "cur = conn.cursor()",
-    "cur.execute('delete from domain_events where id = %s', (sys.argv[2],))",
+    "cur.execute('delete from domain_events where id = %s', (sys.argv[1],))",
     "conn.commit()",
     "cur.close()",
     "conn.close()",
   ].join("\n");
-  execFileSync(PYTHON_EXE, ["-c", snippet, QA_PSYCOPG2_DSN, String(id)], {
-    cwd: REPO_ROOT,
-    env: QA_ENV,
-  });
+  runPythonSnippet(snippet, dsn, [String(id)]);
 }
 
 export function cleanupDatasets(datasets: string[]): void {

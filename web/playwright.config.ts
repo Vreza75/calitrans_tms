@@ -29,7 +29,12 @@ export default defineConfig({
   ],
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
-  retries: process.env.CI ? 1 : 0,
+  // Phase 10D-5E Codex-review E03-B remediation: zero retries
+  // unconditionally - a prior version bumped this to 1 in CI, which is
+  // exactly the retry-masked-PASS risk this whole remediation exists to
+  // close. PR CI and any deliberate "mocked certification" run must both
+  // be first-attempt results.
+  retries: 0,
   // Controlled, not left to Playwright's own CPU-derived default (half
   // the machine's core count - 6 on a 12-core dev box). Phase 10D-5E E02
   // remediation measured this suite at 54/54 passing, repeatably, cold,
@@ -58,10 +63,15 @@ export default defineConfig({
   // reuseExistingServer still lets a developer's own `npm run dev`
   // (already listening on :3000) take precedence locally for fast
   // iteration - this command only runs when nothing is already serving.
+  // Phase 10D-5E Codex-review E03-B remediation: CALITRANS_E2E_MOCKED_CERTIFY=1
+  // (npm run test:e2e:mocked:certify) forces a fresh boot even locally,
+  // same reasoning as playwright.live.config.ts's CALITRANS_E2E_LIVE_CERTIFY -
+  // a certification result must never silently reuse whatever a
+  // developer happened to leave running.
   webServer: {
     command: "npm run build && npm run start",
     url: "http://localhost:3000",
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: !process.env.CI && !process.env.CALITRANS_E2E_MOCKED_CERTIFY,
     timeout: 180_000,
   },
 });

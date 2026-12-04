@@ -11,6 +11,7 @@
     "test": "vitest run",
     "test:e2e": "playwright test",
     "test:e2e:mocked": "playwright test",
+    "test:e2e:mocked:certify": "cross-env CALITRANS_E2E_MOCKED_CERTIFY=1 playwright test",
     "test:e2e:live": "playwright test --config=playwright.live.config.ts",
     "test:e2e:live:certify": "cross-env CALITRANS_E2E_LIVE_CERTIFY=1 playwright test --config=playwright.live.config.ts",
     "api:dump": "cd .. && python -c \"import json, os; os.environ.setdefault('API_AUTH_DEV_MODE', 'true'); from api.main import app; json.dump(app.openapi(), open('web/openapi.json', 'w'))\"",

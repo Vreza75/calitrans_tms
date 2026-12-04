@@ -10,6 +10,7 @@ import {
   insertDomainEvent,
   latestDomainEventId,
   marker,
+  requireDestructiveTestTarget,
   seedDataset,
   uniqueDataset,
   updateDomainEventStatus,
@@ -79,13 +80,20 @@ async function findMarkerWorkItemId(page: import("@playwright/test").Page, datas
 // claim attempt against their own controlled fixture rows to confirm
 // those rows are actually immune to it (see insertDomainEvent's
 // available_at doc comment in qa-sample-data.ts).
-function runRealtimePublisher(): string {
-  // PYTHON_EXE/REPO_ROOT/QA_SQLALCHEMY_URL/SUPABASE_URL/
-  // SUPABASE_SERVICE_ROLE_KEY imported from ./fixtures/live-env - the
-  // single source of truth for these settings (Phase 10D-5E Codex-review
-  // E04 remediation; previously hardcoded separately here, in
-  // qa-sample-data.ts, and in live-global-setup.ts, including a
-  // machine-specific absolute interpreter path).
+// databaseUrl defaults to the persistent operational QA Postgres (the
+// real scheduled-worker target) - the three tests below that need to run
+// this against their own run-specific disposable instance instead (to
+// prove isolation against *their* fixture row, not the persistent
+// queue's) pass requireDestructiveTestTarget()'s own validated DSN
+// explicitly.
+function runRealtimePublisher(databaseUrl: string = QA_SQLALCHEMY_URL): string {
+  // PYTHON_EXE/REPO_ROOT/SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY imported
+  // from ./fixtures/live-env - the single source of truth for these
+  // settings (Phase 10D-5E Codex-review E04 remediation; previously
+  // hardcoded separately here, in qa-sample-data.ts, and in
+  // live-global-setup.ts, including a machine-specific absolute
+  // interpreter path). DATABASE_URL is already passed via the
+  // subprocess's environment, not argv - no E04-B change needed here.
   return execFileSync(
     PYTHON_EXE,
     ["scripts/process_realtime_events.py", "process"],
@@ -93,7 +101,7 @@ function runRealtimePublisher(): string {
       cwd: REPO_ROOT,
       env: {
         ...process.env,
-        DATABASE_URL: QA_SQLALCHEMY_URL,
+        DATABASE_URL: databaseUrl,
         REALTIME_ENABLED: "true",
         SUPABASE_URL: SUPABASE_URL,
         SUPABASE_SERVICE_ROLE_KEY: SUPABASE_SERVICE_ROLE_KEY,
@@ -212,16 +220,30 @@ test("worker-to-UI and cross-window realtime: both windows update without a manu
 });
 
 // Regression coverage for waitForDomainEventPublished itself - the fix
-// for the race the test above used to have. These exercise the real
-// persistent operational QA Postgres directly (no mocking, same as the rest of this
-// file) but need no browser, login, or the realtime publisher script:
-// the thing under test is the polling behavior against domain_events
-// state transitions, which is cheaper and more precise to drive directly
-// than through the full UI/worker flow. Each uses its own
-// uniqueDataset()-generated aggregate_id, so none can collide with the
-// main test above or with each other under parallel execution.
+// for the race the test above used to have. These seven tests (three
+// polling, four cleanup, below) need no browser, login, or the realtime
+// publisher's own reliance on the persistent queue: the thing under test
+// is the polling/cleanup behavior against domain_events state
+// transitions, which is cheaper and more precise to drive directly than
+// through the full UI/worker flow.
+//
+// Phase 10D-5E Codex-review E04-A remediation: these seven tests perform
+// raw domain_events insert/update/delete - unlike the main worker-to-UI
+// test above (which only ever reads events a real application command
+// already wrote on the persistent target), these create and mutate rows
+// themselves. requireDestructiveTestTarget() (qa-sample-data.ts) resolves
+// and validates a run-specific disposable Postgres instance for exactly
+// that - reusing db_client.py's existing require_destructive_test_target(),
+// which explicitly rejects the persistent operational QA Postgres. Each
+// test below resolves it once and threads it through every
+// insert/update/delete/read/runRealtimePublisher call it makes. Each also
+// uses its own uniqueDataset()-generated aggregate_id, so none can
+// collide with the main test above or with each other under parallel
+// execution, in addition to now running against a different instance
+// entirely.
 
 test("domain event polling: succeeds even when another worker still owns the event", async () => {
+  const disposableDsn = requireDestructiveTestTarget();
   // status: "processing" (claimed_at set, not yet published) is exactly
   // what "another worker owns the event" means in this queue's lifecycle
   // (see database/domain_events_migration.sql's status comment) - this
@@ -231,40 +253,41 @@ test("domain event polling: succeeds even when another worker still owns the eve
   // (with the old code) either misreport failure or race; the poll must
   // wait through it and only succeed once it actually reaches published.
   const aggregateId = uniqueDataset("pr22-poll-processing");
-  const eventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", aggregateId, "processing");
+  const eventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", aggregateId, "processing", disposableDsn);
   try {
-    setTimeout(() => updateDomainEventStatus(eventId, "published"), 1_500);
-    await waitForDomainEventPublished(eventId, { timeoutMs: 10_000 });
+    setTimeout(() => updateDomainEventStatus(eventId, "published", disposableDsn), 1_500);
+    await waitForDomainEventPublished(eventId, { timeoutMs: 10_000, dsn: disposableDsn });
   } finally {
-    deleteDomainEvent(eventId);
+    deleteDomainEvent(eventId, disposableDsn);
   }
 });
 
 test("domain event polling: times out clearly if the event stays pending forever", async () => {
+  const disposableDsn = requireDestructiveTestTarget();
   // Nobody ever claims this row on purpose (no worker invocation runs
   // against it with intent to process it) - simulates a lost/never-
   // processed event. Must fail with a clear timeout, not hang, not
   // silently pass, and not be confused with the terminal-failure case
   // below.
   const aggregateId = uniqueDataset("pr22-poll-pending");
-  const eventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", aggregateId, "pending");
+  const eventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", aggregateId, "pending", disposableDsn);
   try {
     // Confirm isolation (not just assume it): actually run the real
-    // publisher once against the live queue while this fixture is
-    // 'pending', the same way a concurrently-running test's own
-    // invocation would. If available_at isolation (see
+    // publisher once against this disposable instance's own queue while
+    // this fixture is 'pending', the same way a concurrently-running
+    // test's own invocation would. If available_at isolation (see
     // insertDomainEvent's doc comment) ever regressed, this row would
     // get claimed here and the assertions below would catch it directly
     // (claimed_at no longer null, status no longer 'pending') rather
     // than failing confusingly later or - worse - passing by accident.
-    runRealtimePublisher();
-    const afterPublisherRun = domainEventStatus(eventId);
+    runRealtimePublisher(disposableDsn);
+    const afterPublisherRun = domainEventStatus(eventId, disposableDsn);
     expect(afterPublisherRun.status).toBe("pending");
     expect(afterPublisherRun.claimedAt).toBeNull();
 
     let caught: unknown;
     try {
-      await waitForDomainEventPublished(eventId, { timeoutMs: 2_000 });
+      await waitForDomainEventPublished(eventId, { timeoutMs: 2_000, dsn: disposableDsn });
     } catch (error) {
       caught = error;
     }
@@ -284,17 +307,18 @@ test("domain event polling: times out clearly if the event stays pending forever
     expect(message).toMatch(/Timeout \d+ms exceeded while waiting on the predicate/);
     expect(message).toMatch(/Received:\s*"pending"/);
   } finally {
-    deleteDomainEvent(eventId);
+    deleteDomainEvent(eventId, disposableDsn);
   }
 });
 
 test("domain event polling: fails fast if the event reaches the terminal failed status", async () => {
+  const disposableDsn = requireDestructiveTestTarget();
   // Simulates a worker claiming the row and exhausting its retries
   // (status -> 'failed', the queue's terminal non-success state). Must
   // fail with a specific "terminal status 'failed'" error - not pass,
   // and not be indistinguishable from the pending-forever timeout above.
   const aggregateId = uniqueDataset("pr22-poll-failed");
-  const eventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", aggregateId, "pending");
+  const eventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", aggregateId, "pending", disposableDsn);
   try {
     // Same isolation confirmation as the pending-forever test above:
     // this fixture is genuinely 'pending' for the moment between insert
@@ -302,15 +326,15 @@ test("domain event polling: fails fast if the event reaches the terminal failed 
     // window a real concurrent claim could otherwise race into - so
     // prove a real publisher run during that window still can't touch
     // it before scheduling the transition.
-    runRealtimePublisher();
-    const afterPublisherRun = domainEventStatus(eventId);
+    runRealtimePublisher(disposableDsn);
+    const afterPublisherRun = domainEventStatus(eventId, disposableDsn);
     expect(afterPublisherRun.status).toBe("pending");
     expect(afterPublisherRun.claimedAt).toBeNull();
 
-    setTimeout(() => updateDomainEventStatus(eventId, "failed"), 500);
-    await expect(waitForDomainEventPublished(eventId, { timeoutMs: 10_000 })).rejects.toThrow(/terminal status 'failed'/);
+    setTimeout(() => updateDomainEventStatus(eventId, "failed", disposableDsn), 500);
+    await expect(waitForDomainEventPublished(eventId, { timeoutMs: 10_000, dsn: disposableDsn })).rejects.toThrow(/terminal status 'failed'/);
   } finally {
-    deleteDomainEvent(eventId);
+    deleteDomainEvent(eventId, disposableDsn);
   }
 });
 
@@ -326,30 +350,32 @@ test("domain event polling: fails fast if the event reaches the terminal failed 
 // row, regardless of which of the three real lifecycle states
 // (pending/processing, published, failed) it's currently in. No browser,
 // login, or real command needed: the thing under test is the cleanup
-// predicate itself, exercised directly against the real persistent
-// operational QA Postgres the same way the polling tests above do.
+// predicate itself, exercised directly against this run's own
+// requireDestructiveTestTarget()-validated disposable instance, same as
+// the polling tests above.
 
 test("command-event cleanup: deletes only the owned pending event, leaves an unrelated pending event untouched", async () => {
+  const disposableDsn = requireDestructiveTestTarget();
   const ownedAggregateId = uniqueDataset("pr23-cleanup-owned-pending");
   const unrelatedAggregateId = uniqueDataset("pr23-cleanup-unrelated-pending");
-  const ownedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", ownedAggregateId, "pending");
-  const unrelatedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", unrelatedAggregateId, "pending");
+  const ownedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", ownedAggregateId, "pending", disposableDsn);
+  const unrelatedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", unrelatedAggregateId, "pending", disposableDsn);
   try {
-    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId)).toEqual([ownedEventId]);
+    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId, disposableDsn)).toEqual([ownedEventId]);
 
-    cleanupCommandDomainEvents("order_intake_item", ownedAggregateId);
+    cleanupCommandDomainEvents("order_intake_item", ownedAggregateId, disposableDsn);
 
-    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId)).toEqual([]);
+    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId, disposableDsn)).toEqual([]);
     // The unrelated row must survive untouched - same status, same id,
     // still readable.
-    expect(domainEventStatus(unrelatedEventId).status).toBe("pending");
+    expect(domainEventStatus(unrelatedEventId, disposableDsn).status).toBe("pending");
   } finally {
-    deleteDomainEvent(unrelatedEventId);
+    deleteDomainEvent(unrelatedEventId, disposableDsn);
     // Best-effort: already deleted by the cleanup call above if it
     // worked correctly, but this must not throw (or mask a real
     // assertion failure above) if that call somehow left it behind.
     try {
-      deleteDomainEvent(ownedEventId);
+      deleteDomainEvent(ownedEventId, disposableDsn);
     } catch {
       // already gone - expected on the success path
     }
@@ -357,21 +383,22 @@ test("command-event cleanup: deletes only the owned pending event, leaves an unr
 });
 
 test("command-event cleanup: deletes only the owned published event, leaves an unrelated published event untouched", async () => {
+  const disposableDsn = requireDestructiveTestTarget();
   const ownedAggregateId = uniqueDataset("pr23-cleanup-owned-published");
   const unrelatedAggregateId = uniqueDataset("pr23-cleanup-unrelated-published");
-  const ownedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", ownedAggregateId, "pending");
-  const unrelatedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", unrelatedAggregateId, "pending");
-  updateDomainEventStatus(ownedEventId, "published");
-  updateDomainEventStatus(unrelatedEventId, "published");
+  const ownedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", ownedAggregateId, "pending", disposableDsn);
+  const unrelatedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", unrelatedAggregateId, "pending", disposableDsn);
+  updateDomainEventStatus(ownedEventId, "published", disposableDsn);
+  updateDomainEventStatus(unrelatedEventId, "published", disposableDsn);
   try {
-    cleanupCommandDomainEvents("order_intake_item", ownedAggregateId);
+    cleanupCommandDomainEvents("order_intake_item", ownedAggregateId, disposableDsn);
 
-    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId)).toEqual([]);
-    expect(domainEventStatus(unrelatedEventId).status).toBe("published");
+    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId, disposableDsn)).toEqual([]);
+    expect(domainEventStatus(unrelatedEventId, disposableDsn).status).toBe("published");
   } finally {
-    deleteDomainEvent(unrelatedEventId);
+    deleteDomainEvent(unrelatedEventId, disposableDsn);
     try {
-      deleteDomainEvent(ownedEventId);
+      deleteDomainEvent(ownedEventId, disposableDsn);
     } catch {
       // already gone - expected on the success path
     }
@@ -379,21 +406,22 @@ test("command-event cleanup: deletes only the owned published event, leaves an u
 });
 
 test("command-event cleanup: deletes only the owned failed event, leaves an unrelated failed event untouched", async () => {
+  const disposableDsn = requireDestructiveTestTarget();
   const ownedAggregateId = uniqueDataset("pr23-cleanup-owned-failed");
   const unrelatedAggregateId = uniqueDataset("pr23-cleanup-unrelated-failed");
-  const ownedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", ownedAggregateId, "pending");
-  const unrelatedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", unrelatedAggregateId, "pending");
-  updateDomainEventStatus(ownedEventId, "failed");
-  updateDomainEventStatus(unrelatedEventId, "failed");
+  const ownedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", ownedAggregateId, "pending", disposableDsn);
+  const unrelatedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", unrelatedAggregateId, "pending", disposableDsn);
+  updateDomainEventStatus(ownedEventId, "failed", disposableDsn);
+  updateDomainEventStatus(unrelatedEventId, "failed", disposableDsn);
   try {
-    cleanupCommandDomainEvents("order_intake_item", ownedAggregateId);
+    cleanupCommandDomainEvents("order_intake_item", ownedAggregateId, disposableDsn);
 
-    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId)).toEqual([]);
-    expect(domainEventStatus(unrelatedEventId).status).toBe("failed");
+    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId, disposableDsn)).toEqual([]);
+    expect(domainEventStatus(unrelatedEventId, disposableDsn).status).toBe("failed");
   } finally {
-    deleteDomainEvent(unrelatedEventId);
+    deleteDomainEvent(unrelatedEventId, disposableDsn);
     try {
-      deleteDomainEvent(ownedEventId);
+      deleteDomainEvent(ownedEventId, disposableDsn);
     } catch {
       // already gone - expected on the success path
     }
@@ -401,6 +429,7 @@ test("command-event cleanup: deletes only the owned failed event, leaves an unre
 });
 
 test("command-event cleanup: never touches an unrelated event even when both share the same event_type and status", async () => {
+  const disposableDsn = requireDestructiveTestTarget();
   // The strongest version of "not a broad event_type/status predicate":
   // both rows below are identical in every column except aggregate_id -
   // same event_type, same status - so if cleanupCommandDomainEvents() ever
@@ -408,17 +437,17 @@ test("command-event cleanup: never touches an unrelated event even when both sha
   // this is the test that would catch it.
   const ownedAggregateId = uniqueDataset("pr23-cleanup-owned-samekind");
   const unrelatedAggregateId = uniqueDataset("pr23-cleanup-unrelated-samekind");
-  const ownedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", ownedAggregateId, "pending");
-  const unrelatedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", unrelatedAggregateId, "pending");
+  const ownedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", ownedAggregateId, "pending", disposableDsn);
+  const unrelatedEventId = insertDomainEvent("inbox.review_status_changed", "order_intake_item", unrelatedAggregateId, "pending", disposableDsn);
   try {
-    cleanupCommandDomainEvents("order_intake_item", ownedAggregateId);
+    cleanupCommandDomainEvents("order_intake_item", ownedAggregateId, disposableDsn);
 
-    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId)).toEqual([]);
-    expect(findCommandDomainEventIds("order_intake_item", unrelatedAggregateId)).toEqual([unrelatedEventId]);
+    expect(findCommandDomainEventIds("order_intake_item", ownedAggregateId, disposableDsn)).toEqual([]);
+    expect(findCommandDomainEventIds("order_intake_item", unrelatedAggregateId, disposableDsn)).toEqual([unrelatedEventId]);
   } finally {
-    deleteDomainEvent(unrelatedEventId);
+    deleteDomainEvent(unrelatedEventId, disposableDsn);
     try {
-      deleteDomainEvent(ownedEventId);
+      deleteDomainEvent(ownedEventId, disposableDsn);
     } catch {
       // already gone - expected on the success path
     }
