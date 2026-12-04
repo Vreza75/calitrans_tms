@@ -1,206 +1,140 @@
-import { describe, expect, test, vi } from "vitest";
+import { createServer, type RequestListener } from "node:http";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
-// Several tests here spawn a real Python subprocess (db_client.py's own
-// validation, never a real DB connection in the rejection paths these
-// test) - under a full-suite parallel run, interpreter startup can
-// exceed Vitest's 5s default comfortably even though the check itself
-// fails fast once the process is running. Not a race in the code under
-// test - a wall-clock allowance for process spawn under contention.
-vi.setConfig({ testTimeout: 15_000 });
+import {
+  deleteDomainEvent, insertDomainEvent, requireDestructiveTestTarget, updateDomainEventStatus,
+} from "../e2e/fixtures/qa-sample-data";
+import { runPython, runPythonSnippet } from "../e2e/fixtures/python-exec";
+import {
+  verifyEffectiveDatabaseIdentity, verifyFastApiDatabaseBinding, verifySupabaseTargetIdentity,
+} from "../e2e/live-global-setup";
 
-import { requireDestructiveTestTarget } from "../e2e/fixtures/qa-sample-data";
-import { runPythonSnippet, sanitizeForDiagnostics } from "../e2e/fixtures/python-exec";
-import { verifyEffectiveDatabaseIdentity, verifyFastApiIsTheRealApp, verifySupabaseTargetIdentity } from "../e2e/live-global-setup";
+// Cold Python startup includes loading the PostgreSQL client dependencies.
+vi.setConfig({ testTimeout: 60_000 });
+afterEach(() => vi.unstubAllEnvs());
 
-// Phase 10D-5E Codex-review remediation: executable negative controls for
-// the four confirmed findings (E03-A, E03-B, E04-A, E04-B). These never
-// connect to the persistent operational QA Postgres or any real
-// infrastructure - every scenario here is either a pure-function check or
-// deliberately targets an unreachable/invalid address, mirroring
-// tests/test_destructive_database_guard.py's own stated contract
-// ("Negative controls never connect to persistent QA or any real
-// database") on the Python side. Run via `npm test` (Vitest), so these
-// execute on every regular regression pass, not just when someone
-// remembers to run them manually.
-//
-// Each env var this file sets is restored via vi.unstubAllEnvs-equivalent
-// (afterEach) so one test's override can never leak into another's.
-const ORIGINAL_ENV = { ...process.env };
+const token = "a".repeat(32);
+const database = "calitrans_disposable_" + token;
+const baseDsn = "postgresql://synthetic:fixture@127.0.0.1:1/" + database;
 
-function restoreEnv(): void {
-  for (const key of Object.keys(process.env)) {
-    if (!(key in ORIGINAL_ENV)) delete process.env[key];
-  }
-  Object.assign(process.env, ORIGINAL_ENV);
+function configure(dsn = baseDsn, identity = "127.0.0.1:1/" + database) {
+  vi.stubEnv("MIGRATION_TEST_DATABASE_URL", dsn);
+  vi.stubEnv("CALITRANS_DESTRUCTIVE_TEST_TOKEN", token);
+  vi.stubEnv("CALITRANS_QA_DATABASE_IDENTITY", identity);
+  vi.stubEnv("CALITRANS_E2E_QA_PSYCOPG2_DSN", undefined);
+  vi.stubEnv("CALITRANS_E2E_QA_SQLALCHEMY_URL", undefined);
 }
 
-describe("E04-B: credential protection", () => {
-  test("sanitizeForDiagnostics masks a postgresql DSN's credential pair", () => {
-    const raw = "connection to postgresql://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa failed";
-    const sanitized = sanitizeForDiagnostics(raw);
-    expect(sanitized).not.toContain("qa_pw");
-    expect(sanitized).not.toContain("qa_user:qa_pw");
-    expect(sanitized).toContain("postgresql://***:***@127.0.0.1:5433/calitrans_qa");
-  });
-
-  test("sanitizeForDiagnostics masks a psycopg2-style DSN the same way", () => {
-    const raw = "postgresql+psycopg2://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa";
-    expect(sanitizeForDiagnostics(raw)).not.toContain("qa_pw");
-  });
-
-  test("runPythonSnippet never leaks the DSN's password into a thrown error, even on failure", () => {
-    // A DSN with a distinctive, never-otherwise-appearing password,
-    // deliberately pointed at a port nothing listens on - this snippet
-    // will fail (either on the forced SystemExit below, or on whatever
-    // psycopg2 does with an unparseable/unreachable target), and the
-    // credential must not appear in the resulting error regardless of
-    // which failure path actually fires.
-    const distinctivePassword = "UNLEAKED-NEGATIVE-CONTROL-PASSWORD-7f3a";
-    const dsn = `postgresql://qa_user:${distinctivePassword}@127.0.0.1:1/calitrans_qa`;
-    const snippet = "raise SystemExit('forced failure for a negative control test')";
-    let caught: Error | undefined;
-    try {
-      runPythonSnippet(snippet, dsn);
-    } catch (error) {
-      caught = error as Error;
-    }
-    expect(caught).toBeInstanceOf(Error);
-    expect(caught!.message).not.toContain(distinctivePassword);
-  });
-
-  test("runPythonSnippet passes the DSN via environment, not argv - argv never contains the password", () => {
-    const distinctivePassword = "UNLEAKED-ARGV-CHECK-9c21";
-    const dsn = `postgresql://qa_user:${distinctivePassword}@127.0.0.1:1/calitrans_qa`;
-    // Printing sys.argv itself proves whether the DSN ever reached argv -
-    // this would fail loudly (the assert) if a future change
-    // accidentally reintroduced passing the DSN positionally.
-    const snippet = [
-      "import sys",
-      `assert ${JSON.stringify(distinctivePassword)} not in sys.argv, "password leaked into argv"`,
-      "print('ok')",
-    ].join("\n");
-    const output = runPythonSnippet(snippet, dsn, ["unrelated-arg"]);
-    expect(output.trim()).toBe("ok");
-  });
-});
-
-describe("E04-A: direct database writes must reject the persistent QA Postgres", () => {
-  test("requireDestructiveTestTarget rejects when MIGRATION_TEST_DATABASE_URL is unset", () => {
-    delete process.env.MIGRATION_TEST_DATABASE_URL;
-    expect(() => requireDestructiveTestTarget()).toThrow(/MIGRATION_TEST_DATABASE_URL is not set/);
-    restoreEnv();
-  });
-
-  test("requireDestructiveTestTarget rejects the persistent operational QA Postgres outright (port 5433)", () => {
-    // Even with every other acknowledgement present and an otherwise
-    // disposable-shaped declared identity, db_client.py's
-    // require_destructive_test_target() refuses port 5433 specifically -
-    // this is the literal "Persistent QA must be rejected" requirement,
-    // reproduced here rather than only asserted in prose.
-    process.env.MIGRATION_TEST_DATABASE_URL = "postgresql://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa";
-    process.env.CALITRANS_QA_DATABASE_IDENTITY = "127.0.0.1:5433/calitrans_qa";
-    process.env.CALITRANS_DESTRUCTIVE_TEST_TOKEN = "a".repeat(32);
-    expect(() => requireDestructiveTestTarget()).toThrow(/persistent operational QA/);
-    restoreEnv();
-  });
-
-  test("requireDestructiveTestTarget rejects a disposable-shaped name that still reuses the persistent endpoint's port", () => {
-    const token = "a".repeat(32);
-    process.env.MIGRATION_TEST_DATABASE_URL = `postgresql://qa_user:qa_pw@127.0.0.1:5433/calitrans_disposable_${token}`;
-    process.env.CALITRANS_QA_DATABASE_IDENTITY = `127.0.0.1:5433/calitrans_disposable_${token}`;
-    process.env.CALITRANS_DESTRUCTIVE_TEST_TOKEN = token;
-    expect(() => requireDestructiveTestTarget()).toThrow(/persistent operational QA/);
-    restoreEnv();
-  });
-});
-
-describe("E03-A: effective target identity, not merely reachability", () => {
-  test("verifyEffectiveDatabaseIdentity rejects a DSN query-string routing override (?host=) before any connection", async () => {
-    process.env.CALITRANS_E2E_LIVE_CONFIRMED = "1";
-    process.env.CALITRANS_QA_DATABASE_IDENTITY = "127.0.0.1:5433/calitrans_qa";
-    const overriddenDsn = "postgresql://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa?host=evil.example.com";
-    await expect(verifyEffectiveDatabaseIdentity(overriddenDsn, overriddenDsn)).rejects.toThrow(/connection parameter/);
-    restoreEnv();
-  });
-
-  test("verifyEffectiveDatabaseIdentity rejects disagreement between the psycopg2 and SQLAlchemy DSNs", async () => {
-    process.env.CALITRANS_E2E_LIVE_CONFIRMED = "1";
-    process.env.CALITRANS_QA_DATABASE_IDENTITY = "127.0.0.1:5433/calitrans_qa";
-    const psycopg2Dsn = "postgresql://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa";
-    const sqlalchemyUrl = "postgresql+psycopg2://qa_user:qa_pw@127.0.0.1:5433/calitrans_qa_test";
-    await expect(verifyEffectiveDatabaseIdentity(psycopg2Dsn, sqlalchemyUrl)).rejects.toThrow(
-      /does not match the resolved target|disagrees with SQLAlchemy/,
-    );
-    restoreEnv();
-  });
-
-  test("verifyEffectiveDatabaseIdentity rejects when nothing is actually reachable at the declared address", async () => {
-    // Opt-in and declared identity both correct; the target is simply not
-    // running (true in this sandbox - no real QA Postgres is ever
-    // started here). Proves the live query step itself, not just the
-    // string-level checks above.
-    process.env.CALITRANS_E2E_LIVE_CONFIRMED = "1";
-    process.env.CALITRANS_QA_DATABASE_IDENTITY = "127.0.0.1:5433/calitrans_qa";
-    await expect(verifyEffectiveDatabaseIdentity()).rejects.toThrow();
-    restoreEnv();
-  });
-
-  test("verifyFastApiIsTheRealApp rejects an unreachable backend", async () => {
-    await expect(verifyFastApiIsTheRealApp("http://127.0.0.1:1")).rejects.toThrow(/could not reach the configured FastAPI backend/);
-  });
-
-  test("verifySupabaseTargetIdentity rejects an unreachable Supabase stack", async () => {
-    await expect(verifySupabaseTargetIdentity("http://127.0.0.1:2")).rejects.toThrow(/could not reach the configured Supabase/);
-  });
-
-  test("verifySupabaseTargetIdentity rejects an unrelated HTTP responder (wrong identity, not merely unreachable)", async () => {
-    // A real HTTP server that is reachable but is not Supabase/PostgREST
-    // and has never heard of the domain_events table - the specific
-    // "reject unrelated HTTP responders" requirement, not just "handle a
-    // connection error". http.createServer is Node's own built-in, no
-    // new dependency.
-    const http = await import("node:http");
-    const server = http.createServer((_req, res) => {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ message: "not found" }));
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+async function withHttp(handler: RequestListener, testServer: (url: URL) => Promise<void>) {
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
     const address = server.address();
-    const port = typeof address === "object" && address ? address.port : 0;
-    try {
-      await expect(verifySupabaseTargetIdentity(`http://127.0.0.1:${port}`)).rejects.toThrow(/does not look like the real CaliTrans schema/);
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+    if (!address || typeof address === "string") throw new Error("Expected loopback address.");
+    await testServer(new URL("http://127.0.0.1:" + address.port));
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+}
+
+describe("E04-B: subprocess credentials", () => {
+  test("keeps the explicit DSN out of argv and redacts standalone, encoded and embedded secrets", () => {
+    const encoded = "fixture-P%40ss%2F9ABC";
+    const plain = "fixture-P@ss/9ABC";
+    const dsn = "postgresql://synthetic:" + encoded + "@127.0.0.1:1/" + database;
+    const probe = "import os, sys\nvalue=os.environ['CALITRANS_E2E_PYTHON_DSN']\nassert value not in ' '.join(sys.argv)\nprint('ok')";
+    expect(runPythonSnippet(probe, dsn).trim()).toBe("ok");
+
+    const failure = [
+      "import os, sys, urllib.parse",
+      "dsn = os.environ['CALITRANS_E2E_PYTHON_DSN']",
+      "assert dsn not in ' '.join(sys.argv)",
+      "assert sys.stdin.read() == dsn",
+      "password = urllib.parse.urlsplit(dsn).password",
+      "sys.exit(f'connection failed: {dsn} {password} [{urllib.parse.unquote(password)}]')",
+    ].join("\n");
+    let caught: unknown;
+    try { runPython(["-c", failure], dsn, { input: dsn }); } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(Error);
+    expect(String(caught)).toContain("connection failed");
+    expect(String(caught)).not.toContain(plain);
+    expect(String(caught)).not.toContain(encoded);
+  });
+});
+
+describe("E04-A: direct write boundaries", () => {
+  test("omitted DSN fails closed on missing target instead of defaulting to QA", () => {
+    vi.stubEnv("MIGRATION_TEST_DATABASE_URL", undefined);
+    expect(() => insertDomainEvent("fixture", "fixture", "fixture")).toThrow(/not set/);
+    expect(() => updateDomainEventStatus(1, "published")).toThrow(/not set/);
+    expect(() => deleteDomainEvent(1)).toThrow(/not set/);
+  });
+
+  test("missing and invalid tokens are rejected at the write boundary", () => {
+    configure();
+    vi.stubEnv("CALITRANS_DESTRUCTIVE_TEST_TOKEN", undefined);
+    expect(() => deleteDomainEvent(1)).toThrow(/token is missing/);
+    vi.stubEnv("CALITRANS_DESTRUCTIVE_TEST_TOKEN", "b".repeat(32));
+    expect(() => updateDomainEventStatus(1, "published")).toThrow(/run-specific disposable database name and token/);
+  });
+
+  test("persistent-shaped destination is rejected before any connection", () => {
+    configure(baseDsn.replace(":1/", ":5433/"), "127.0.0.1:5433/" + database);
+    expect(() => requireDestructiveTestTarget()).toThrow(/persistent operational QA/);
+    expect(() => insertDomainEvent("fixture", "fixture", "fixture")).toThrow(/persistent operational QA/);
+  });
+});
+
+describe("E03-A: effective routing and service identity", () => {
+  test.each(["host", "hostaddr", "port", "dbname", "service"])("rejects DSN routing override %s", (parameter) => {
+    const dsn = baseDsn + "?" + parameter + "=synthetic";
+    configure(dsn);
+    expect(() => verifyEffectiveDatabaseIdentity(dsn, dsn)).toThrow(/connection parameter/);
+  });
+  test("rejects routing environment and mixed DSNs before connecting", () => {
+    configure();
+    expect(() => verifyEffectiveDatabaseIdentity(baseDsn, baseDsn + "_wrong")).toThrow(/DSNs disagree/);
+    vi.stubEnv("PGHOSTADDR", "127.0.0.2");
+    expect(() => requireDestructiveTestTarget()).toThrow(/libpq connection-routing/);
+  });
+
+  test("FastAPI binding rejects an unrelated row and accepts the exact seeded ID and marker", async () => {
+    const expected = { id: 51, source_subject: "SYNTHETIC-CALITRANS-QA::fixture New inbound order" };
+    let row = { ...expected, id: 52 };
+    await withHttp((req, res) => {
+      const p = new URL(req.url ?? "/", "http://test.invalid").pathname;
+      res.writeHead(p === "/api/v1/me" ? 401 : 200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(p === "/api/v1/auth/login" ? { token: "synthetic" } : { items: [row] }));
+    }, async (origin) => {
+      const marker = "SYNTHETIC-CALITRANS-QA::fixture";
+      await expect(verifyFastApiDatabaseBinding(origin, expected, marker)).rejects.toThrow(/ID and marker/);
+      row = { ...expected, source_subject: "wrong" };
+      await expect(verifyFastApiDatabaseBinding(origin, expected, marker)).rejects.toThrow(/ID and marker/);
+      row = expected;
+      await expect(verifyFastApiDatabaseBinding(origin, expected, marker)).resolves.toBeUndefined();
+    });
+  });
+
+  test("an unrelated loopback responder receives no Supabase credentials", async () => {
+    let requests = 0;
+    await withHttp((_req, res) => { requests++; res.end("not a project"); }, async (origin) => {
+      vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", origin.origin);
+      vi.stubEnv("CALITRANS_E2E_SUPABASE_ORIGIN", origin.origin);
+      vi.stubEnv("CALITRANS_E2E_SUPABASE_CERT_SHA256", "A".repeat(64));
+      vi.stubEnv("CALITRANS_E2E_SUPABASE_SERVICE_ROLE_KEY", "fake-service-role");
+      await expect(verifySupabaseTargetIdentity(1, "fixture")).rejects.toThrow(/authorized loopback/);
+      expect(requests).toBe(0);
+    });
   });
 });
 
 describe("E03-B: strict certification configuration", () => {
-  test("the mocked config runs with zero retries unconditionally (no CI-only exception)", async () => {
-    const mockedConfig = (await import("../playwright.config")).default;
-    expect(mockedConfig.retries).toBe(0);
-  });
-
-  test("the live config runs with zero retries unconditionally", async () => {
-    const liveConfig = (await import("../playwright.live.config")).default;
-    expect(liveConfig.retries).toBe(0);
-  });
-
-  test("the mocked config's webServer refuses to reuse an existing server under CALITRANS_E2E_MOCKED_CERTIFY", async () => {
-    const path = await import("node:path");
-    const source = await (await import("node:fs/promises")).readFile(
-      path.join(process.cwd(), "playwright.config.ts"),
-      "utf-8",
-    );
-    expect(source).toMatch(/reuseExistingServer:\s*!process\.env\.CI\s*&&\s*!process\.env\.CALITRANS_E2E_MOCKED_CERTIFY/);
-  });
-
-  test("the live config's webServer refuses to reuse an existing server under CALITRANS_E2E_LIVE_CERTIFY", async () => {
-    const path = await import("node:path");
-    const source = await (await import("node:fs/promises")).readFile(
-      path.join(process.cwd(), "playwright.live.config.ts"),
-      "utf-8",
-    );
-    expect(source).toMatch(/reuseExistingServer:\s*!process\.env\.CALITRANS_E2E_LIVE_CERTIFY/);
+  test("both configs resolve to zero retries and no reuse during certification", async () => {
+    vi.stubEnv("CALITRANS_E2E_MOCKED_CERTIFY", "1");
+    const configs = [(await import("../playwright.config")).default, (await import("../playwright.live.config")).default];
+    for (const config of configs) {
+      expect(config.retries).toBe(0);
+      expect(config.webServer).toMatchObject({ reuseExistingServer: false });
+    }
   });
 });

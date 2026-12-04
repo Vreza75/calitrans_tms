@@ -399,7 +399,8 @@ def require_disposable_qa_target(database_url: str) -> str:
     return database_identity(database_url)
 
 
-def require_destructive_test_target(database_url: str) -> str:
+@contextmanager
+def verified_destructive_test_connection(database_url: str) -> Iterator[Connection]:
     """Validate a separately provisioned, run-specific destructive test DB.
 
     Persistent QA cannot satisfy the random-name and pre-provisioned marker
@@ -407,7 +408,7 @@ def require_destructive_test_target(database_url: str) -> str:
     """
     import hmac
 
-    identity = require_disposable_qa_target(database_url)
+    require_disposable_qa_target(database_url)
     url = make_url(database_url)
     if url.port == 5433:
         raise RuntimeError("The persistent operational QA endpoint is reserved; refusing destructive tests.")
@@ -417,15 +418,31 @@ def require_destructive_test_target(database_url: str) -> str:
     if not match or not hmac.compare_digest(token, match.group(1)):
         raise RuntimeError("Destructive tests require a run-specific disposable database name and token.")
     try:
-        with get_engine(database_url).connect() as conn:
+        connection = get_engine(database_url).connect()
+    except Exception:
+        raise RuntimeError("Disposable database marker could not be verified; refusing destructive tests.") from None
+    with connection as conn:
+        try:
             actual_name, marker = conn.execute(text(
                 "select current_database(), token from calitrans_test_guard.identity where singleton"
             )).one()
-    except Exception:
-        raise RuntimeError("Disposable database marker could not be verified; refusing destructive tests.") from None
-    if actual_name != database or not isinstance(marker, str) or not hmac.compare_digest(marker, token):
-        raise RuntimeError("Disposable database identity or marker mismatch; refusing destructive tests.")
-    return identity
+        except Exception:
+            raise RuntimeError("Disposable database marker could not be verified; refusing destructive tests.") from None
+        if actual_name != database or not isinstance(marker, str) or not hmac.compare_digest(marker, token):
+            raise RuntimeError("Disposable database identity or marker mismatch; refusing destructive tests.")
+        yield conn
+
+
+@contextmanager
+def verified_destructive_test_transaction(database_url: str) -> Iterator[Connection]:
+    with verified_destructive_test_connection(database_url) as conn:
+        yield conn
+        conn.commit()
+
+
+def require_destructive_test_target(database_url: str) -> str:
+    with verified_destructive_test_connection(database_url):
+        return database_identity(database_url)
 
 
 def _engine_cache_key(database_url: str, validated_qa_host: str | None) -> tuple[str, str]:

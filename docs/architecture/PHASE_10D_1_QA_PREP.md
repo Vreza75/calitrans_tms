@@ -1038,3 +1038,29 @@ Independent verdict recorded per instruction before touching anything: **10D-5D 
 **Explicitly not done:** 10D-6; any live-database/FastAPI/Supabase/production access (every verification above was exercised only against rejection paths — unreachable addresses, deliberately-wrong values, a disposable local dummy server created and destroyed within the test run); regulatory activation; PR #19 changes; push or merge — local commit only.
 
 **Disposition. PASS** for E03-A, E03-B, E04-A, E04-B. 10D-5D PASS (independent, recorded, not re-verified by this entry). E01/E02 remain PASS, untouched. `TECH_DEBT.md` #14–#16 remain closed. 10D-6/production/regulatory remain untouched.
+
+## Phase 10D-5E bounded remediation after independent HOLD at 970d9cb
+
+Baseline: `970d9cb2124b59274eee365fc651d6a73c0d99e5`. Independent 10D-5E and full 10D-5 acceptance are HOLD. 10D-5D, E01/E02, D01-D07 and TECH_DEBT #14-#16 retain closure.
+
+- E03-A (P1): synthetic HTTP responders passed with an unrelated FastAPI row and non-PostgREST body. The latter received a synthetic service-role credential before authentication of the destination. The preflight also required a persistent QA identity, excluding a verified disposable database. Require consistent effective routing, exact seeded identity and marker, and project-authenticated transport before privileged requests.
+- E04-A (P1): guarded disposable insert/update/delete worked, but the same operations worked after dropping the verification token and omitting the DSNs. A synthetic subprocess interception showed the persistent-shaped fallback without connecting. Enforce disposable verification on the connection used for each applicable write.
+- E03-B (P2): the no-retry/no-reuse certification settings passed. The Ubuntu frontend job has no Python environment for the new Vitest tests. A missing-interpreter negative control reproduced ENOENT. One test assumes the persistent QA address will not answer. Provision interpreter and dependencies, and remove that assumption.
+- E04-B (P2): sample-data subprocess argv contained the synthetic credential, and a standalone synthetic password survived subprocess error sanitization. Supply explicit secret input outside argv, with no ambient DATABASE_URL fallback, while retaining CLI safety checks.
+
+Scope: these four findings only. Permitted execution uses synthetic negative controls and verified, run-specific disposable infrastructure. No persistent QA, production, 10D-6, regulatory activation, PR #19 changes, push or merge.
+
+
+### Implementation and local verification
+
+- **E03-A:** One canonical disposable DSN feeds the Python routing and marker guard. Conflicting overrides and libpq routing controls fail before connecting. FastAPI search must return the exact seeded ID and full subject, including a random suffix withheld from the query. Supabase preflight and publisher require the authorized HTTPS loopback origin, certificate pin and explicit key. The preflight matches the event ID, dataset and synthetic marker.
+- **E04-A:** Each direct write uses the SQLAlchemy connection that checked the marker. The sample-data CLI also verifies inside each disposable write transaction. Negative controls invoked insert, update and delete with omitted configuration, missing/wrong token and a persistent-shaped target.
+- **E03-B:** The PR frontend job installs Python 3.11 and hash-locked dependencies. Local CI-mode Vitest used an interpreter resolved from PATH and passed 274 tests in 26 files. The PR workflow parses and the strict mocked command passed 54/54 with a fresh server, four workers and zero retries. Live discovery found 21 tests in four specs.
+- **E04-B:** The actual seed command was intercepted with a synthetic DSN. It used stdin, the secret was absent from argv, and standalone raw and percent-encoded passwords in the forced diagnostic were redacted. A real subprocess covered embedded forms and backend CLI tests covered explicit stdin and refusal to use ambient DATABASE_URL.
+
+TypeScript and ESLint passed. The targeted database guard, sample-data and publisher regression passed 138 tests. The full hash-locked dependency install succeeded in a clean Linux Python 3.11 container and imported pandas, SQLAlchemy and psycopg2. The complete lock includes Linux-only uvloop, so the separate Windows 3.11 safety run used the relevant hash-locked dependency subset. The first cold run exceeded the 15-second safety-test budget while loading Python dependencies. With a 60-second per-test budget the rerun passed all 13 controls. The hosted PR job was not dispatched. No live browser certification or 10D-6 was run.
+
+
+A new PostgreSQL 17 Docker instance bound only to loopback had a dedicated volume. The harness verified it was empty before installing the guard marker and running migrations. Real FastAPI authenticated the synthetic dispatcher and found the exact seeded ID and nonce-bearing subject. The synthetic HTTPS gateway looked up the event in that same database. A wrong TLS pin resulted in zero HTTP requests, and an authenticated gateway response with an unrelated row was rejected. On the permitted path, fixtures inserted, updated, read and deleted disposable rows. The real worker published an event through the pinned HTTPS transport, and PostgreSQL recorded it as published. The harness removed its Docker instance and volume. Supabase was represented by a synthetic TLS/PostgREST and broadcast responder.
+
+**Local remediation PASS** for E03-A/B and E04-A/B. Independent 10D-5E and full 10D-5 engineering acceptance remain pending. The prior 10D-5D, E01/E02, D01-D07 and TECH_DEBT #14-#16 closures stand.

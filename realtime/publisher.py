@@ -66,9 +66,10 @@ class SupabaseBroadcastPublisher:
     _BROADCAST_PATH = "/realtime/v1/api/broadcast"
     _TIMEOUT_SECONDS = 10
 
-    def __init__(self, *, base_url: str, service_role_key: str):
+    def __init__(self, *, base_url: str, service_role_key: str, post=None):
         self._base_url = base_url.rstrip("/")
         self._service_role_key = service_role_key
+        self._post = post
 
     def broadcast(self, *, channel: str, event_type: str, payload: dict[str, Any]) -> tuple[bool, str]:
         import requests
@@ -85,11 +86,11 @@ class SupabaseBroadcastPublisher:
             "Content-Type": "application/json",
         }
         try:
-            response = requests.post(url, json=body, headers=headers, timeout=self._TIMEOUT_SECONDS)
+            response = (self._post or requests.post)(url, json=body, headers=headers, timeout=self._TIMEOUT_SECONDS)
         except requests.RequestException as exc:
             return False, f"Supabase broadcast request failed: {exc}"
 
-        if response.status_code >= 400:
+        if response.status_code >= 400 or (self._post and response.status_code >= 300):
             return False, f"Supabase broadcast failed: HTTP {response.status_code}"
         return True, ""
 

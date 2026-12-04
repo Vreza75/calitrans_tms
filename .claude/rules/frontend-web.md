@@ -78,3 +78,10 @@ cross-origin-PATCH), generalized here and in `DEFINITION_OF_DONE.md`'s
   `webServer` runs `next build && next start`, and `workers` is a fixed
   number — carry this forward in any new Playwright config rather than
   reintroducing `next dev` for speed of local iteration.
+
+
+### Disposable browser safety
+
+- Route live certification fixtures through one explicit disposable DSN. Use Python's destructive-target guard on the connection that performs each direct write. Require the run token and database marker even when callers omit the DSN argument.
+- Verify FastAPI with the exact seeded record and marker. Authenticate the authorized Supabase loopback gateway's project-specific TLS pin before sending the service-role credential, then verify the exact seeded event.
+- Pass sample-data DSNs on stdin and redact raw, encoded and embedded credentials from subprocess diagnostics. Provision Python and its dependencies explicitly for frontend CI safety tests. Run the strict mocked PR suite with zero retries and a fresh server.

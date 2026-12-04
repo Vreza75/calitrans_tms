@@ -109,7 +109,19 @@ jobs:
       - name: ESLint
         run: npm run lint
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements-dev.lock.txt
+
+      - name: Install Python dependencies for Vitest safety controls
+        working-directory: .
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+
       - name: Vitest
+        env:
+          CALITRANS_E2E_PYTHON_EXE: python
         run: npx vitest run
 
   e2e-mocked:
@@ -139,7 +151,7 @@ jobs:
         # no live FastAPI/Postgres/Supabase anywhere in this job, by
         # design (see that config's and playwright.live.config.ts's own
         # comments for the mocked/live split this relies on).
-        run: npm run test:e2e:mocked
+        run: npm run test:e2e:mocked:certify
 
       - name: Upload Playwright report on failure
         if: failure()

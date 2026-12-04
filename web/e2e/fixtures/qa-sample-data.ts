@@ -1,48 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { expect } from "@playwright/test";
 
-import { PYTHON_EXE, QA_DATABASE_IDENTITY, QA_PSYCOPG2_DSN, QA_SQLALCHEMY_URL, REPO_ROOT } from "./live-env";
-import { PYTHON_DSN_ENV_VAR, runPythonSnippet, sanitizeForDiagnostics } from "./python-exec";
+import { disposableDsn } from "./live-env";
+import { runDisposableSnippet, runPython } from "./python-exec";
 
-// Shared helper for live acceptance specs (REAL backend, the real
-// persistent operational QA Postgres - see docs/SAMPLE_DATA_GUIDE.md and
-// docs/architecture/TESTING_MATRIX.md's port-5433 correction note; this
-// target is safety-gated, not disposable). Every dataset created through
-// this module is run-scoped: a fresh, globally-unique dataset id per call,
-// seeded via scripts/sample_data.py (never raw application code), so
-// concurrent/parallel/repeated test runs each get their own independent,
-// mutable rows and never collide with or mutate another run's data - that
-// is what makes additive, synthetic-tagged writes through this module
-// safe on persistent infrastructure. It is not a disposable target: no
-// helper here may be used for destructive/constraint-violation/
-// schema-recreation testing - those require a separately provisioned
-// disposable instance per TESTING_MATRIX.md.
-//
-// This file only shells out to the already-existing, already-safety-gated
-// scripts/sample_data.py CLI (dataset name allow-list, QA-only database
-// identity check, `SYNTHETIC-CALITRANS-QA::` marker) for seedDataset/
-// cleanupDataset, and to python -c snippets for direct reads/writes - see
-// each function's own comment for the specific database/row shape it
-// touches. It does not add any new write path and never touches
-// application/, api/, services/, or repositories/.
-//
-// Phase 10D-5E Codex-review E04-B remediation: every python -c snippet
-// below reads its DSN from an environment variable (via runPythonSnippet,
-// see ./python-exec.ts), never from sys.argv - a command-line argument is
-// visible in a process listing to any other process on the machine for
-// the subprocess's whole lifetime; an environment variable scoped to one
-// child process is not. Every thrown error is also sanitized before it
-// can propagate into a test failure report.
-
-const QA_ENV = {
-  CALITRANS_ALLOW_QA_DATA: "YES_I_UNDERSTAND_QA_DATA_ONLY",
-  CALITRANS_QA_DATABASE_IDENTITY: QA_DATABASE_IDENTITY,
-};
+// Live fixtures share the run-specific disposable target. The Python
+// guard checks the marker using the connection that executes each query.
 
 /** Matches scripts/sample_data.py's DATASET_RE: ^[a-z0-9][a-z0-9-]{2,39}$. */
 export function uniqueDataset(label: string): string {
@@ -54,38 +21,13 @@ export function marker(dataset: string): string {
   return `SYNTHETIC-CALITRANS-QA::${dataset}`;
 }
 
-// scripts/sample_data.py's own CLI contract requires --database-url as an
-// explicit flag (deliberately, so it never falls back to reading an
-// ambient DATABASE_URL-shaped env var the way the production app does -
-// see conftest.py's own doc comment on that exact production-leak risk).
-// That pre-existing, documented, approved interface is out of scope to
-// redesign here; this call still passes the DSN as an argument for that
-// reason alone. What this remediation DOES fix: the failure path. Without
-// this try/catch, a failed sample_data.py invocation's thrown error would
-// embed that same argv list (including the password) directly into
-// whatever captures it (CI log, Playwright trace) - sanitized the same
-// way runPythonSnippet's own failures are, so this is the one remaining
-// call site with a DSN in argv and it is still never exposed on failure.
 function runSampleData(command: "seed" | "cleanup", dataset: string): void {
-  try {
-    execFileSync(
-      PYTHON_EXE,
-      [
-        "scripts/sample_data.py",
-        command,
-        "--database-url",
-        QA_SQLALCHEMY_URL,
-        "--environment",
-        "test",
-        "--dataset",
-        dataset,
-      ],
-      { cwd: REPO_ROOT, env: { ...process.env, ...QA_ENV } },
-    );
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(sanitizeForDiagnostics(message));
-  }
+  const dsn = disposableDsn();
+  runPython(["-m", "scripts.sample_data", command, "--database-url-stdin", "--disposable-test",
+    "--environment", "test", "--dataset", dataset], dsn, {
+    input: dsn,
+    env: { CALITRANS_ALLOW_QA_DATA: "YES_I_UNDERSTAND_QA_DATA_ONLY" },
+  });
 }
 
 export function seedDataset(dataset: string): void {
@@ -111,16 +53,14 @@ export function setRequestType(dataset: string, requestType: string): void {
   const subject = `${marker(dataset)} New inbound order`;
   const snippet = [
     "import os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     "cur.execute('update order_intake set request_type = %s where source_subject = %s', (sys.argv[1], sys.argv[2]))",
     "assert cur.rowcount == 1, f'expected exactly 1 row, updated {cur.rowcount}'",
-    "conn.commit()",
+    "checked.commit()",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [requestType, subject]);
+  runDisposableSnippet(snippet, undefined, [requestType, subject]);
 }
 
 // Seeds one real, run-scoped attachment onto seedDataset()'s own order_intake
@@ -149,8 +89,7 @@ export function seedAttachmentFixture(
   ]);
   const snippet = [
     "import json, os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     "cur.execute('select parsed_data from order_intake where source_subject = %s', (sys.argv[1],))",
     "row = cur.fetchone()",
@@ -159,11 +98,10 @@ export function seedAttachmentFixture(
     "parsed['_operations_attachments'] = json.loads(sys.argv[2])",
     "cur.execute('update order_intake set parsed_data = %s::jsonb where source_subject = %s', (json.dumps(parsed), sys.argv[1]))",
     "assert cur.rowcount == 1, f'expected exactly 1 row, updated {cur.rowcount}'",
-    "conn.commit()",
+    "checked.commit()",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [subject, attachmentJson]);
+  runDisposableSnippet(snippet, undefined, [subject, attachmentJson]);
 
   return filePath;
 }
@@ -196,16 +134,14 @@ export function cleanupAttachmentFixture(filePath: string): void {
 export function loadBookingNumber(loadId: number): string | null {
   const snippet = [
     "import os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     "cur.execute('select booking_number from loads where id = %s', (sys.argv[1],))",
     "row = cur.fetchone()",
     "print(row[0] if row and row[0] is not None else '')",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  const output = runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [String(loadId)]).trim();
+  const output = runDisposableSnippet(snippet, undefined, [String(loadId)]).trim();
   return output === "" ? null : output;
 }
 
@@ -232,15 +168,13 @@ export function cleanupCreatedLoad(loadId: number, dataset: string): void {
   }
   const snippet = [
     "import os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     "cur.execute('delete from loads where id = %s', (sys.argv[1],))",
-    "conn.commit()",
+    "checked.commit()",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [String(loadId)]);
+  runDisposableSnippet(snippet, undefined, [String(loadId)]);
 }
 
 export function loadExists(loadId: number): boolean {
@@ -262,8 +196,7 @@ export function loadExists(loadId: number): boolean {
 export function latestDomainEventId(aggregateType: string, aggregateId: string, eventType: string): number {
   const snippet = [
     "import os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     "cur.execute(",
     "    'select id from domain_events where aggregate_type = %s and aggregate_id = %s and event_type = %s "
@@ -274,9 +207,8 @@ export function latestDomainEventId(aggregateType: string, aggregateId: string, 
     "assert row is not None, f'no domain_events row for {sys.argv[1:]}'",
     "print(row[0])",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  const output = runPythonSnippet(snippet, QA_PSYCOPG2_DSN, [aggregateType, aggregateId, eventType]).trim();
+  const output = runDisposableSnippet(snippet, undefined, [aggregateType, aggregateId, eventType]).trim();
   return parseInt(output, 10);
 }
 
@@ -306,18 +238,16 @@ export function latestDomainEventId(aggregateType: string, aggregateId: string, 
 // commands' own target) - pass `dsn` to scope against a different target
 // instead (used by the direct-fixture tests below, against their own
 // run-specific disposable instance).
-export function findCommandDomainEventIds(aggregateType: string, aggregateId: string, dsn: string = QA_PSYCOPG2_DSN): number[] {
+export function findCommandDomainEventIds(aggregateType: string, aggregateId: string, dsn?: string): number[] {
   const snippet = [
     "import os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     "cur.execute('select id from domain_events where aggregate_type = %s and aggregate_id = %s', (sys.argv[1], sys.argv[2]))",
     "print(','.join(str(row[0]) for row in cur.fetchall()))",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  const output = runPythonSnippet(snippet, dsn, [aggregateType, aggregateId]).trim();
+  const output = runDisposableSnippet(snippet, dsn, [aggregateType, aggregateId]).trim();
   return output === "" ? [] : output.split(",").map((value) => parseInt(value, 10));
 }
 
@@ -326,7 +256,7 @@ export function findCommandDomainEventIds(aggregateType: string, aggregateId: st
 // that's still safe, not broad). Returns the ids actually deleted, so
 // callers can assert on the count/ids instead of just trusting this
 // function silently did the right thing.
-export function cleanupCommandDomainEvents(aggregateType: string, aggregateId: string, dsn: string = QA_PSYCOPG2_DSN): number[] {
+export function cleanupCommandDomainEvents(aggregateType: string, aggregateId: string, dsn?: string): number[] {
   const ids = findCommandDomainEventIds(aggregateType, aggregateId, dsn);
   for (const id of ids) {
     deleteDomainEvent(id, dsn);
@@ -348,21 +278,19 @@ export function cleanupCommandDomainEvents(aggregateType: string, aggregateId: s
 // once and trust the result.
 export function domainEventStatus(
   id: number,
-  dsn: string = QA_PSYCOPG2_DSN,
+  dsn?: string,
 ): { status: string; publishedAt: string | null; claimedAt: string | null } {
   const snippet = [
     "import os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     "cur.execute('select status, published_at, claimed_at from domain_events where id = %s', (sys.argv[1],))",
     "row = cur.fetchone()",
     "assert row is not None, f'no domain_events row with id={sys.argv[1]}'",
     "print(f'{row[0]}|{row[1]}|{row[2]}')",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  const output = runPythonSnippet(snippet, dsn, [String(id)]).trim();
+  const output = runDisposableSnippet(snippet, dsn, [String(id)]).trim();
   const [status, publishedAt, claimedAt] = output.split("|");
   return {
     status,
@@ -390,7 +318,7 @@ export async function waitForDomainEventPublished(
 ): Promise<void> {
   const timeoutMs = options.timeoutMs ?? 20_000;
   const intervals = options.intervals ?? [250, 500, 1_000, 2_000];
-  const dsn = options.dsn ?? QA_PSYCOPG2_DSN;
+  const dsn = options.dsn;
   await expect
     .poll(
       () => {
@@ -430,33 +358,9 @@ export async function waitForDomainEventPublished(
 // guard (conftest.py::pytest_configure) - reused here rather than
 // inventing a JS-specific synonym.
 export function requireDestructiveTestTarget(): string {
-  const url = process.env.MIGRATION_TEST_DATABASE_URL;
-  if (!url) {
-    throw new Error(
-      "MIGRATION_TEST_DATABASE_URL is not set. The direct domain_events insert/update/delete " +
-        "tests (inbox-realtime.spec.ts's 'domain event polling'/'command-event cleanup' tests) " +
-        "require a run-specific, separately provisioned disposable Postgres instance - see " +
-        "db_client.py::require_destructive_test_target and tests/test_destructive_database_guard.py. " +
-        "The persistent operational QA Postgres is never an acceptable target for these tests.",
-    );
-  }
-  const identity = process.env.CALITRANS_QA_DATABASE_IDENTITY ?? "";
-  const snippet = [
-    "import os, sys",
-    "import db_client",
-    `print(db_client.require_destructive_test_target(os.environ["${PYTHON_DSN_ENV_VAR}"]))`,
-  ].join("\n");
-  // require_destructive_test_target() itself requires CALITRANS_ALLOW_QA_DATA
-  // and CALITRANS_QA_DATABASE_IDENTITY to already be set to an exact match
-  // for the *disposable* target's own identity - the operator must declare
-  // that identity explicitly (same positive-acknowledgement convention as
-  // every other QA-Postgres-identity check in this codebase), not have it
-  // silently inferred from the URL.
-  runPythonSnippet(snippet, url, [], {
-    CALITRANS_ALLOW_QA_DATA: "YES_I_UNDERSTAND_QA_DATA_ONLY",
-    CALITRANS_QA_DATABASE_IDENTITY: identity,
-  });
-  return url;
+  const dsn = disposableDsn();
+  runDisposableSnippet("pass", dsn);
+  return dsn;
 }
 
 export function insertDomainEvent(
@@ -464,12 +368,11 @@ export function insertDomainEvent(
   aggregateType: string,
   aggregateId: string,
   status: "pending" | "processing" = "pending",
-  dsn: string = QA_PSYCOPG2_DSN,
+  dsn?: string,
 ): number {
   const snippet = [
     "import os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     "cur.execute(",
     "    'insert into domain_events (event_type, aggregate_type, aggregate_id, payload, idempotency_key, status, available_at) "
@@ -477,19 +380,18 @@ export function insertDomainEvent(
     "    (sys.argv[1], sys.argv[2], sys.argv[3], '{}', sys.argv[3], sys.argv[4]),",
     ")",
     "row = cur.fetchone()",
-    "conn.commit()",
+    "checked.commit()",
     "print(row[0])",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  const output = runPythonSnippet(snippet, dsn, [eventType, aggregateType, aggregateId, status]).trim();
+  const output = runDisposableSnippet(snippet, dsn, [eventType, aggregateType, aggregateId, status]).trim();
   return parseInt(output, 10);
 }
 
 export function updateDomainEventStatus(
   id: number,
   status: "pending" | "processing" | "published" | "failed",
-  dsn: string = QA_PSYCOPG2_DSN,
+  dsn?: string,
 ): void {
   const sql =
     status === "published"
@@ -497,30 +399,26 @@ export function updateDomainEventStatus(
       : "update domain_events set status = %s where id = %s";
   const snippet = [
     "import os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     `cur.execute('${sql}', (sys.argv[1], sys.argv[2]))`,
     "assert cur.rowcount == 1, f'expected exactly 1 row, updated {cur.rowcount}'",
-    "conn.commit()",
+    "checked.commit()",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  runPythonSnippet(snippet, dsn, [status, String(id)]);
+  runDisposableSnippet(snippet, dsn, [status, String(id)]);
 }
 
-export function deleteDomainEvent(id: number, dsn: string = QA_PSYCOPG2_DSN): void {
+export function deleteDomainEvent(id: number, dsn?: string): void {
   const snippet = [
     "import os, sys",
-    "import psycopg2",
-    `conn = psycopg2.connect(os.environ["${PYTHON_DSN_ENV_VAR}"])`,
+    "conn = checked.connection",
     "cur = conn.cursor()",
     "cur.execute('delete from domain_events where id = %s', (sys.argv[1],))",
-    "conn.commit()",
+    "checked.commit()",
     "cur.close()",
-    "conn.close()",
   ].join("\n");
-  runPythonSnippet(snippet, dsn, [String(id)]);
+  runDisposableSnippet(snippet, dsn, [String(id)]);
 }
 
 export function cleanupDatasets(datasets: string[]): void {

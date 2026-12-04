@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 
 import { expect, gotoAuthenticated, test } from "./fixtures/auth";
 import {
@@ -16,13 +15,12 @@ import {
   updateDomainEventStatus,
   waitForDomainEventPublished,
 } from "./fixtures/qa-sample-data";
-import { PYTHON_EXE, QA_SQLALCHEMY_URL, REPO_ROOT, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_URL } from "./fixtures/live-env";
+import { API_BASE_URL, disposableDsn } from "./fixtures/live-env";
+import { supabaseTarget } from "./fixtures/live-targets";
+import { runPython } from "./fixtures/python-exec";
 
-// REAL local Supabase Realtime stack (remapped ports 64320-64329, avoiding
-// the pre-existing unrelated victor-ai-os project's default-port instance -
-// never touched), REAL FastAPI (REALTIME_ENABLED=true), the real
-// persistent operational QA Postgres (safety-gated, not disposable -
-// see docs/architecture/TESTING_MATRIX.md's port-5433 correction note).
+// Real Supabase Realtime through the authorized HTTPS loopback gateway,
+// real FastAPI (REALTIME_ENABLED=true), and verified disposable PostgreSQL.
 // No mocking. Proves items 8 (worker-to-UI) and 9 (cross-window)
 // via the actual production chain: application/work_items/commands.py's
 // close_work_item() persists a pending domain_events row in the same
@@ -80,34 +78,19 @@ async function findMarkerWorkItemId(page: import("@playwright/test").Page, datas
 // claim attempt against their own controlled fixture rows to confirm
 // those rows are actually immune to it (see insertDomainEvent's
 // available_at doc comment in qa-sample-data.ts).
-// databaseUrl defaults to the persistent operational QA Postgres (the
-// real scheduled-worker target) - the three tests below that need to run
-// this against their own run-specific disposable instance instead (to
-// prove isolation against *their* fixture row, not the persistent
-// queue's) pass requireDestructiveTestTarget()'s own validated DSN
-// explicitly.
-function runRealtimePublisher(databaseUrl: string = QA_SQLALCHEMY_URL): string {
-  // PYTHON_EXE/REPO_ROOT/SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY imported
-  // from ./fixtures/live-env - the single source of truth for these
-  // settings (Phase 10D-5E Codex-review E04 remediation; previously
-  // hardcoded separately here, in qa-sample-data.ts, and in
-  // live-global-setup.ts, including a machine-specific absolute
-  // interpreter path). DATABASE_URL is already passed via the
-  // subprocess's environment, not argv - no E04-B change needed here.
-  return execFileSync(
-    PYTHON_EXE,
-    ["scripts/process_realtime_events.py", "process"],
-    {
-      cwd: REPO_ROOT,
-      env: {
-        ...process.env,
-        DATABASE_URL: databaseUrl,
-        REALTIME_ENABLED: "true",
-        SUPABASE_URL: SUPABASE_URL,
-        SUPABASE_SERVICE_ROLE_KEY: SUPABASE_SERVICE_ROLE_KEY,
-      },
+function runRealtimePublisher(explicit?: string): string {
+  const dsn = disposableDsn(explicit);
+  const project = supabaseTarget();
+  return runPython(["-m", "web.e2e.fixtures.live_publisher", "process"], dsn, {
+    env: {
+      CALITRANS_ALLOW_QA_DATA: "YES_I_UNDERSTAND_QA_DATA_ONLY",
+      CALITRANS_E2E_PUBLISH_ORIGIN: project.url.origin,
+      CALITRANS_E2E_PUBLISH_CERT: project.fingerprint,
+      CALITRANS_E2E_PUBLISH_KEY: project.key,
+      CALITRANS_E2E_PUBLISH_CA_FILE: project.caFile,
     },
-  ).toString();
+    secrets: [project.key],
+  });
 }
 
 test("worker-to-UI and cross-window realtime: both windows update without a manual refresh", async ({ browser, dispatcherSession }) => {
@@ -152,7 +135,7 @@ test("worker-to-UI and cross-window realtime: both windows update without a manu
     // as a direct authenticated request instead of a UI click-through, so
     // window A's own page never leaves the list it's being checked against.
     const token = await pageA.evaluate(() => sessionStorage.getItem("calitrans_web_session_token"));
-    const closeRes = await pageA.request.post(`http://localhost:8000/api/v1/work-items/${workItemId}/close`, {
+    const closeRes = await pageA.request.post(`${API_BASE_URL}/api/v1/work-items/${workItemId}/close`, {
       headers: { Authorization: `Bearer ${token}` },
       data: { reason: "" },
     });
@@ -230,7 +213,7 @@ test("worker-to-UI and cross-window realtime: both windows update without a manu
 // Phase 10D-5E Codex-review E04-A remediation: these seven tests perform
 // raw domain_events insert/update/delete - unlike the main worker-to-UI
 // test above (which only ever reads events a real application command
-// already wrote on the persistent target), these create and mutate rows
+// already wrote on the disposable target), these create and mutate rows
 // themselves. requireDestructiveTestTarget() (qa-sample-data.ts) resolves
 // and validates a run-specific disposable Postgres instance for exactly
 // that - reusing db_client.py's existing require_destructive_test_target(),
