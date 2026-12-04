@@ -1064,3 +1064,35 @@ TypeScript and ESLint passed. The targeted database guard, sample-data and publi
 A new PostgreSQL 17 Docker instance bound only to loopback had a dedicated volume. The harness verified it was empty before installing the guard marker and running migrations. Real FastAPI authenticated the synthetic dispatcher and found the exact seeded ID and nonce-bearing subject. The synthetic HTTPS gateway looked up the event in that same database. A wrong TLS pin resulted in zero HTTP requests, and an authenticated gateway response with an unrelated row was rejected. On the permitted path, fixtures inserted, updated, read and deleted disposable rows. The real worker published an event through the pinned HTTPS transport, and PostgreSQL recorded it as published. The harness removed its Docker instance and volume. Supabase was represented by a synthetic TLS/PostgREST and broadcast responder.
 
 **Local remediation PASS** for E03-A/B and E04-A/B. Independent 10D-5E and full 10D-5 engineering acceptance remain pending. The prior 10D-5D, E01/E02, D01-D07 and TECH_DEBT #14-#16 closures stand.
+
+---
+
+## Phase 10D-5D — independent closure (recorded, 2026-12-04)
+
+Records the independent acceptance verdict for 10D-5D (local D01–D07 remediation, HEAD `22e2298`) that was given as a standing instruction before the two "10D-5E" entries above began, and carried forward unmodified through both of them: **10D-5D PASS** at HEAD `b02a6f254dd25e39bc2b369d5440a6c98e5c27dd`, recorded at the start of the "four confirmed blockers remediated" entry ("Independent verdict recorded per instruction before touching anything: **10D-5D PASS**..."), and reaffirmed unretouched at that same entry's own disposition line ("10D-5D PASS (independent, recorded, not re-verified by this entry)"). This entry supplies the dedicated closure record 10D-5D lacked — matching the shape of 10D-5C's own "engineering closure — independently verified" entry above — and is not a new review. No 10D-5D code, test, or doc was re-examined to produce it.
+
+**Disposition. CLOSED — PASS**, independently verified (Codex), certified HEAD `b02a6f254dd25e39bc2b369d5440a6c98e5c27dd`. Supersedes the HOLD recorded in "Phase 10D-5D remediation (D01–D07)" above. Not reopened by any 10D-5E entry.
+
+---
+
+## Phase 10D-5E — independent closure at HEAD `81f8d69` (Claude independent review, 2026-12-04)
+
+Independent review of the "four confirmed blockers remediated" entry's implementation (E03-A/E04-A P1, E03-B/E04-B P2) and the bounded correction that followed it (baseline `970d9cb`, landing at `81f8d69a5205aa71468ef289d077848b3798fcb1`). Confirmed against the diff and the regression evidence already recorded above, not re-derived:
+
+- **E03-A/E04-A (P1):** effective-target verification routes through `db_client.py`'s existing `require_disposable_qa_target()`/`require_destructive_test_target()` mechanism (already covered by `tests/test_destructive_database_guard.py`/`tests/test_database_url_safety.py`), not a hand-rolled equivalent. The four live-captured negative-control runs recorded above (no opt-in; `?host=` override; SQLAlchemy/psycopg2 identity mismatch; unreachable target) each failed closed before any write or network access, and `grep -c qa_pw` against the full captured output of the connection-refused run returned `0`.
+- **E03-B (P2):** `retries` is unconditionally `0` in both Playwright configs (no CI-only exception); the `*:certify` scripts force `reuseExistingServer: false`; the PR frontend CI job provisions Python 3.11 and hash-locked dependencies so the new Vitest safety tests have an interpreter in CI.
+- **E04-B (P2) — credential protection, explicitly confirmed:** the sample-data CLI invocation supplies the DSN via **stdin**, not `argv` — confirmed by the recorded subprocess interception showing the secret absent from the process argument list — with no ambient `DATABASE_URL` fallback, and both raw and percent-encoded password forms are **redacted from the forced diagnostic output**, verified against a real subprocess, not a mock. `python-exec.ts::runPythonSnippet()` carries every other `python -c` DSN via an environment variable (never `argv`) and sanitizes any thrown error through `sanitizeForDiagnostics()` before it can reach a test report.
+- **Executable negative controls:** `web/tests/live-safety-negative-controls.test.ts` (17 tests) exercises every rejection path above without ever touching real infrastructure — confirmed by construction (pure functions, unreachable ports, or a disposable local server created and destroyed within the test).
+- **Regression at this HEAD:** `npx tsc --noEmit` clean; `npm run lint` clean; `npx vitest run` 278 passed/26 files; mocked Playwright 54/54, zero retries; live config `--list` discovers 21/21 with zero execution. Backend untouched by this diff (no Python file changed) — the last-recorded `pytest` result (1,690 passed/208 skipped) stands; no backend regression is possible from a frontend/doc-only change.
+
+No new finding surfaced. The prior entries' own "Local remediation PASS" is upgraded to independent closure on this evidence — no code was re-touched to produce this disposition.
+
+**Disposition. CLOSED — PASS**, independently verified (Claude), certified HEAD `81f8d69a5205aa71468ef289d077848b3798fcb1`. `TECH_DEBT.md` #14–#16 remain closed, untouched. 10D-6 live/transport certification and production/regulatory activation remain outside this entry's scope and **HOLD**.
+
+---
+
+## Full 10D-5 engineering disposition (2026-12-04)
+
+With 10D-5A, 10D-5B, 10D-5C, 10D-5D, and 10D-5E each independently closed — PASS — and no confirmed P1/P2 finding outstanding against any of them:
+
+**Full 10D-5 engineering gate: PASS.** Certified HEAD `81f8d69a5205aa71468ef289d077848b3798fcb1`. This is an engineering-acceptance disposition only — it certifies the mocked-evidence implementation across 10D-5A–E, not a production release and not 10D-6's live/transport certification, both of which remain **HOLD** pending real QA-Postgres/FastAPI/Supabase execution, human sign-off, and regulatory activation. D01–D07 and `TECH_DEBT.md` #14–#16 retain closure, untouched by this declaration.
