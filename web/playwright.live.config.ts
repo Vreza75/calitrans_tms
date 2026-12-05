@@ -1,5 +1,15 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const port = process.env.CALITRANS_E2E_WEB_PORT ?? "3000";
+if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+  throw new Error("Invalid live certification frontend port.");
+}
+const browserSpki = process.env.CALITRANS_E2E_BROWSER_CERT_SPKI;
+if (browserSpki && !/^[A-Za-z0-9+/]{43}=$/.test(browserSpki)) {
+  throw new Error("Invalid certification certificate public-key pin.");
+}
+const origin = port === "3000" ? "http://localhost:3000" : `http://127.0.0.1:${port}`;
+
 // Live tests only. Global setup verifies a disposable database and the
 // configured service identities. Start a fresh frontend so its baked
 // API and Supabase settings come from the same configuration.
@@ -18,13 +28,16 @@ export default defineConfig({
   workers: 1,
   reporter: "list",
   use: {
-    baseURL: "http://localhost:3000",
+    baseURL: origin,
+    launchOptions: browserSpki ? {
+      args: [`--ignore-certificate-errors-spki-list=${browserSpki}`],
+    } : undefined,
     trace: "retain-on-failure",
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: {
-    command: "npm run dev",
-    url: "http://localhost:3000",
+    command: port === "3000" ? "npm run dev" : `npm run dev -- --hostname 127.0.0.1 --port ${port}`,
+    url: origin,
     reuseExistingServer: false,
     timeout: 60_000,
   },
