@@ -1,0 +1,2 @@
+drivers_id,driver_name,calitrans_driver_number,relationship_status,operational_availability,enrollment_started_at,enrollment_started_at_unknown,enrollment_ended_at,enrollment_ended_at_unknown,current_truck_identifier,duplicate_or_ambiguous_name,exception_notes,owner_verified
+,,,,,,,,,,,,FALSE

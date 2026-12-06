@@ -48,6 +48,21 @@ DB_TO_APP_COLUMNS = {value: key for key, value in SM_TO_DB_COLUMNS.items()}
 
 LOAD_INSERT_COLUMNS = list(SM_TO_DB_COLUMNS.values())
 
+# Only the canonical dispatch service supplies this internal capability when
+# writing a projection already validated under its transaction locks.
+_CANONICAL_DISPATCH_WRITE = object()
+
+
+def _reject_unguarded_dispatch_write(updates: dict[str, Any]) -> None:
+    from application.assignments.flags import owner_operator_features_enabled
+    if not owner_operator_features_enabled():
+        return
+    from application.exceptions import ValidationError
+    from services.dispatch_stages import SHARED_STAGES
+    if ({"driver_name", "truck_assigned"} & updates.keys()
+            or str(updates.get("status") or "").strip().casefold() in {stage.casefold() for stage in SHARED_STAGES}):
+        raise ValidationError("Dispatch assignment and operational status require the guarded workflow.")
+
 
 # Fields the Order Detail Editor is allowed to update.
 # This protects system columns like id, created_at, updated_at.
@@ -376,6 +391,60 @@ def _enforce_qa_database_safety(database_url: str) -> str | None:
     return effective_host
 
 
+def require_disposable_qa_target(database_url: str) -> str:
+    """Fail closed before opening a connection for destructive QA work."""
+    if os.environ.get(_QA_ALLOW_ENV_VAR) != _QA_ALLOW_VALUE:
+        raise RuntimeError(f"{_QA_ALLOW_ENV_VAR} must be explicitly acknowledged.")
+    _enforce_qa_database_safety(database_url)
+    return database_identity(database_url)
+
+
+@contextmanager
+def verified_destructive_test_connection(database_url: str) -> Iterator[Connection]:
+    """Validate a separately provisioned, run-specific destructive test DB.
+
+    Persistent QA cannot satisfy the random-name and pre-provisioned marker
+    requirements. All existing URL/routing checks run before connecting.
+    """
+    import hmac
+
+    require_disposable_qa_target(database_url)
+    url = make_url(database_url)
+    if url.port == 5433:
+        raise RuntimeError("The persistent operational QA endpoint is reserved; refusing destructive tests.")
+    database = (url.database or "").lower()
+    match = re.fullmatch(r"calitrans_disposable_([0-9a-f]{32})", database)
+    token = os.environ.get("CALITRANS_DESTRUCTIVE_TEST_TOKEN", "")
+    if not match or not hmac.compare_digest(token, match.group(1)):
+        raise RuntimeError("Destructive tests require a run-specific disposable database name and token.")
+    try:
+        connection = get_engine(database_url).connect()
+    except Exception:
+        raise RuntimeError("Disposable database marker could not be verified; refusing destructive tests.") from None
+    with connection as conn:
+        try:
+            actual_name, marker = conn.execute(text(
+                "select current_database(), token from calitrans_test_guard.identity where singleton"
+            )).one()
+        except Exception:
+            raise RuntimeError("Disposable database marker could not be verified; refusing destructive tests.") from None
+        if actual_name != database or not isinstance(marker, str) or not hmac.compare_digest(marker, token):
+            raise RuntimeError("Disposable database identity or marker mismatch; refusing destructive tests.")
+        yield conn
+
+
+@contextmanager
+def verified_destructive_test_transaction(database_url: str) -> Iterator[Connection]:
+    with verified_destructive_test_connection(database_url) as conn:
+        yield conn
+        conn.commit()
+
+
+def require_destructive_test_target(database_url: str) -> str:
+    with verified_destructive_test_connection(database_url):
+        return database_identity(database_url)
+
+
 def _engine_cache_key(database_url: str, validated_qa_host: str | None) -> tuple[str, str]:
     """The cache key must encode which connection *policy* an engine was
     built under, not just the URL string - a bare-URL key let an engine
@@ -670,6 +739,8 @@ class DispatchDatabaseClient:
         if not db_data.get("booking_number"):
             raise ValueError("Booking Number is required before creating a load.")
 
+        _reject_unguarded_dispatch_write({k: v for k, v in db_data.items() if v is not None})
+
         columns = [col for col, val in db_data.items() if val is not None]
         placeholders = [f":{col}" for col in columns]
         insert_params = {col: db_data[col] for col in columns}
@@ -748,6 +819,7 @@ class DispatchDatabaseClient:
         conn: Connection | None = None,
         created_by: str = "streamlit",
         expected_updated_at: Any = None,
+        _dispatch_write_token: object | None = None,
     ) -> None:
         """Update editable columns on one loads row.
 
@@ -803,6 +875,13 @@ class DispatchDatabaseClient:
         # audit row at all (see status_events, which historically only
         # recorded status transitions).
         assignment_columns_touched = [c for c in ("driver_name", "truck_assigned") if c in db_updates]
+        if assignment_columns_touched:
+            # Legacy callers can bypass application commands, so maintenance
+            # must also freeze their load-assignment projections.
+            from application.assignments.flags import assert_owner_operator_writable
+            assert_owner_operator_writable()
+        if _dispatch_write_token is not _CANONICAL_DISPATCH_WRITE:
+            _reject_unguarded_dispatch_write(db_updates)
         needs_current_row = bool(assignment_columns_touched) or "status" in db_updates
 
         current_row_sql = text("select status, driver_name, truck_assigned from loads where id = :id")

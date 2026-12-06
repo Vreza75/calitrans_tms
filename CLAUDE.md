@@ -191,6 +191,44 @@ python -m compileall app.py pages_app services ui_components repositories databa
 pytest -q
 python -m streamlit run app.py
 
+#Persistent Engineering Context
+
+Before implementing any approved phase or remediation, record its scope, finding IDs, acceptance criteria, baseline HEAD, and restrictions in the authoritative phase document (e.g. the relevant `docs/architecture/PHASE_*_QA_PREP.md` or equivalent). Conversation history is not the authoritative source of engineering requirements — it can be summarized or lost; the phase document cannot.
+
+#Session Handoff
+
+Maintain `docs/architecture/SESSION_HANDOFF.md` as a concise rolling document containing:
+
+Current branch and exact HEAD.
+Active phase and task.
+Authoritative documentation references.
+Completed and outstanding findings.
+Uncommitted changes.
+Latest test results and unresolved failures.
+Next executable action.
+Scope and safety restrictions.
+
+Update it after material milestones, before context compaction, when remaining context falls below 30%, and before ending an incomplete session.
+
+Replace obsolete information rather than accumulating transcripts — this is a current-state document, not a session log.
+
+#Session Resumption
+
+Read `SESSION_HANDOFF.md` and its referenced requirements first. Verify HEAD and working-tree status. Resume unfinished work without duplicating completed implementation. Reconcile discrepancies before editing. Never fabricate missing acceptance evidence.
+
+#Development Efficiency
+
+Load only relevant technology rules where configuration permits.
+Reference existing Markdown requirements instead of reproducing long prompts.
+Keep implementation and independent reviews bounded.
+Do not reopen certified architecture without demonstrated regression.
+Prefer concise, evidence-based reports.
+Context exhaustion does not waive acceptance requirements.
+
+#Verification
+
+Distinguish local implementation PASS, independent acceptance PASS, and production release approval — these are different claims and must not be conflated. Report first-attempt passes, retries, failures, skips, and limitations accurately. Never weaken assertions or bypass safety guards.
+
 #First Audit Response
 
 Before broad code changes, provide:

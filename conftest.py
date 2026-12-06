@@ -66,6 +66,7 @@ def _blocked_secret_lookup(name: str) -> str | None:
 
 
 def pytest_configure(config) -> None:
+    migration_test_url = os.environ.get("MIGRATION_TEST_DATABASE_URL")
     import config as _app_config  # noqa: F811 - first import may side-load .env into os.environ
     import dotenv
 
@@ -82,6 +83,10 @@ def pytest_configure(config) -> None:
     _app_config.get_streamlit_secret = _blocked_secret_lookup
     _app_config._read_local_streamlit_secret = _blocked_secret_lookup
     _app_config._read_local_env_secret = _blocked_secret_lookup
+
+    if migration_test_url:
+        import db_client
+        db_client.require_destructive_test_target(migration_test_url)
 
 
 def pytest_runtest_setup(item) -> None:

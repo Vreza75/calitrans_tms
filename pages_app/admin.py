@@ -102,6 +102,8 @@ def _upsert_carrier(row: dict) -> None:
 
 
 def _upsert_driver(row: dict) -> None:
+    from application.assignments.flags import assert_owner_operator_writable
+    assert_owner_operator_writable()
     # motive_password is deliberately not written here (Phase 1 backend-
     # boundary security cleanup): the column still exists on `drivers`
     # (dropping it is a separate, approved migration) but the app no

@@ -22,32 +22,6 @@ from application.auth.permissions import Permission, require_permission
 from application.dispatch.models import DispatchTransitionResult
 
 
-def update_dispatch_assignment(
-    *,
-    actor: AuthenticatedActor,
-    load_id: int,
-    updates: dict[str, Any],
-    expected_updated_at: Any = None,
-) -> None:
-    """Driver/Truck/Chassis-only update with no status change (the
-    operational Status tab's pre-transition assignment write).
-
-    `expected_updated_at` is optional - pass the load's `updated_at` as
-    displayed to the caller to reject this write with ConflictError if
-    someone else's write landed first (see
-    db_client.DispatchDatabaseClient.update_row_fields)."""
-    require_permission(actor, Permission.DISPATCH_TRANSITION)
-
-    if not updates:
-        return
-
-    from db_client import DispatchDatabaseClient
-
-    DispatchDatabaseClient().update_row_fields(
-        load_id, updates, created_by=actor.actor, expected_updated_at=expected_updated_at
-    )
-
-
 def apply_legacy_status_update(
     *,
     actor: AuthenticatedActor,
@@ -62,8 +36,29 @@ def apply_legacy_status_update(
     known-gaps note) - this command only adds the permission check in
     front of the existing behavior, unchanged otherwise.
 
-    `expected_updated_at` is optional - see update_dispatch_assignment."""
+    `expected_updated_at` is optional - pass the load's `updated_at` as
+    displayed to the caller to reject this write with ConflictError if
+    someone else's write landed first (see
+    db_client.DispatchDatabaseClient.update_row_fields). Phase 10D-4:
+    the driver/truck/chassis-only sibling of this function,
+    update_dispatch_assignment, is retired - its one Streamlit call site
+    (pages_app/dispatch_board.py's "Save Status Update" button) now goes
+    through application/loads/commands.py::transition_load, the one
+    remaining canonical write path (owner decision 2). This function's
+    own disposition (the legacy pre-dispatch tab) is intentionally not
+    changed in this pass - see plan Sec2.4c bullet 3: converging it onto
+    transition_load would, for the first time, subject pre-dispatch
+    status changes to validate_transition()'s rules with no override
+    path, a real behavior change this phase does not take on."""
     require_permission(actor, Permission.DISPATCH_TRANSITION)
+
+    from application.assignments.flags import owner_operator_features_enabled
+    from application.exceptions import ValidationError
+    if owner_operator_features_enabled() and any(
+        key.strip().lower().replace(" ", "_") in {"driver_name", "truck_assigned", "chassis", "status"}
+        for key in updates
+    ):
+        raise ValidationError("Legacy dispatch writes are disabled while owner-operator safeguards are enabled.")
 
     if not updates:
         return

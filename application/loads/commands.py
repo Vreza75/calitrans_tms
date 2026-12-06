@@ -68,10 +68,17 @@ def transition_load(
     note: str = "",
     driver: str | None = None,
     truck: str | None = None,
+    chassis: str | None = None,
     override: bool = False,
     override_reason: str = "",
     expected_driver: str | None = None,
     expected_truck: str | None = None,
+    expected_enrollment_id: int | None = None,
+    expected_enrollment_version: int | None = None,
+    driver_id: int | None = None,
+    planned_starts_at: str | None = None,
+    planned_ends_at: str | None = None,
+    appointment_at: str | None = None,
 ) -> TransitionResult:
     """Status transition + optional driver/truck assignment. The one
     canonical application command wrapping
@@ -119,7 +126,15 @@ def transition_load(
     api/schemas/loads.py::AssignDriverIn) to enable optimistic
     concurrency: apply_transition rejects the write with a conflict
     result (surfaced here as ConflictError/409) if someone else's
-    assignment write already landed on this load since."""
+    assignment write already landed on this load since.
+
+    Phase 10D-4: `driver_id` (with the required `planned_starts_at`/
+    `planned_ends_at` window - no default, Sec2.11 finding #8) attempts
+    application/assignments/commands.py::create_assignment inside
+    apply_transition's own transaction, gated behind
+    application.assignments.flags.owner_operator_features_enabled()
+    (default off - inert for every existing caller that never passes
+    driver_id). `chassis` is a plain passthrough, no safeguard logic."""
     require_permission(actor, Permission.DISPATCH_TRANSITION)
 
     if driver and driver.strip() and not (truck and truck.strip()):
@@ -133,18 +148,26 @@ def transition_load(
         note=note,
         driver=driver,
         truck=truck,
+        chassis=chassis,
         override=override,
         override_reason=override_reason,
         actor_display_name=actor.actor,
         expected_driver=expected_driver,
         expected_truck=expected_truck,
+        expected_enrollment_id=expected_enrollment_id,
+        expected_enrollment_version=expected_enrollment_version,
+        actor=actor if driver_id is not None else None,
+        driver_id=driver_id,
+        planned_starts_at=planned_starts_at,
+        planned_ends_at=planned_ends_at,
+        appointment_at=appointment_at,
     )
 
     if not result.get("ok"):
         reason = str(result.get("reason") or "")
         if "not found" in reason.lower():
             raise NotFoundError(reason)
-        raise ConflictError(reason)
+        raise ConflictError(reason, reason=result.get("conflict_reason"))
 
     return TransitionResult(
         ok=True,
@@ -325,6 +348,14 @@ def cancel_load(*, actor: AuthenticatedActor, load_id: int, note: str = "") -> L
     """Set a load's status to Cancelled, with an optional note."""
     require_permission(actor, Permission.LOAD_CANCEL)
 
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled():
+        from services.dispatch_transition_service import apply_transition
+        result = apply_transition(load_id, "Cancelled", note=note, actor_display_name=actor.actor)
+        if not result["ok"]:
+            raise ConflictError(result["reason"])
+        return LoadCommandResult(ok=True, load_id=load_id, status="Cancelled")
+
     updates: dict[str, Any] = {"Status": "Cancelled"}
     if note:
         updates["Dispatcher Notes"] = note
@@ -342,6 +373,13 @@ def update_load_fields(
     allowlist/validation boundary for which columns may be written; this
     command adds the permission check in front of it, nothing else."""
     require_permission(actor, Permission.LOAD_EDIT)
+
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled() and any(
+        key.strip().lower().replace(" ", "_") in {"driver_name", "truck_assigned", "chassis", "status"}
+        for key in updates
+    ):
+        raise ValidationError("Dispatch assignment and status fields require the guarded workflow.")
 
     if not updates:
         raise ValidationError("No fields supplied to update.")
@@ -394,6 +432,10 @@ def mark_load_ready_to_dispatch(
     db_client.DispatchDatabaseClient.update_row_fields)."""
     require_permission(actor, Permission.LOAD_READY_TO_DISPATCH)
     require_permission(actor, Permission.DRIVER_MESSAGE_SEND)
+
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled():
+        raise ValidationError("Use the guarded dispatch assignment workflow while owner-operator safeguards are enabled.")
 
     from services.driver_sms_service import format_phone_e164
 

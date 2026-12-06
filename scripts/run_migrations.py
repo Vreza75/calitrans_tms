@@ -54,6 +54,21 @@ DATABASE_DIR = REPO_ROOT / "database"
 #   domain_events_migration.sql              - independent, no FKs (Phase 9 durable realtime domain events)
 #   operations_ai_feedback_idempotency_migration.sql - ALTERs operations_ai_feedback
 #                                               (needs operations_email_workflow_migration.sql)
+#   owner_operator_identity_enrollment_migration.sql - FK -> drivers, app_users
+#                                               (Phase 10D-2; needs schema.sql and
+#                                               app_users_migration.sql only)
+#   owner_operator_compliance_migration.sql  - FK -> drivers, app_users; ALTERs
+#                                               driver_vehicle_history (needs
+#                                               owner_operator_identity_enrollment_migration.sql;
+#                                               Phase 10D-3)
+#   owner_operator_eligibility_configuration_migration.sql - independent
+#                                               reference singleton + trigger on
+#                                               compliance_item_types (Phase 10D-3 fix)
+#   owner_operator_assignment_migration.sql  - FK -> driver_enrollments, loads,
+#                                               app_users; CREATE EXTENSION
+#                                               btree_gist (confirmed feasible,
+#                                               PHASE_10D_1_QA_PREP.md Sec R.4;
+#                                               Phase 10D-4)
 MIGRATION_ORDER = [
     "schema.sql",
     "portpro_style_migration.sql",
@@ -76,6 +91,10 @@ MIGRATION_ORDER = [
     "load_query_indexes_migration.sql",
     "domain_events_migration.sql",
     "operations_ai_feedback_idempotency_migration.sql",
+    "owner_operator_identity_enrollment_migration.sql",
+    "owner_operator_compliance_migration.sql",
+    "owner_operator_eligibility_configuration_migration.sql",
+    "owner_operator_assignment_migration.sql",
 ]
 
 

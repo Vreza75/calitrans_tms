@@ -1,5 +1,14 @@
 # Session Handoff — Operations Inbox Certification (CASE-000 through CASE-010)
 
+**Superseded as "the current handoff" (2026-12-03):** `CLAUDE.md`'s "Session
+Handoff" section now designates `docs/architecture/SESSION_HANDOFF.md` as the
+one rolling current-state document, replaced in place at each update. This
+file is a dated historical snapshot of the Operations Inbox certification
+session only (branch `master`, `HEAD f4497a1` at the time) — still useful for
+CASE-010's specific next-action detail (still referenced from
+`docs/PROGRESS.md`), but no longer "the" handoff. Do not update this file for
+unrelated work; start/update `docs/architecture/SESSION_HANDOFF.md` instead.
+
 Generated at end of session. Read this before doing anything else in this area.
 
 ## 1. Current branch and repository state

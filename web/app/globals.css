@@ -233,6 +233,11 @@ input {
 }
 
 /* Table */
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
 .data-table {
   width: 100%;
   border-collapse: collapse;
@@ -253,6 +258,22 @@ input {
   background: var(--surface);
   border: 1px solid var(--border);
   font-size: 0.8rem;
+}
+
+.status-badge--eligible {
+  background: color-mix(in srgb, #1a8a4a 18%, var(--surface));
+  border-color: color-mix(in srgb, #1a8a4a 45%, var(--border));
+}
+
+.status-badge--ineligible {
+  background: color-mix(in srgb, #b3261e 18%, var(--surface));
+  border-color: color-mix(in srgb, #b3261e 45%, var(--border));
+}
+
+.status-badge--unconfigured,
+.status-badge--restricted {
+  background: color-mix(in srgb, #8a6d1a 18%, var(--surface));
+  border-color: color-mix(in srgb, #8a6d1a 45%, var(--border));
 }
 
 .pagination {

@@ -60,8 +60,14 @@ async function mockBackend(page: Page, me: Record<string, unknown>, items: Retur
   );
   await page.route("**/api/v1/me", (route) => route.fulfill({ json: me }));
   await page.route("**/api/v1/loads/stages**", (route) => route.fulfill({ json: { stages: IMPORT_STAGES } }));
+  // Stable driver_id (TECH_DEBT.md #16): post-10D-2, no driver lacks a
+  // backfilled id, so AssignDriverDialog.tsx::optionValue() keys every
+  // option here by id, not by name. Select by this id ("7"), never by
+  // the visible label text - see the dedicated feature-off fallback
+  // test below for the no-id case this fixture used to (incorrectly)
+  // represent by default.
   await page.route("**/api/v1/drivers/active", (route) =>
-    route.fulfill({ json: [{ driver_name: "Joe Driver", phone: "5551234567", truck_number: "T-100" }] }),
+    route.fulfill({ json: [{ driver_id: 7, driver_name: "Joe Driver", phone: "5551234567", truck_number: "T-100" }] }),
   );
   await page.route("**/api/v1/loads/search**", (route) =>
     route.fulfill({
@@ -157,7 +163,7 @@ test("dispatcher can assign a driver and the card reflects it after invalidation
 
   await page.goto("/app/dispatch");
   await page.getByRole("button", { name: "Assign" }).click();
-  await page.getByRole("combobox", { name: "Driver" }).selectOption("Joe Driver");
+  await page.getByRole("combobox", { name: "Driver" }).selectOption("7");
   await page.getByRole("button", { name: "Assign", exact: true }).click();
 
   await expect(page.getByText("Driver: Joe Driver")).toBeVisible();
@@ -213,7 +219,7 @@ test("P1 fix: a stale assignment conflict surfaces the server's message and refr
 
   await page.goto("/app/dispatch");
   await page.getByRole("button", { name: "Assign" }).click();
-  await page.getByRole("combobox", { name: "Driver" }).selectOption("Joe Driver");
+  await page.getByRole("combobox", { name: "Driver" }).selectOption("7");
   await page.getByRole("button", { name: "Assign", exact: true }).click();
 
   await expect(page.getByText("This load's driver assignment was changed by someone else.")).toBeVisible();
@@ -242,10 +248,49 @@ test("P1 fix: a driver can be assigned to a load still at a pre-dispatch status 
 
   await page.goto("/app/dispatch");
   await page.getByRole("button", { name: "Assign" }).click();
-  await page.getByRole("combobox", { name: "Driver" }).selectOption("Joe Driver");
+  await page.getByRole("combobox", { name: "Driver" }).selectOption("7");
   await page.getByRole("button", { name: "Assign", exact: true }).click();
 
   await expect(page.getByText("Driver: Joe Driver")).toBeVisible();
+});
+
+test("feature-off fallback: a driver without a backfilled driver_id can still be selected by name", async ({ page }) => {
+  // TECH_DEBT.md #16: the no-id "name:" fallback in
+  // AssignDriverDialog.tsx::optionValue() exists for the edge case where
+  // a driver genuinely has no driver_id yet - not expected post-10D-2,
+  // but not assumed absent either (see the component's own comment).
+  // Every other test in this file now uses a stable driver_id (the
+  // normal case, per the plan's D-05 resolve-by-id requirement); this is
+  // the one dedicated test for the fallback itself, kept separate so it
+  // can't be silently reintroduced as the default and mistaken for
+  // applying to every driver.
+  await mockBackend(page, DISPATCHER_ME, [loadItem()]);
+  await page.route("**/api/v1/drivers/active", (route) =>
+    route.fulfill({ json: [{ driver_name: "No-Id Driver", phone: "5550000000", truck_number: "T-200" }] }),
+  );
+  let assigned = false;
+  await page.route("**/api/v1/loads/1/assign-driver", (route) => {
+    assigned = true;
+    return route.fulfill({ json: { ok: true, reason: "", status: "Ready to Dispatch", closeout_stage: "" } });
+  });
+  await page.route("**/api/v1/loads/search**", (route) =>
+    route.fulfill({
+      json: {
+        items: [assigned ? loadItem({ driver_name: "No-Id Driver", truck_assigned: "T-200" }) : loadItem()],
+        page: 1, page_size: 200, total_items: 1, total_pages: 1, sort_by: "", sort_direction: "asc",
+      },
+    }),
+  );
+  await loginAs(page, DISPATCHER_ME);
+
+  await page.goto("/app/dispatch");
+  await page.getByRole("button", { name: "Assign" }).click();
+  const driverSelect = page.getByRole("combobox", { name: "Driver" });
+  await expect(driverSelect.locator("option", { hasText: "No-Id Driver" })).toHaveAttribute("value", "name:No-Id Driver");
+  await driverSelect.selectOption("name:No-Id Driver");
+  await page.getByRole("button", { name: "Assign", exact: true }).click();
+
+  await expect(page.getByText("Driver: No-Id Driver")).toBeVisible();
 });
 
 test("dispatcher can advance a load's status via the transition menu", async ({ page }) => {

@@ -28,18 +28,21 @@ import { test as base, expect, type Page } from "@playwright/test";
 // Together: total real login calls for a full concurrent run of the whole
 // live suite = at most one per worker, spread across up to 6 independent
 // accounts - not one per test against one shared account.
+import { API_BASE_URL } from "./live-env";
+import { DISPATCHER_EMAIL, DISPATCHER_PASSWORD } from "./synthetic-credentials";
+
 export const DISPATCHER_ACCOUNTS = [
-  { email: "dispatcher.synthetic-qa@calitrans.invalid", password: "Qa-Test-Pass-123!" },
-  { email: "dispatcher.synthetic-qa-1@calitrans.invalid", password: "Qa-Test-Pass-123!" },
-  { email: "dispatcher.synthetic-qa-2@calitrans.invalid", password: "Qa-Test-Pass-123!" },
-  { email: "dispatcher.synthetic-qa-3@calitrans.invalid", password: "Qa-Test-Pass-123!" },
-  { email: "dispatcher.synthetic-qa-4@calitrans.invalid", password: "Qa-Test-Pass-123!" },
-  { email: "dispatcher.synthetic-qa-5@calitrans.invalid", password: "Qa-Test-Pass-123!" },
+  { email: DISPATCHER_EMAIL, password: DISPATCHER_PASSWORD },
+  { email: "dispatcher.synthetic-qa-1@calitrans.invalid", password: DISPATCHER_PASSWORD },
+  { email: "dispatcher.synthetic-qa-2@calitrans.invalid", password: DISPATCHER_PASSWORD },
+  { email: "dispatcher.synthetic-qa-3@calitrans.invalid", password: DISPATCHER_PASSWORD },
+  { email: "dispatcher.synthetic-qa-4@calitrans.invalid", password: DISPATCHER_PASSWORD },
+  { email: "dispatcher.synthetic-qa-5@calitrans.invalid", password: DISPATCHER_PASSWORD },
 ];
 
-export const ACCOUNTING = { email: "accounting.synthetic-qa@calitrans.invalid", password: "Qa-Test-Pass-123!" };
+export const ACCOUNTING = { email: "accounting.synthetic-qa@calitrans.invalid", password: DISPATCHER_PASSWORD };
 
-export const API_BASE = "http://localhost:8000";
+export const API_BASE = API_BASE_URL;
 
 // The exact sessionStorage key web/lib/auth/AuthContext.tsx reads on
 // mount - see that file's SESSION_STORAGE_KEY constant.

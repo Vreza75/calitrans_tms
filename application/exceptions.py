@@ -27,6 +27,10 @@ class ConflictError(ApplicationError):
     Maps to HTTP 409 - distinct from ValidationError (422, bad input) and
     CommandFailedError (400, an unexpected failure)."""
 
+    def __init__(self, message: str, *, reason: str | None = None):
+        super().__init__(message)
+        self.reason = reason
+
 
 class AuthorizationError(ApplicationError):
     """The authenticated actor does not have the business permission

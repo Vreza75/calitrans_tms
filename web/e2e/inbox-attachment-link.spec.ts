@@ -67,7 +67,7 @@ test("attachment opens successfully across origins with the real bearer token", 
 
     // The request must have actually hit FastAPI's origin (:8000), not
     // Next.js's own (:3000) - this is what the relative href got wrong.
-    expect(new URL(contentRes.url()).origin).toBe("http://localhost:8000");
+    expect(new URL(contentRes.url()).origin).toBe(new URL(API_BASE).origin);
     expect(contentRes.status()).toBe(200);
 
     // The new tab must have received the real attachment bytes as a blob,
@@ -90,7 +90,7 @@ test("attachment content request is rejected without a token (auth still enforce
   // attachments.py) runs before the handler ever resolves attachment_ref
   // or work_item_id, so an unauthenticated request 401s regardless of
   // whether either value corresponds to anything real.
-  const res = await page.request.get("http://localhost:8000/api/v1/attachments/f202f4f025d9f1be3ce43ef8/content", {
+  const res = await page.request.get(API_BASE + "/api/v1/attachments/f202f4f025d9f1be3ce43ef8/content", {
     failOnStatusCode: false,
   });
   expect(res.status()).toBe(401);

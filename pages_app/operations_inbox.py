@@ -5356,14 +5356,29 @@ def _render_selected_operations_work_item(
     if matched_load_id is not None and request_type == "Cancellation":
         with _next_action_column():
             if st.button("Cancel Order", use_container_width=True):
-                ops._execute(
-                    """
-                    update loads
-                    set status = 'Cancelled'
-                    where id = :load_id
-                    """,
-                    {"load_id": matched_load_id},
-                )
+                from application.assignments.flags import owner_operator_features_enabled
+                if owner_operator_features_enabled():
+                    from application.exceptions import ApplicationError
+                    from application.loads.commands import cancel_load
+                    from ui_components.auth_gate import get_current_principal
+                    principal = get_current_principal()
+                    if principal is None:
+                        st.error("Sign in to cancel this load.")
+                        return
+                    try:
+                        cancel_load(actor=principal, load_id=matched_load_id)
+                    except ApplicationError as exc:
+                        st.error(str(exc))
+                        return
+                else:
+                    ops._execute(
+                        """
+                        update loads
+                        set status = 'Cancelled'
+                        where id = :load_id
+                        """,
+                        {"load_id": matched_load_id},
+                    )
 
                 ops._execute(
                     """

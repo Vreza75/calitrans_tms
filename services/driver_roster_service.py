@@ -30,9 +30,19 @@ def find_driver_in_roster(drivers_df: pd.DataFrame | None, driver_name: str) -> 
 
 
 def list_active_drivers() -> pd.DataFrame:
-    """Active roster drivers (driver_name, phone, truck_number) available
-    for Ready to Dispatch assignment, ordered by driver name."""
+    """Active roster drivers available for Ready to Dispatch assignment,
+    ordered by driver name. Phase 10D-2 adds driver_id (additive - existing
+    driver_name/phone/truck_number columns unchanged) so callers can
+    resolve by id instead of the ambiguous name string (BUSINESS_
+    REQUIREMENTS.md D-05) - selected from `drivers` alone, deliberately
+    NOT joined to driver_enrollments here: this query runs in every
+    environment, including ones the 10D-2 migration hasn't reached yet
+    (anything but the disposable QA target as of this phase), and a join
+    to a table that may not exist there would break the live Dispatch
+    Board dropdown. Enrollment id resolution for a driver that does have
+    the new schema belongs in application/enrollments/queries.py, called
+    only where the new schema is known to exist."""
     return read_df(
-        "select driver_name, phone, truck_number from drivers "
-        "where status = 'Active' order by driver_name"
+        "select id as driver_id, driver_name, phone, truck_number from drivers "
+        "where status = 'Active' and nullif(btrim(truck_number), '') is not null order by driver_name"
     )

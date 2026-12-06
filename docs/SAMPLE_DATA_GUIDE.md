@@ -14,13 +14,15 @@ Vehicles/trailers are not normalized tables in the current schema; tractor ident
 
 ## Required safety setup
 
-Use a disposable database whose name contains `qa`, `test`, `dev`, `sandbox`, `scratch`, or `disposable`. Generic names such as `postgres` are always rejected.
+The target database's name must contain `qa`, `test`, `dev`, `sandbox`, `scratch`, or `disposable`. Generic names such as `postgres` are always rejected. This name-match check is a safety gate, not a claim about the target's disposability - see below.
 
 ```powershell
 $env:CALITRANS_ALLOW_QA_DATA = "YES_I_UNDERSTAND_QA_DATA_ONLY"
 $env:CALITRANS_QA_DATABASE_IDENTITY = "127.0.0.1:5433/calitrans_qa"
 $qaDatabaseUrl = "postgresql+psycopg2://qa_user:REDACTED@127.0.0.1:5433/calitrans_qa"
 ```
+
+**`127.0.0.1:5433/calitrans_qa` above is the existing, persistent operational QA Postgres** (see `docs/architecture/TESTING_MATRIX.md`'s port-5433 correction note) - already provisioned, shared across runs, and safety-gated by this identity check plus `SYNTHETIC-CALITRANS-QA::<dataset>` row tagging. It is **not** a disposable instance: never run a destructive/truncating/schema-recreating operation against it, through this CLI or otherwise. This CLI's own seed/cleanup/reset/validate/list commands are additive and tag-scoped only - they have no destructive mode to misuse here. If you need a genuinely disposable target (constraint-violation, rollback, migration, or concurrency testing that intentionally triggers failures), provision a separately named instance of your own and point `$qaDatabaseUrl`/`CALITRANS_QA_DATABASE_IDENTITY` at that instead - never at the address above.
 
 The identity contains no username or password. The command prints it before doing anything. For a remote QA database, use its exact lower-case host, optional port, and database name. Never approve a production host or a generic `postgres` database.
 

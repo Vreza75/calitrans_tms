@@ -339,6 +339,7 @@ a refetch call sooner.
 | `inbox.received`, `inbox.review_status_changed` | Whatever Inbox work-item list/detail endpoint the client is viewing (Phase 7's `application/work_items/queries.py`-backed API) |
 | `communication.queued`, `communication.delivery_status_changed` | `GET /api/v1/loads/{id}/communications` |
 | `document.available`, `document.failed` | `GET /api/v1/loads/{id}/documents` |
+| `driver.compliance_alerts_changed` | Driver workspace queries, including `GET /api/v1/drivers/{id}/compliance/alerts`. Published on `drivers` once per affected driver per sweep transaction with empty metadata. |
 
 This is the bridge to a future TanStack Query-based client (Phase 10) -
 not built this pass.

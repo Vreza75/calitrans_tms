@@ -21,6 +21,9 @@ _COLLECTION_CHANNEL_BY_AGGREGATE_TYPE: dict[str, str] = {
     "order_intake_item": "inbox",
     "dispatch_message": "communications",
     "document": "documents",
+    "driver_assignment": "loads",
+    "driver_enrollment": "enrollments",
+    "driver": "drivers",
 }
 
 # Aggregate types that also get a per-resource channel, e.g. "load:381".
@@ -74,6 +77,12 @@ ALLOWED_METADATA_KEYS = {
     "document_type",
     "status",
     "outcome",
+    # Phase 10D-4: assignment.status_changed (plan Sec2.10) - bare ids only,
+    # no driver name/identifiers/dates.
+    "assignment_id",
+    "enrollment_id",
+    "driver_id",
+    "eligible",
 }
 
 

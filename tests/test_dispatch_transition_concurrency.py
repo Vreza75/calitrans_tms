@@ -28,17 +28,10 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def scratch_db(monkeypatch):
-    import config
     import db_client
 
     url = MIGRATION_TEST_DATABASE_URL
-    configured = None
-    try:
-        configured = config.get_secret("DATABASE_URL")
-    except Exception:
-        configured = None
-    if configured and configured.strip() == url.strip():
-        pytest.fail("MIGRATION_TEST_DATABASE_URL is identical to the app's configured DATABASE_URL - refusing to run.")
+    db_client.require_destructive_test_target(url)
 
     original_get_secret = db_client.get_secret
 
@@ -50,9 +43,10 @@ def scratch_db(monkeypatch):
     monkeypatch.setattr(db_client, "get_secret", _forced_get_secret)
     db_client._ENGINE_CACHE.pop(url, None)
 
-    from scripts.run_migrations import run as run_migrations
+    from scripts import run_migrations as migrations
+    monkeypatch.setattr(migrations, "create_engine", lambda url, **kwargs: db_client.get_engine(url))
 
-    assert run_migrations(url) == 0
+    assert migrations.run(url) == 0
 
     with db_client.get_engine(url).begin() as conn:
         conn.execute(text("truncate table status_events, loads restart identity cascade"))

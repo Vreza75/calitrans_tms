@@ -29,7 +29,9 @@ def test_list_active_drivers_returns_roster(client: TestClient, monkeypatch):
 
     assert r.status_code == 200
     body = r.json()
-    assert body == [{"driver_name": "Joe Driver", "phone": "5551234567", "truck_number": "T-100"}]
+    assert body == [
+        {"driver_name": "Joe Driver", "phone": "5551234567", "truck_number": "T-100", "driver_id": None}
+    ]
 
 
 def test_list_active_drivers_empty_roster_returns_empty_list(client: TestClient, monkeypatch):

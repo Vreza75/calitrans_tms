@@ -24,6 +24,7 @@ MIGRATION_TEST_DATABASE_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL")
 
 @pytest.fixture
 def sqlite_worker_jobs(monkeypatch, tmp_path):
+    monkeypatch.delenv("CALITRANS_ALLOW_QA_DATA", raising=False)
     db_path = tmp_path / "worker_jobs_test.db"
     url = f"sqlite:///{db_path}"
 
@@ -185,20 +186,17 @@ def test_count_by_status_aggregates_and_omits_zero_statuses(sqlite_worker_jobs) 
 class TestPostgresWorkerJobLifecycle:
     @pytest.fixture(autouse=True)
     def _schema(self, monkeypatch):
+        db_client.require_destructive_test_target(MIGRATION_TEST_DATABASE_URL)
         monkeypatch.setattr(
             db_client, "get_secret", lambda name, default=None: MIGRATION_TEST_DATABASE_URL if name == "DATABASE_URL" else default
         )
         db_client._ENGINE_CACHE.pop(MIGRATION_TEST_DATABASE_URL, None)
-        with db_client.get_engine(MIGRATION_TEST_DATABASE_URL).begin() as conn:
-            conn.execute(text("drop table if exists worker_jobs"))
-
         from pathlib import Path
 
         sql = (Path(__file__).resolve().parent.parent / "database" / "worker_jobs_migration.sql").read_text()
         with db_client.get_engine(MIGRATION_TEST_DATABASE_URL).begin() as conn:
-            for statement in sql.split(";"):
-                if statement.strip():
-                    conn.execute(text(statement))
+            conn.execute(text("drop table if exists worker_jobs"))
+            conn.exec_driver_sql(sql)
         yield
         db_client._ENGINE_CACHE.pop(MIGRATION_TEST_DATABASE_URL, None)
 

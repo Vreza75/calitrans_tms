@@ -15,7 +15,6 @@ from application.dispatch.commands import (
     log_dispatch_communication,
     mark_load_ready_for_billing,
     save_dispatch_progress,
-    update_dispatch_assignment,
 )
 from application.documents.commands import attach_load_document
 from application.exceptions import AuthorizationError, ConflictError, NotFoundError
@@ -147,31 +146,41 @@ def _render_operational_status_tab(
         st.caption("Your role does not have permission to update dispatch status.")
 
     if st.button("Save Status Update", key=f"save_status_{load_id}", disabled=not can_transition):
-        detail_updates = {}
-        if driver.strip() != str(selected_load.get("Driver Name", "") or "").strip():
-            detail_updates["Driver Name"] = driver.strip()
-        if truck.strip() != str(selected_load.get("Truck Assigned", "") or "").strip():
-            detail_updates["Truck Assigned"] = truck.strip()
-        if chassis.strip() != str(selected_load.get("Chassis", "") or "").strip():
-            detail_updates["Chassis"] = chassis.strip()
+        prior_driver = str(selected_load.get("Driver Name", "") or "").strip()
+        prior_truck = str(selected_load.get("Truck Assigned", "") or "").strip()
+        prior_chassis = str(selected_load.get("Chassis", "") or "").strip()
+        driver_changed = driver.strip() != prior_driver
+        truck_changed = truck.strip() != prior_truck
+        chassis_changed = chassis.strip() != prior_chassis
+        status_changed = new_status != current_status
 
         try:
-            if detail_updates:
-                update_dispatch_assignment(
-                    actor=principal,
-                    load_id=load_id,
-                    updates=detail_updates,
-                    expected_updated_at=selected_load.get("updated_at"),
-                )
-
-            if new_status != current_status:
+            # Phase 10D-4: driver/truck/chassis and the status change are
+            # now one atomic transition_load call (retires the separate
+            # update_dispatch_assignment write - see owner decision 2,
+            # docs/architecture/PHASE_10D_DRIVER_EQUIPMENT_PLAN.md Sec2.4c)
+            # - a prior version made these two separate, non-atomic calls.
+            # expected_driver/expected_truck (apply_transition's existing
+            # optimistic-concurrency mechanism) replace the retired
+            # expected_updated_at check. Each of driver/truck/chassis is
+            # only passed when IT specifically changed (not whenever any
+            # of the three did) - apply_transition's own "a truck must be
+            # specified when assigning a driver" guard only applies to a
+            # driver value actually being supplied on this call, same as
+            # before this change.
+            if driver_changed or truck_changed or chassis_changed or status_changed:
                 result = transition_load(
                     load_id,
-                    new_status,
+                    new_status if status_changed else None,
                     actor=principal,
                     note=note.strip(),
+                    driver=driver.strip() if driver_changed else None,
+                    truck=truck.strip() if (driver_changed or truck_changed) else None,
+                    chassis=chassis.strip() if chassis_changed else None,
                     override=override,
                     override_reason=override_reason.strip(),
+                    expected_driver=prior_driver,
+                    expected_truck=prior_truck,
                 )
             else:
                 result = None
@@ -182,7 +191,7 @@ def _render_operational_status_tab(
             st.error(str(exc))
             return
 
-        if result is not None:
+        if result is not None and status_changed:
             email_sent, email_msg = _send_customer_status_update_email(
                 load_id, selected_load, current_status, new_status, note.strip(), customer_email.strip(),
             )
@@ -192,7 +201,7 @@ def _render_operational_status_tab(
                 st.warning(f"Status updated, but customer email was not sent: {email_msg}")
 
             _close_workspace_and_refresh(refresh_callback)
-        elif detail_updates:
+        elif result is not None:
             st.success("Load details updated.")
             _close_workspace_and_refresh(refresh_callback)
         else:
