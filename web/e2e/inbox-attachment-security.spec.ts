@@ -66,6 +66,7 @@ async function loginAndOpenDetail(page: Page): Promise<void> {
   await page.getByLabel("Email").fill("dispatcher@calitrans.test");
   await page.getByLabel("Password").fill("correct-password");
   await page.getByRole("button", { name: "Sign In" }).click();
+  await expect(page).toHaveURL(/\/app\/loads$/);
   await page.goto("/app/inbox?id=42");
   await expect(page.getByRole("heading", { name: "Booking confirmation RICGX1235800" })).toBeVisible();
 }
