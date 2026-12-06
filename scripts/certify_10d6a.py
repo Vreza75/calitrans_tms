@@ -132,7 +132,7 @@ class Stack:
             raise RuntimeError("Cleanup verification failed: " + ", ".join(failures))
         print("Cleanup verified: owned containers, volumes, network and app listeners absent", flush=True)
 
-    def exercise(self, fail_after_db, *, stage_b=False, stage_b_db=False, stage_b_legacy=False):
+    def exercise(self, fail_after_db, *, stage_b=False, stage_b_db=False, stage_b_legacy=False, stage_c=False):
         self.network = self.docker("network", "create", self.name)
         token = secrets.token_hex(16)
         db_name = f"calitrans_disposable_{token}"
@@ -223,7 +223,7 @@ create_user(email=values["DISPATCHER_EMAIL"], display_name="Synthetic Dispatcher
             raise RuntimeError("Disposable sample-data cleanup left its marker or event")
         print("Verified guarded sample-data seed, validate and cleanup round trip", flush=True)
 
-        if stage_b or stage_b_legacy:
+        if stage_b or stage_b_legacy or stage_c:
             for key in ("CERT_MANAGER_PASSWORD", "CERT_ACCOUNTING_PASSWORD"):
                 app_env[key] = secrets.token_hex(24)
             run(sys.executable, "-c", """
@@ -278,8 +278,15 @@ for role in roles:
             "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
             "-keyout", str(key), "-out", str(cert), env=self.env, capture=True)
         gateway_config = ROOT / "scripts" / "certification_gateway.conf"
+        gateway_controls = ()
+        if stage_c:
+            controls = self.directory / "controls"
+            controls.mkdir()
+            controls.chmod(0o755)  # Nginx workers must be able to stat the fault sentinel.
+            gateway_controls = ("-v", f"{controls}:/run/cert-controls:ro")
+            app_env["CALITRANS_E2E_STAGE_C_CONTROLS"] = str(controls)
         gateway = self.start("gateway", "nginx:1.28-alpine", options=(
-            "-p", "127.0.0.1::443",
+            "-p", "127.0.0.1::443", *gateway_controls,
             "-v", f"{gateway_config}:/etc/nginx/conf.d/default.conf:ro",
             "-v", f"{cert}:/run/cert.pem:ro", "-v", f"{key}:/run/key.pem:ro",
         ))
@@ -326,11 +333,14 @@ for role in roles:
                 "REALTIME_ENABLED": "true",
             })
             api_env = app_env
-            if stage_b:
+            if stage_b or stage_c:
                 api_env = {**app_env, "OWNER_OPERATOR_FEATURES_ENABLED": "true",
                            "OWNER_OPERATOR_ELIGIBILITY_ENFORCED": "true",
                            "OWNER_OPERATOR_WORKSPACE_VISIBLE": "true",
-                           "REALTIME_ENABLED": "false"}
+                           "REALTIME_ENABLED": "true" if stage_c else "false"}
+            if stage_c:
+                app_env["CALITRANS_E2E_STAGE_C"] = "1"
+            if stage_b:
                 app_env.update(CALITRANS_E2E_STAGE_B="1", NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="")
             # Uvicorn passes this descriptor to asyncio; the parent closes its copy.
             self.api = subprocess.Popen(
@@ -342,6 +352,8 @@ for role in roles:
             ["owner-operator-live.spec.ts"] if stage_b else
             ["inbox-realtime.spec.ts", "--grep", "worker-to-UI and cross-window realtime"]
         )
+        if stage_c:
+            selection = ["owner-operator-realtime.spec.ts"]
         if stage_b_legacy:
             selection = ["inbox-acceptance-live.spec.ts", "inbox-acceptance-round3.spec.ts",
                          "inbox-attachment-link.spec.ts"]
@@ -355,6 +367,8 @@ for role in roles:
         result = "real Realtime delivery"
         if stage_b:
             result = "Stage B live workflows"
+        if stage_c:
+            result = "Stage C Realtime and compliance worker workflows"
         if stage_b_legacy:
             result = "legacy Inbox and attachment workflows"
         print(f"Verified exact FastAPI and PostgREST binding and {result}", flush=True)
@@ -363,6 +377,7 @@ for role in roles:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage-c", action="store_true", help="Run distinct-user Realtime and compliance worker certification.")
     mode.add_argument("--stage-b", action="store_true", help="Run the live owner-operator browser certification.")
     mode.add_argument("--stage-b-legacy", action="store_true", help="Run live Inbox and attachment regression in the legacy profile.")
     mode.add_argument("--stage-b-db", action="store_true", help="Run PostgreSQL owner-operator checks in a separate stack.")
@@ -389,7 +404,7 @@ def main():
                 stack = Stack(Path(directory), env)
                 try:
                     stack.exercise(args.fail_after_db, stage_b=args.stage_b, stage_b_db=args.stage_b_db,
-                                   stage_b_legacy=args.stage_b_legacy)
+                                   stage_b_legacy=args.stage_b_legacy, stage_c=args.stage_c)
                 finally:
                     stack.close()
         finally:

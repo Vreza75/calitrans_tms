@@ -23,6 +23,7 @@ export default defineConfig({
   testDir: "./e2e",
   testIgnore: [
     "owner-operator-live.spec.ts",
+    "owner-operator-realtime.spec.ts",
     "inbox-acceptance-live.spec.ts",
     "inbox-acceptance-round3.spec.ts",
     "inbox-attachment-link.spec.ts",

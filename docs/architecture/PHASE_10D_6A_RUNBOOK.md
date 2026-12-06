@@ -31,4 +31,12 @@ Run this control, which is expected to exit with status 1 and print successful c
 
 Start each authorized browser certification session by running the command above. Extend the same guarded wrapper and existing live Playwright config with the approved case selection and account fixtures when B/C are authorized. The current entry point intentionally selects the Inbox connectivity smoke. For database constraint and concurrency suites, follow QA_PREP §10D-4R3 and run pytest on a separate verified disposable database with its own token. Run-time schema or fixture changes stay on that target. Run the 10D browser profile with fresh API/Next processes and the existing exact binding checks. Run the legacy seeder in a feature-off subprocess, then create 10D fixtures through the enabled commands in the approved stage.
 
-For authorized Stage C job drains, use the verified application DSN and the local one-shot commands `python scripts/enqueue_compliance_alerts.py enqueue`, `python scripts/process_worker_jobs.py process` and `python scripts/process_realtime_events.py process`. The existing live publisher helper handles the pinned HTTPS gateway. Keep scheduled jobs and external providers out of the run. Stage D can use a freshly rebuilt disposable environment after the owner names the reviewers and approves the walkthrough. Persistent QA requires separate authorization.
+### Stage C distinct-user Realtime and compliance worker
+
+```bash
+.venv/bin/python scripts/certify_10d6a.py --stage-c
+```
+
+Use the same dependency setup. The Stage C profile enables owner-operator workflows and Realtime in FastAPI, with feature-off binding fixtures. The live spec invokes the guarded, local `enqueue_compliance_alerts enqueue` and `process_worker_jobs process` commands. The existing pinned publisher fixture invokes `process_realtime_events process`. The gateway can return HTTP 503 on the broadcast route through a sentinel in a run-owned mount. The spec removes the sentinel in a finally block and the harness removes the mount with the stack. Use one Chromium worker and zero Playwright retries. The tested publisher backoff is part of the application contract.
+
+Stage D requires separately authorized human acceptance. Persistent QA requires separate authorization.

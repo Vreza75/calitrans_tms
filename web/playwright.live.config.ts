@@ -20,6 +20,7 @@ export default defineConfig({
     "inbox-acceptance-round3.spec.ts",
     "inbox-attachment-link.spec.ts",
     "inbox-realtime.spec.ts",
+    ...(process.env.CALITRANS_E2E_STAGE_C === "1" ? ["owner-operator-realtime.spec.ts"] : []),
     ...(process.env.CALITRANS_E2E_STAGE_B === "1" ? ["owner-operator-live.spec.ts"] : []),
   ],
   globalSetup: "./e2e/live-global-setup.ts",
