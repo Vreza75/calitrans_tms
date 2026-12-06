@@ -16,8 +16,8 @@ from services import realtime_publisher
 
 
 def run() -> int:
-    if sys.argv[1:] != ["process"]:
-        raise ValueError("The disposable publisher only accepts the process command without options.")
+    if sys.argv[1:] not in (["process"], ["process", "--max-events", "1"]):
+        raise ValueError("The disposable publisher only accepts process with the default bound or a one-event bound.")
     dsn = os.environ["CALITRANS_E2E_PYTHON_DSN"]
     origin = os.environ["CALITRANS_E2E_PUBLISH_ORIGIN"]
     fingerprint = os.environ["CALITRANS_E2E_PUBLISH_CERT"]

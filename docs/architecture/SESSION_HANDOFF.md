@@ -14,6 +14,8 @@ Draft [PR #27](https://github.com/Vreza75/calitrans_tms/pull/27) remains open on
 
 **10D-6C local PASS.** The local branch `codex/phase-10d-6c-realtime` is based directly on the certified PR HEAD. The disposable two-user Chromium scenario verified exact assignment and compliance events, authorization, backoff recovery, idempotency, worker reclaim and fresh browser subscription with authoritative readback. The first two invocations exposed harness setup issues and verified teardown. The third passed with zero Playwright retries. [Stage C commands, evidence and limitations](PHASE_10D_1_QA_PREP.md#10d-6c-local-certification).
 
+**C1 dedicated Load Workspace Timeline local PASS.** The approved proposal path already persists a driver/truck projection audit. The manager Timeline rendered that exact audit after only the committed proposal event was published, with the original acceptance and compliance assertions preserved. The first disposable invocation passed with zero retries and verified teardown. The acceptance action remains covered by Dispatch Board assignment history. [C1 evidence and reproduction](PHASE_10D_1_QA_PREP.md#c1-dedicated-load-workspace-timeline-evidence).
+
 ## Next action
 
 Independently review the Stage C changes and evidence before any PR integration. Stage D requires a human operational walkthrough and owner sign-off. Persistent operational QA requires separate authorization. Production, regulatory activation, Phase 14, PR #19 changes and merging PR #27 remain outside scope.

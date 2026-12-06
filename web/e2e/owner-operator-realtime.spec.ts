@@ -31,9 +31,10 @@ function event(type: string, aggregate: string, id: number): DomainEvent {
   return row;
 }
 
-function publish(): string {
+function publish(maxEvents?: 1): string {
+  const options = maxEvents ? ["--max-events", String(maxEvents)] : [];
   const project = supabaseTarget();
-  return runPython(["-m", "web.e2e.fixtures.live_publisher", "process"], disposableDsn(), {
+  return runPython(["-m", "web.e2e.fixtures.live_publisher", "process", ...options], disposableDsn(), {
     env: {
       CALITRANS_E2E_PUBLISH_ORIGIN: project.url.origin,
       CALITRANS_E2E_PUBLISH_CERT: project.fingerprint,
@@ -130,11 +131,6 @@ test("Stage C correlates committed assignment and compliance events with distinc
     + "values ('Import','Ready to Dispatch','Bayport','','','STAGE-C-BOARD') returning id",
   ) as Id[];
   const loadPath = `/loads/${load.id}`;
-  await dispatcher.call("POST", `${loadPath}/assign-driver`, {
-    driver: name, driver_id: driver.driver_id, truck,
-    planned_starts_at: "2098-01-01T08:00:00Z", planned_ends_at: "2098-01-01T09:00:00Z",
-  });
-  const [proposal] = await dispatcher.call<Assignment[]>("GET", `${loadPath}/assignments`);
   publish();
 
   const managerContext = await browser.newContext();
@@ -152,6 +148,48 @@ test("Stage C correlates committed assignment and compliance events with distinc
       expect(await me).toMatchObject({ role });
       await expect(page.getByText("Live updates connected")).toBeVisible();
     }
+    const timeline = await managerContext.newPage();
+    const timelineWire = watchBroadcasts(timeline);
+    await gotoAuthenticated(timeline, manager.token, `/app${loadPath}`);
+    await timeline.getByRole("button", { name: "Timeline", exact: true }).click();
+    await expect(timeline.getByText("Live updates connected")).toBeVisible();
+    await expect(timeline.getByText("No timeline events yet.")).toBeVisible();
+
+    await dispatcher.call("POST", `${loadPath}/assign-driver`, {
+      driver: name, driver_id: driver.driver_id, truck,
+      planned_starts_at: "2098-01-01T08:00:00Z", planned_ends_at: "2098-01-01T09:00:00Z",
+    });
+    const [proposal] = await dispatcher.call<Assignment[]>("GET", `${loadPath}/assignments`);
+    expect(proposal.status).toBe("Proposed");
+
+    const proposed = event("assignment.status_changed", "driver_assignment", proposal.id);
+    expect(proposed.status).toBe("pending");
+    const metadata = { assignment_id: proposal.id, load_id: load.id, enrollment_id: driver.enrollment_id, status: "Proposed" };
+    const [audit] = guardedRows(
+      "select id, new_status, created_by, notes from status_events where load_id=:id order by id",
+      { id: load.id },
+    ) as { id: number; new_status: string; created_by: string; notes: string }[];
+    expect(audit).toMatchObject({
+      new_status: "Ready to Dispatch", created_by: "dispatcher.synthetic-qa@calitrans.invalid",
+      notes: `Driver Name '' -> '${name}'; Truck Assigned '' -> '${truck}'`,
+    });
+    await expect(timeline.getByText("No timeline events yet.")).toBeVisible();
+    const proposalRead = timeline.waitForResponse((response) =>
+      new URL(response.url()).pathname === `/api/v1${loadPath}/timeline`
+      && response.request().method() === "GET").then((response) => response.json());
+    // Publish the proposal alone so a sibling load event cannot explain the refetch.
+    expect(publish(1)).toContain(
+      `id=${proposed.id} event_type=assignment.status_changed outcome=published`);
+    await timelineWire.verify(proposed, "loads", metadata);
+    await dispatcherWire.verify(proposed, "loads", metadata);
+    expect(await proposalRead).toMatchObject({
+      total_items: 1, items: [{ event_type: "status_change", title: audit.new_status, details: audit.notes, actor: audit.created_by }],
+    });
+    await expect(timeline.getByText(audit.notes, { exact: true })).toBeVisible();
+    console.log(`Stage C Timeline load ${load.id}, proposal event ${proposed.id}, status audit ${audit.id}`);
+    await timeline.close();
+    publish();
+
     const observerCard = observer.locator(".dispatch-card").filter({ hasText: "STAGE-C-BOARD" });
     const historyStatus = (status: string) => observer.getByRole("cell", { name: status, exact: true });
     await observerCard.getByRole("button", { name: "Assign", exact: true }).click();
