@@ -132,7 +132,7 @@ class Stack:
             raise RuntimeError("Cleanup verification failed: " + ", ".join(failures))
         print("Cleanup verified: owned containers, volumes, network and app listeners absent", flush=True)
 
-    def exercise(self, fail_after_db):
+    def exercise(self, fail_after_db, *, stage_b=False, stage_b_db=False, stage_b_legacy=False):
         self.network = self.docker("network", "create", self.name)
         token = secrets.token_hex(16)
         db_name = f"calitrans_disposable_{token}"
@@ -192,6 +192,14 @@ raise SystemExit(run(dsn))
         print(output.replace(token, "[run-id]"), end="", flush=True)
         output = run(sys.executable, "-m", "scripts.verify_schema", env=app_env, capture=True)
         print(output.replace(token, "[run-id]"), end="", flush=True)
+        if stage_b_db:
+            run(sys.executable, "-m", "pytest", "-q",
+                "tests/integration/test_owner_operator_enrollment_application.py",
+                "tests/integration/test_owner_operator_compliance_application.py",
+                "tests/integration/test_owner_operator_assignment_application.py",
+                "tests/test_dispatch_transition_concurrency.py", env=app_env)
+            return
+
         run(sys.executable, "-c", """
 import re
 from pathlib import Path
@@ -214,6 +222,27 @@ create_user(email=values["DISPATCHER_EMAIL"], display_name="Synthetic Dispatcher
         """) != "0":
             raise RuntimeError("Disposable sample-data cleanup left its marker or event")
         print("Verified guarded sample-data seed, validate and cleanup round trip", flush=True)
+
+        if stage_b or stage_b_legacy:
+            for key in ("CERT_MANAGER_PASSWORD", "CERT_ACCOUNTING_PASSWORD"):
+                app_env[key] = secrets.token_hex(24)
+            run(sys.executable, "-c", """
+import os
+import re
+from pathlib import Path
+from application.auth.password import hash_password
+from repositories.user_repo import create_user
+legacy = os.environ["CERT_LEGACY_INBOX"] == "1"
+roles = ("accounting",) if legacy else ("manager", "accounting")
+for role in roles:
+    password = os.environ["CERT_" + role.upper() + "_PASSWORD"]
+    if legacy:
+        # The existing Inbox accounting fixture shares the dispatcher fixture password.
+        fixture = Path("web/e2e/fixtures/synthetic-credentials.ts").read_text()
+        password = re.search(r'DISPATCHER_PASSWORD = "([^"]+)"', fixture).group(1)
+    create_user(email=f"{role}.synthetic-qa@calitrans.invalid", display_name=f"Synthetic {role}",
+                password_hash=hash_password(password), role=role)
+""", env={**app_env, "CERT_LEGACY_INBOX": "1" if stage_b_legacy else "0"})
 
         rest_password = secrets.token_hex(24)
         psql(db_name, f"""
@@ -296,26 +325,48 @@ create_user(email=values["DISPATCHER_EMAIL"], display_name="Synthetic Dispatcher
                 "CALITRANS_E2E_WEB_PORT": str(self.web_port),
                 "REALTIME_ENABLED": "true",
             })
+            api_env = app_env
+            if stage_b:
+                api_env = {**app_env, "OWNER_OPERATOR_FEATURES_ENABLED": "true",
+                           "OWNER_OPERATOR_ELIGIBILITY_ENFORCED": "true",
+                           "OWNER_OPERATOR_WORKSPACE_VISIBLE": "true",
+                           "REALTIME_ENABLED": "false"}
+                app_env.update(CALITRANS_E2E_STAGE_B="1", NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="")
             # Uvicorn passes this descriptor to asyncio; the parent closes its copy.
             self.api = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", "api.main:app", "--fd", str(listener.fileno()),
-                 "--no-access-log"], cwd=ROOT, env=app_env, pass_fds=(listener.fileno(),),
+                 "--no-access-log"], cwd=ROOT, env=api_env, pass_fds=(listener.fileno(),),
             )
         wait_for(lambda: http_ready(f"{api_origin}/api/v1/me", 401), "FastAPI")
+        selection = (
+            ["owner-operator-live.spec.ts"] if stage_b else
+            ["inbox-realtime.spec.ts", "--grep", "worker-to-UI and cross-window realtime"]
+        )
+        if stage_b_legacy:
+            selection = ["inbox-acceptance-live.spec.ts", "inbox-acceptance-round3.spec.ts",
+                         "inbox-attachment-link.spec.ts"]
         self.browser = subprocess.Popen(
-            ["npm", "run", "test:e2e:live:certify", "--", "inbox-realtime.spec.ts",
-             "--grep", "worker-to-UI and cross-window realtime", "--trace", "off",
+            ["npm", "run", "test:e2e:live:certify", "--", *selection, "--trace", "off",
              "--output", str(self.directory / "playwright")],
             env=app_env, cwd=ROOT / "web", start_new_session=True,
         )
         if self.browser.wait(timeout=240):
             raise RuntimeError("Strict Playwright transport smoke failed")
-        print("Verified exact FastAPI and PostgREST binding and real Realtime delivery", flush=True)
+        result = "real Realtime delivery"
+        if stage_b:
+            result = "Stage B live workflows"
+        if stage_b_legacy:
+            result = "legacy Inbox and attachment workflows"
+        print(f"Verified exact FastAPI and PostgREST binding and {result}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fail-after-db", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage-b", action="store_true", help="Run the live owner-operator browser certification.")
+    mode.add_argument("--stage-b-legacy", action="store_true", help="Run live Inbox and attachment regression in the legacy profile.")
+    mode.add_argument("--stage-b-db", action="store_true", help="Run PostgreSQL owner-operator checks in a separate stack.")
+    mode.add_argument("--fail-after-db", action="store_true",
                         help="Exercise cleanup after a controlled startup failure.")
     args = parser.parse_args()
     for directory in (ROOT, ROOT / "web"):
@@ -337,7 +388,8 @@ def main():
             with tempfile.TemporaryDirectory(prefix="ct-cert-") as directory:
                 stack = Stack(Path(directory), env)
                 try:
-                    stack.exercise(args.fail_after_db)
+                    stack.exercise(args.fail_after_db, stage_b=args.stage_b, stage_b_db=args.stage_b_db,
+                                   stage_b_legacy=args.stage_b_legacy)
                 finally:
                     stack.close()
         finally:

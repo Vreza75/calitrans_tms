@@ -1187,3 +1187,50 @@ Local PASS requires independent empty-instance and resource ownership checks, au
 - Backend compile and pytest passed with 1,691 passed and 208 skipped in the default no-database suite. The targeted safety and publisher subset passed 138 tests. Next route type generation, TypeScript and lint of the changed Playwright config passed. Vitest passed all 274 tests, including 13 live safety controls. The initial Vitest command selected system Python without repository dependencies and failed eight controls. The documented Python 3.11 environment corrected that run configuration.
 
 10D-6B/C/D, independent 10D-6A acceptance, and release remain pending. No persistent QA or production service was used.
+
+### 10D-6A independent acceptance
+
+**Independent PASS at `74fc1cb328de264664feabe3f3c4fed38836635d`.** Claude completed static review and regression testing with zero confirmed P1/P2 defects. Windows/Linux incompatibility blocked that review's live execution. Independent execution on managed Linux completed the three remaining checks at the exact certified revision.
+
+| Execution | Exit | Evidence |
+| --- | ---: | --- |
+| Fresh certification harness | 0 | Exact nonce-bearing FastAPI work item and exact PostgREST event matched. Genuine Supabase Realtime delivered the published Inbox event to both browser contexts. One worker, zero retries. |
+| Controlled failure after disposable database setup | 1 (expected) | Run-owned PostgreSQL container, volume, network and temporary credentials were removed. |
+| Fresh repeat | 0 | The same binding and transport assertions passed on a distinct disposable stack. One worker, zero retries. |
+
+The reviewer independently observed distinct Docker networks and PostgreSQL volumes, loopback-only published ports and removal of the run-owned containers, networks and volumes. The harness verified listener and temporary credential cleanup. Both unauthenticated PostgREST HTTPS probes returned 401. The TLS private key had no group or other permission bits, and the captured logs contained no JWT, unmasked password DSN or private key. No confirmed P1/P2 defects remained.
+
+Draft [PR #27](https://github.com/Vreza75/calitrans_tms/pull/27) was fast-forwarded from `ad7de96df979154a074a07fa48bc108e46401584` to the exact certified revision. All three hosted checks passed at the certified revision in [PR Validation run 13](https://github.com/Vreza75/calitrans_tms/actions/runs/47589255751). This documentation record is local so the PR head stays at the certified revision.
+
+**Remaining scope:** Stage B covers live driver, vehicle, compliance and assignment workflows. Stage C covers distinct-user synchronization and compliance-worker processing. The Stage A Inbox smoke used two contexts with one synthetic identity. Stage D covers human operational acceptance and owner sign-off. Each remaining stage awaits owner authorization. Persistent operational QA, production and release remain outside this acceptance.
+
+### 10D-6B authorization and acceptance
+
+Owner authorized Stage B only from certified PR #27 HEAD `74fc1cb328de264664feabe3f3c4fed38836635d`. Certify the driver, enrollment, vehicle, compliance, eligibility and assignment lifecycles against real FastAPI and disposable PostgreSQL. Require guarded SQL and browser readback, stale-write and overlapping assignment controls, real synthetic role sessions and zero browser retries. Use the Stage A bootstrap and teardown and keep the destructive SQL suite on a separate disposable target. 10D-5 and 10D-6A retain independent PASS. Stage C, Stage D, persistent QA, production, push and merge are excluded.
+
+Run the Linux commands below after the dependency setup in the [Stage A runbook](PHASE_10D_6A_RUNBOOK.md). Each invocation creates its own disposable PostgreSQL 17 instance, validates its identity and removes run-owned resources on exit.
+
+```bash
+.venv/bin/python scripts/certify_10d6a.py --stage-b-db
+.venv/bin/python scripts/certify_10d6a.py --stage-b-legacy
+.venv/bin/python scripts/certify_10d6a.py --stage-b
+```
+
+The browser profile checks the enabled FastAPI against the exact feature-off binding seed and cleans it up before the 10D workflow. It uses real synthetic manager, dispatcher and accounting sessions, the existing command endpoints, a narrowly scoped synthetic compliance approval, and pinned SQL for fixtures and readback. Realtime publishing and browser subscriptions are disabled for the Stage B spec. The existing legacy profile runs Inbox and attachment checks separately. The default harness and intentional failure entry points still exercise Stage A.
+
+| Scope | Evidence in the committed tests |
+| --- | --- |
+| Driver and vehicle | Real profile/contact writes, stale contact rejection, availability, browser end and re-enroll, persisted separate enrollment numbers, same-number truck replacement and historical/current vehicle identities. |
+| Compliance | Unconfigured and mandatory-blocked decisions, expired effective status, verify/reverse/renew, stale verification conflict, separate renewal records, role-filtered browser and API reads and a denied write. |
+| Dispatch | Same-name driver identity, stale truck selection rejection, concurrent overlapping proposals with one winner and an unchanged losing load, eligibility rechecks before acceptance and operational dispatch, decline reason, cancellation and separate reproposal. Browser proposal, acceptance, dispatch progression, completion and release, persisted assignment and status history, Load Workspace timeline and accounting read-only dispatch view. |
+| Narrow edge cases | Existing PostgreSQL suites cover flag combinations, maintenance, enrollment/compliance contention, overlap protection and transition concurrency. Existing unit and mocked suites cover browser scheduling details. |
+
+#### 10D-6B local execution evidence
+
+- Linux managed Docker 29.9.2, PostgreSQL 17, Python 3.11 and Chromium. The enabled browser run exited 0, one scenario with three workflow steps, one worker, zero retries and no skips. The final run took 20.6 seconds in Playwright. It verified exact FastAPI and PostgREST binding, one committed overlapping proposal, no losing-load assignment or projection, actual browser release with persisted completion time, durable transition history and an empty outbound queue.
+- The separate PostgreSQL run passed 100 tests in 13.62 seconds, with no skips. Its enrollment, compliance, assignment and dispatch concurrency tests used a distinct disposable database. The 119 targeted Python safety and sample-data tests, 274 Vitest tests, Python compilation, Next route type generation, TypeScript and changed-file ESLint passed. Strict mocked Playwright passed all 54 tests across eight files with zero retries and excluded the Stage B live spec.
+- The Stage A smoke passed with one worker, zero retries and real Realtime. Its controlled failure exited 1 as designed. The harness verified removal of run-owned resources and temporary credentials on success and controlled failure.
+- Four initial Stage B attempts exited 1 before the final pass. The setup approved the compliance configuration before a change that revokes approval, one locator used the item code in place of its display label, one submit locator selected another load card, and one exploratory assertion expected a non-null `actual_start_at`. The certified application records load movement in status history and sets `actual_end_at` on completion. It leaves `actual_start_at` null in this path, an existing limitation outside the required transition and completion checks. No application change was made. The initial legacy browser run passed 12 of 13 cases, with the remaining case exposing the missing synthetic accounting login in that profile.
+- The corrected feature-off legacy run exited 0 with 13 of 13 Inbox and attachment checks passed in 40.0 seconds, one worker, zero retries and verified teardown. It used the existing synthetic accounting credentials and confirmed the expected Inbox 403 responses.
+
+**10D-6B local workflow verdict: PASS. Independent review pending.** No confirmed P1/P2 findings in the Stage B acceptance scope. The reviewer should reproduce the enabled browser run and separate database run and verify persisted outcomes, the role boundaries, negative cases and cleanup at the exact local implementation revision. There was no persistent QA or production access. Stage C distinct-user Realtime/compliance-worker certification and Stage D human sign-off remain pending.
