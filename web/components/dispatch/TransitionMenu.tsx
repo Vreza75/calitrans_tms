@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 
+import { useAuth } from "@/lib/auth/AuthContext";
 import { ApiError } from "@/lib/api/client";
 import { useOperationalStages, useTransitionLoad } from "@/lib/api/useDispatch";
 import type { LoadListItem } from "@/lib/api/types";
@@ -21,6 +22,7 @@ const CANCELLED_STATUS = "Cancelled";
 // the frontend). A rejected transition surfaces the server's message
 // verbatim rather than attempting to predict it client-side.
 export function TransitionMenu({ load, onClose }: Props) {
+  const { currentUser } = useAuth();
   const { data: stageData, isLoading: isLoadingStages } = useOperationalStages(load.type);
   const transition = useTransitionLoad(load.id);
   const [overrideTarget, setOverrideTarget] = useState("");
@@ -29,7 +31,9 @@ export function TransitionMenu({ load, onClose }: Props) {
 
   const stages = stageData?.stages ?? [];
   const currentIndex = stages.indexOf(load.status);
-  const nextStage = currentIndex >= 0 && currentIndex + 1 < stages.length ? stages[currentIndex + 1] : null;
+  const entersDispatch = currentUser?.owner_operator_features_enabled &&
+    load.status === "Booking Verified" && stages[0] === "Ready to Dispatch";
+  const nextStage = entersDispatch ? stages[0] : currentIndex >= 0 ? stages[currentIndex + 1] : null;
 
   function advanceTo(newStatus: string, options: { override?: boolean; overrideReason?: string } = {}) {
     transition.mutate(

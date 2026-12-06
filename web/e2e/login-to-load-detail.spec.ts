@@ -77,6 +77,12 @@ test("login, view loads list, open load detail", async ({ page }) => {
   await expect(page.getByRole("link", { name: "BKG-124" })).toBeVisible();
 
   await page.getByRole("link", { name: "BKG-124" }).click();
+  // Same cold-start class as TECH_DEBT #16's owner-operator-management.spec.ts
+  // fix: under worker contention the detail route's own JS chunk can take
+  // 2s+ to fetch before it mounts and fires its first API call, delaying
+  // the client-side navigation itself - wait for the actual slow condition
+  // instead of a bigger guessed timeout on the URL/heading assertions below.
+  await page.waitForLoadState("networkidle");
 
   await expect(page).toHaveURL(/\/app\/loads\/124$/);
   await expect(page.getByRole("heading", { name: "Load BKG-124" })).toBeVisible();

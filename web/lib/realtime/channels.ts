@@ -7,6 +7,9 @@ const COLLECTION_CHANNEL_BY_AGGREGATE_TYPE: Record<string, string> = {
   order_intake_item: "inbox",
   dispatch_message: "communications",
   document: "documents",
+  driver_assignment: "loads",
+  driver_enrollment: "enrollments",
+  driver: "drivers",
 };
 
 const RESOURCE_CHANNEL_AGGREGATE_TYPES = new Set(["load"]);

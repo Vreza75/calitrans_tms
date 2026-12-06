@@ -213,17 +213,20 @@ def scratch_database(url: str):
 
 
 def reset_scratch_schema(url: str) -> None:
-    from scripts.run_migrations import run as run_migrations
+    import db_client
+    from scripts import run_migrations
 
-    exit_code = run_migrations(url)
+    db_client.require_destructive_test_target(url)
+    with mock.patch.object(run_migrations, "create_engine", lambda target, **kwargs: db_client.get_engine(target)):
+        exit_code = run_migrations.run(url)
     if exit_code != 0:
         raise RuntimeError(f"Migration run against scratch database failed (exit code {exit_code}).")
 
 
 def reset_scratch_data(url: str) -> None:
+    import db_client
+    db_client.require_destructive_test_target(url)
     with scratch_database(url):
-        import db_client
-
         table_list = ", ".join(RESETTABLE_TABLES)
         db_client.execute(f"TRUNCATE TABLE {table_list} RESTART IDENTITY CASCADE")
 

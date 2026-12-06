@@ -396,6 +396,12 @@ def test_cleanup_wildcard_dataset_id_cannot_broaden_matching(sqlite_engine):
     assert sample_data.list_dataset(sqlite_engine, "baseline-01") == FULL_DATASET_COUNTS
 
 
+def test_seed_rejects_legacy_assignments_when_owner_operator_enabled(monkeypatch):
+    monkeypatch.setenv("OWNER_OPERATOR_FEATURES_ENABLED", "true")
+    with pytest.raises(sample_data.SafetyError, match="legacy assignments"):
+        sample_data.seed(None, "baseline-01")
+
+
 def test_cleanup_is_scoped_across_every_seeded_table(sqlite_engine):
     sample_data.seed(sqlite_engine, "baseline-01")
     sample_data.seed(sqlite_engine, "alternate-01")
@@ -682,3 +688,24 @@ def test_hosts_match_loopback_class_only():
     assert sample_data._hosts_match("127.0.0.1", "::1") is True
     assert sample_data._hosts_match("localhost", "db.example.test") is False
     assert sample_data._hosts_match("db.example.test", "db.other.test") is False
+
+
+
+
+def test_stdin_secret_is_explicit_and_never_falls_back_to_ambient_url(monkeypatch, capsys):
+    import io
+    import sys
+
+    from scripts import sample_data
+
+    dsn = "postgresql://synthetic:fixture@127.0.0.1:55449/calitrans_disposable_fixture"
+    monkeypatch.setenv("CALITRANS_ALLOW_QA_DATA", sample_data.ALLOW_VALUE)
+    monkeypatch.setenv("CALITRANS_QA_DATABASE_IDENTITY", sample_data.target_identity(dsn))
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    args = ["seed", "--environment", "test", "--database-url-stdin", "--dry-run"]
+    assert sample_data.main(args) == 3
+    assert "an explicit database URL is required" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "stdin", io.StringIO(dsn))
+    assert sample_data.main(args) == 0
+    assert dsn not in capsys.readouterr().out

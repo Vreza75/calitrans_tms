@@ -25,6 +25,13 @@ from application.auth.permissions import Permission, require_permission
 def apply_port_houston_data(*, actor: AuthenticatedActor, load_id: int, updates: dict[str, Any], action_type: str) -> None:
     require_permission(actor, Permission.PORT_DATA_APPLY)
 
+    from application.assignments.flags import owner_operator_features_enabled
+    from application.exceptions import ValidationError
+    if owner_operator_features_enabled() and any(
+        key.strip().lower().replace(" ", "_") in {"driver_name", "truck_assigned", "status"} for key in updates
+    ):
+        raise ValidationError("Dispatch assignment and status fields require the guarded workflow.")
+
     if not updates:
         return
 

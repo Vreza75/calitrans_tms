@@ -40,13 +40,21 @@ export function useOperationalStages(serviceFlow: string) {
 // invalidation map (lib/realtime/invalidationMap.ts) already uses for
 // load.status_changed/load.assignment_changed - so a dispatcher's own
 // action updates their screen immediately, without waiting on the
-// realtime round-trip.
+// realtime round-trip. Assignments is included too: a transition that
+// lands the load on its completion status completes the outstanding
+// assignment server-side in the same write (services/
+// dispatch_transition_service.py::apply_transition ->
+// application/assignments/commands.py::complete_assignment_for_load),
+// so this dispatcher's own screen must pick that up immediately rather
+// than waiting on the assignment.status_changed broadcast - same
+// reasoning as useAssignments.ts::useInvalidateLoadAssignments.
 function useInvalidateLoad(loadId: number) {
   const queryClient = useQueryClient();
   return () => {
     queryClient.invalidateQueries({ queryKey: loadKeys.lists() });
     queryClient.invalidateQueries({ queryKey: loadKeys.detail(loadId) });
     queryClient.invalidateQueries({ queryKey: loadKeys.timeline(loadId) });
+    queryClient.invalidateQueries({ queryKey: loadKeys.assignments(loadId) });
   };
 }
 
@@ -63,7 +71,7 @@ export function useAssignDriver(loadId: number) {
     // instead of leaving the stale card/dialog on screen with no hint
     // anything changed underneath it.
     onError: (error) => {
-      if (error instanceof ApiError && error.status === 409) invalidate();
+      if (error instanceof ApiError && error.status === 409) return invalidate();
     },
   });
 }

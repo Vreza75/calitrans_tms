@@ -13,7 +13,7 @@ from db_client import DispatchDatabaseClient, read_df
 from api.auth import MUTATE_OPERATIONS, READ_LOADS, require_role
 from api.body_size_limit import RequestBodySizeLimitMiddleware
 from api.errors import register_error_handlers
-from api.routers import attachments, auth, drivers, health, inbox, jobs, loads, work_items
+from api.routers import assignments, attachments, auth, compliance, drivers, enrollments, health, inbox, jobs, loads, work_items
 from api.routers.loads import MAX_DOCUMENT_UPLOAD_BYTES
 
 app = FastAPI(title="Calitrans TMS Integration API")
@@ -57,7 +57,7 @@ if _allowed_origins:
         CORSMiddleware,
         allow_origins=_allowed_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT"],
+        allow_methods=["GET", "POST", "PUT", "PATCH"],
         allow_headers=["*"],
     )
 
@@ -67,6 +67,9 @@ app.include_router(auth.me_router, prefix="/api/v1")
 app.include_router(work_items.router, prefix="/api/v1")
 app.include_router(loads.router, prefix="/api/v1")
 app.include_router(drivers.router, prefix="/api/v1")
+app.include_router(enrollments.router, prefix="/api/v1")
+app.include_router(compliance.router, prefix="/api/v1")
+app.include_router(assignments.router, prefix="/api/v1")
 app.include_router(attachments.router, prefix="/api/v1")
 app.include_router(inbox.router, prefix="/api/v1")
 app.include_router(jobs.router, prefix="/api/v1")

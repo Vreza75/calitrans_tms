@@ -113,6 +113,47 @@ describe("openAttachment", () => {
     expect(URL.revokeObjectURL).not.toHaveBeenCalled(); // blob never got created, nothing to revoke
   });
 
+  // TECH_DEBT #14: openAttachment() carries the same assertRequestSession
+  // generation guard as apiRequest() (three call sites - after fetch,
+  // after the error-body parse, after the blob conversion), but unlike
+  // apiRequest()'s own dedicated delayed-body tests (api-client.test.ts),
+  // no test previously exercised a credential change while the
+  // attachment download itself was still in flight. This closes that gap
+  // for the guard immediately following the blob conversion - the one a
+  // mid-download credential change would actually race against.
+  it("aborts cleanly if the session changes while the attachment download is in flight, even when the token is reused", async () => {
+    const tab = fakeTab();
+    vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+    const sameToken = () => "test-bearer-token";
+    setTokenGetter(sameToken);
+    let resolveBlob!: (blob: Blob) => void;
+    let blobRequested!: () => void;
+    const started = new Promise<void>((resolve) => { blobRequested = resolve; });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        fakeResponse({
+          contentType: "application/pdf",
+          blob: () => { blobRequested(); return new Promise<Blob>((resolve) => { resolveBlob = resolve; }); },
+        }),
+      ),
+    );
+
+    const request = openAttachment("ref-1", 42);
+    await started;
+    // A credential transition that ends the request session even though
+    // the token string is reused - the same case apiRequest()'s own
+    // delayed-body test proves, exercised here against openAttachment()'s
+    // independent guard.
+    setTokenGetter(sameToken);
+    resolveBlob(new Blob(["pdf bytes"], { type: "application/pdf" }));
+
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+    expect(tab.close).toHaveBeenCalledTimes(1);
+    expect(URL.createObjectURL).not.toHaveBeenCalled(); // the stale blob never becomes a navigable URL
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled(); // nothing was created, nothing to revoke
+  });
+
   it("closes the tab and revokes the object URL immediately if navigating the tab throws", async () => {
     const tab = {
       close: vi.fn(),

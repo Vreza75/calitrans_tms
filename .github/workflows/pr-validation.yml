@@ -1,20 +1,24 @@
 name: PR Validation
 
 # Minimal PR-gate CI: TypeScript, ESLint, frontend unit tests (vitest),
-# and backend tests (pytest). Runs on every pull request so a real,
+# backend tests (pytest), and (Phase 10D-5E E03 remediation) the mocked
+# Playwright browser regression. Runs on every pull request so a real,
 # automated check exists before merging into master - previously there
 # was none (confirmed: no branch protection, no required status checks,
 # no workflow triggered by push or pull_request - see
 # .github/workflows/process-jobs.yml, which is a cron-scheduled
 # production worker runner, not a CI pipeline).
 #
-# Deliberately excludes the Playwright live/realtime acceptance suite
-# (web/e2e/inbox-acceptance-*.spec.ts, inbox-attachment-link.spec.ts,
-# inbox-realtime.spec.ts) - that suite needs a disposable Postgres, a
-# disposable local Supabase Realtime stack, and several synthetic
-# accounts provisioned by hand (see docs/SAMPLE_DATA_GUIDE.md and
-# web/e2e/fixtures/). It stays a manually-run, separately-gated check,
-# not folded into this automatic PR gate.
+# Deliberately excludes the separate LIVE Playwright suite
+# (playwright.live.config.ts: web/e2e/inbox-acceptance-*.spec.ts,
+# inbox-attachment-link.spec.ts, inbox-realtime.spec.ts) - that suite
+# needs the real, persistent operational QA Postgres, a disposable local
+# Supabase Realtime stack, and several synthetic accounts provisioned by
+# hand (see docs/SAMPLE_DATA_GUIDE.md and web/e2e/fixtures/), none of
+# which exist in this runner. It stays a manually-run, separately-gated
+# check (npm run test:e2e:live, after confirming that infrastructure
+# yourself - its own globalSetup fails closed without both an explicit
+# opt-in and a reachable target), never folded into this automatic PR gate.
 #
 # No DATABASE_URL, no CALITRANS_ALLOW_QA_DATA, no production secret of
 # any kind is set anywhere in this workflow - backend tests run exactly
@@ -105,5 +109,54 @@ jobs:
       - name: ESLint
         run: npm run lint
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements-dev.lock.txt
+
+      - name: Install Python dependencies for Vitest safety controls
+        working-directory: .
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+
       - name: Vitest
+        env:
+          CALITRANS_E2E_PYTHON_EXE: python
         run: npx vitest run
+
+  e2e-mocked:
+    name: Frontend (Playwright, mocked browser regression)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Playwright (mocked browser regression)
+        # playwright.config.ts's own webServer builds and starts a
+        # prebuilt production server (Phase 10D-5E E02 remediation) -
+        # no live FastAPI/Postgres/Supabase anywhere in this job, by
+        # design (see that config's and playwright.live.config.ts's own
+        # comments for the mocked/live split this relies on).
+        run: npm run test:e2e:mocked:certify
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: web/test-results/
+          retention-days: 7

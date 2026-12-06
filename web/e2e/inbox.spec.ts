@@ -90,6 +90,7 @@ test("login, view Operations Inbox, open work item, view detail", async ({ page 
   await page.getByLabel("Email").fill("dispatcher@calitrans.test");
   await page.getByLabel("Password").fill("correct-password");
   await page.getByRole("button", { name: "Sign In" }).click();
+  await expect(page).toHaveURL(/\/app\/loads$/);
 
   await page.goto("/app/inbox");
 
@@ -142,6 +143,7 @@ test("a role without work_item:manage sees action buttons disabled", async ({ pa
   await page.getByLabel("Email").fill("accounting@calitrans.test");
   await page.getByLabel("Password").fill("correct-password");
   await page.getByRole("button", { name: "Sign In" }).click();
+  await expect(page).toHaveURL(/\/app\/loads$/);
 
   await page.goto("/app/inbox?id=42");
 

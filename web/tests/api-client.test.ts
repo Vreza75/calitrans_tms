@@ -75,6 +75,29 @@ describe("apiClient", () => {
     expect(handler).toHaveBeenCalledOnce();
   });
 
+  it.each([200, 401])("discards a delayed %i body across session generations even if the token is reused", async (status) => {
+    const handler = vi.fn();
+    const oldSessionToken = () => "same-token";
+    setTokenGetter(oldSessionToken);
+    setUnauthorizedHandler(handler);
+    const response = jsonResponse({}, status);
+    let resolveBody!: (value: object) => void;
+    let bodyRead!: () => void;
+    const started = new Promise<void>((resolve) => { bodyRead = resolve; });
+    vi.spyOn(response, "json").mockImplementation(() => {
+      bodyRead();
+      return new Promise((resolve) => { resolveBody = resolve; });
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+
+    const request = apiClient.get("/api/v1/drivers/1/compliance/history");
+    await started;
+    setTokenGetter(oldSessionToken);
+    resolveBody({ identifier: "obsolete" });
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it("sends a JSON body and Content-Type header for POST requests", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ ok: true }));
 

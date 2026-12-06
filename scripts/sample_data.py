@@ -253,7 +253,10 @@ def _upsert_named(conn: Connection, *, table: str, key_column: str, key_value: s
     return int(row_id), True
 
 
-def seed(engine: Engine, dataset: str) -> Summary:
+def seed(engine: Engine, dataset: str, *, transaction=None) -> Summary:
+    from application.assignments.flags import owner_operator_features_enabled
+    if owner_operator_features_enabled():
+        raise SafetyError("Sample seeding creates legacy assignments and is disabled while owner-operator safeguards are enabled.")
     tag = marker(dataset)
     summary = Summary()
     tables = _tables(engine)
@@ -262,7 +265,7 @@ def seed(engine: Engine, dataset: str) -> Summary:
     if missing:
         raise RuntimeError(f"Required migrated tables are missing: {', '.join(missing)}")
 
-    with engine.begin() as conn:
+    with (transaction or engine.begin)() as conn:
         customer_id, created = _upsert_named(
             conn, table="customers", key_column="company_name", key_value=f"{tag} Fictional Shipper",
             values={"contact_name": "QA Contact", "email": f"qa+{dataset}-shipper@example.invalid", "phone": "+1-202-555-0100"},
@@ -407,11 +410,11 @@ def validate_dataset(engine: Engine, dataset: str) -> tuple[str, dict[str, Any]]
     return ("complete" if is_complete else "partial"), counts
 
 
-def cleanup(engine: Engine, dataset: str) -> Summary:
+def cleanup(engine: Engine, dataset: str, *, transaction=None) -> Summary:
     pattern = _dataset_prefix_pattern(dataset)
     summary = Summary()
     tables = _tables(engine)
-    with engine.begin() as conn:
+    with (transaction or engine.begin)() as conn:
         # Children before parents (FK order, unchanged from before this fix):
         # operations_tasks references order_intake/loads; drivers references
         # carriers. Only the WHERE-clause pattern changed below, not this
@@ -433,7 +436,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("seed", "validate", "list", "cleanup", "reset"))
     parser.add_argument("--dataset", default="baseline-01")
-    parser.add_argument("--database-url", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--database-url")
+    target.add_argument("--database-url-stdin", action="store_true",
+                        help="Read the explicit database URL from standard input.")
+    parser.add_argument("--disposable-test", action="store_true",
+                        help="Require a verified run-specific test database and use a pinned engine.")
     parser.add_argument("--environment", choices=sorted(SAFE_ENVIRONMENTS), required=True)
     parser.add_argument("--dry-run", action="store_true")
     return parser
@@ -441,12 +449,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    database_url = sys.stdin.read().strip() if args.database_url_stdin else args.database_url
+    if not database_url:
+        print("REFUSED: an explicit database URL is required", file=sys.stderr)
+        return 3
     if not DATASET_RE.fullmatch(args.dataset):
         print("ERROR: dataset must match [a-z0-9][a-z0-9-]{2,39}", file=sys.stderr)
         return 2
     try:
         identity = assert_safe_target(
-            database_url=args.database_url,
+            database_url=database_url,
             environment=args.environment,
             expected_identity=os.environ.get("CALITRANS_QA_DATABASE_IDENTITY", ""),
             allow_value=os.environ.get("CALITRANS_ALLOW_QA_DATA", ""),
@@ -460,17 +472,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"DRY RUN: {args.command} would operate only on marker {marker(args.dataset)}")
         return 0
 
-    engine = create_engine(args.database_url, pool_pre_ping=True)
+    write_options = {}
+    if args.disposable_test:
+        from db_client import get_engine, require_destructive_test_target, verified_destructive_test_transaction
+
+        try:
+            require_destructive_test_target(database_url)
+            engine = get_engine(database_url)
+            write_options["transaction"] = lambda: verified_destructive_test_transaction(database_url)
+        except RuntimeError:
+            print("REFUSED: disposable database verification failed", file=sys.stderr)
+            return 3
+    else:
+        engine = create_engine(database_url, pool_pre_ping=True)
     try:
         with engine.connect() as conn:
             _verify_live_identity(conn, identity)
         if args.command == "seed":
-            result: Any = seed(engine, args.dataset)
+            result: Any = seed(engine, args.dataset, **write_options)
         elif args.command == "cleanup":
-            result = cleanup(engine, args.dataset)
+            result = cleanup(engine, args.dataset, **write_options)
         elif args.command == "reset":
-            cleanup(engine, args.dataset)
-            result = seed(engine, args.dataset)
+            cleanup(engine, args.dataset, **write_options)
+            result = seed(engine, args.dataset, **write_options)
         elif args.command == "validate":
             status, detail = validate_dataset(engine, args.dataset)
             result = detail

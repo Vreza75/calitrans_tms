@@ -40,6 +40,13 @@ class TransitionLoadIn(BaseModel):
     truck: str | None = None
     override: bool = False
     override_reason: str = ""
+    # Phase 10D-4 - see AssignDriverIn's matching fields; same additive,
+    # all-optional, no-default-window contract.
+    chassis: str | None = None
+    driver_id: int | None = None
+    planned_starts_at: str | None = None
+    planned_ends_at: str | None = None
+    appointment_at: str | None = None
 
 
 class TransitionResultOut(BaseModel):
@@ -61,6 +68,18 @@ class AssignDriverIn(BaseModel):
     # existing callers that don't send them keep today's behavior.
     expected_driver: str | None = None
     expected_truck: str | None = None
+    expected_enrollment_id: int | None = None
+    expected_enrollment_version: int | None = None
+    # Phase 10D-4 (plan Sec2.4c/Sec2.11) - additive, all optional. A caller
+    # that omits driver_id gets today's unchanged behavior regardless of
+    # any flag. driver_id, when present, MUST come with both window
+    # fields - no all-day default (finding #8); application/loads/
+    # commands.py::transition_load enforces this, not a Pydantic default.
+    driver_id: int | None = None
+    planned_starts_at: str | None = None
+    planned_ends_at: str | None = None
+    appointment_at: str | None = None
+    chassis: str | None = None
 
 
 class CreateLoadIn(BaseModel):
