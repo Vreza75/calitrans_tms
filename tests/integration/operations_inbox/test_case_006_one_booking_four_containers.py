@@ -10,7 +10,7 @@ sync_operations_email_engine pipeline this harness drives. So this file
 certifies two things separately:
   1. Automated intake correctly parses container_qty=4/size=40HC and keeps
      New Booking classification despite passive BOL/invoice language.
-  2. create_container_work_orders (the dispatcher-confirmed child-load
+  2. approve_container_movements (the dispatcher-confirmed child-load
      creation function) is idempotent and creates exactly 4 correctly
      sequenced child loads - called directly, simulating dispatcher
      confirmation the same way CASE-001..005 simulate order approval via
@@ -19,6 +19,10 @@ certifies two things separately:
 import os
 
 import pytest
+from sqlalchemy import text
+
+from application.auth.models import AuthenticatedActor, Role
+from application.work_items.movement_commands import approve_container_movements
 
 from tests.integration.operations_inbox.harness import (
     require_scratch_database_url,
@@ -47,6 +51,28 @@ DRAFT = {
     "container_size": "40HC",
     "commodity": "RESIN NON HAZ",
 }
+
+
+def _approve(intake_id, fields):
+    from db_client import transaction
+
+    with transaction() as conn:
+        conn.execute(text("""
+            insert into order_intake_drafts (
+                conversation_key, created_from_intake_id, last_intake_id,
+                container_qty, dispatcher_confirmed_at, customer, booking_number,
+                reference_number, service_flow, container_size, full_return_terminal,
+                empty_pickup_location, commodity
+            ) values (
+                :booking_number, :intake_id, :intake_id, 4, now(), :customer, :booking_number,
+                :reference_number, :service_flow, :container_size, :full_return_terminal,
+                :empty_pickup_location, :commodity
+            )
+        """), {**fields, "intake_id": intake_id})
+    return approve_container_movements(
+        actor=AuthenticatedActor("case006@example.invalid", Role.DISPATCHER),
+        intake_id=intake_id, conversation_key=fields["booking_number"], expected_quantity=4,
+    )
 
 
 def test_case_006_passes_clean():
@@ -85,27 +111,8 @@ def test_case_006_child_load_creation_is_idempotent_and_creates_exactly_four():
 
     with scratch_database(url):
         import db_client
-        from services.operations_multi_container_service import create_container_work_orders
-
-        # Clean slate for this sub-test: no loads yet for this booking.
-        db_client.execute(
-            "delete from loads where parent_booking_key = :key",
-            {"key": "RICGX1235800"},
-        )
-
-        first = create_container_work_orders(
-            intake_id=intake_id,
-            draft=DRAFT,
-            conversation_key="RICGX1235800",
-            subject="FCL Sea Freight Booking Confirmation - RICGX1235800",
-            sender="bookings@fleurdelis.example.com",
-            container_qty=4,
-            containers_created=0,
-        )
-        assert sorted(first["created_load_ids"]) == first["created_load_ids"]
-        assert len(first["created_load_ids"]) == 4
-        assert first["errors"] == []
-        assert first["containers_created"] == 4
+        first = _approve(intake_id, DRAFT)
+        assert len(first.created_load_ids) == len(set(first.created_load_ids)) == 4
 
         loads_df = db_client.read_df(
             """
@@ -121,18 +128,12 @@ def test_case_006_child_load_creation_is_idempotent_and_creates_exactly_four():
         assert loads_df["is_placeholder_container"].all()
         assert loads_df["container_number"].isna().all()
 
-        second = create_container_work_orders(
-            intake_id=intake_id,
-            draft=DRAFT,
-            conversation_key="RICGX1235800",
-            subject="FCL Sea Freight Booking Confirmation - RICGX1235800",
-            sender="bookings@fleurdelis.example.com",
-            container_qty=4,
-            containers_created=first["containers_created"],
+        second = approve_container_movements(
+            actor=AuthenticatedActor("case006@example.invalid", Role.DISPATCHER),
+            intake_id=intake_id, conversation_key=DRAFT["booking_number"], expected_quantity=4,
         )
-        assert second["created_load_ids"] == []
-        assert second["errors"] == []
-        assert second["containers_created"] == 4
+        assert second.created_load_ids == ()
+        assert second.load_ids_by_slot == first.load_ids_by_slot
 
 
 def test_case_006_full_return_terminal_survives_the_real_production_path():
@@ -146,14 +147,13 @@ def test_case_006_full_return_terminal_survives_the_real_production_path():
     projection does (parsed.get("Full Return Terminal") ->
     draft["full_return_terminal"]) instead of hand-typing the string, and
     proves that projected value survives all the way through
-    create_container_work_orders' persisted loads."""
+    approve_container_movements' persisted loads."""
     report = run_case(CASE_ID)
     intake_id = report.actual["_row_ids"][0]
     url = require_scratch_database_url()
 
     with scratch_database(url):
         import db_client
-        from services.operations_multi_container_service import create_container_work_orders
 
         row = db_client.read_df(
             "select parsed_data from order_intake where id = :id",
@@ -182,17 +182,8 @@ def test_case_006_full_return_terminal_survives_the_real_production_path():
         )
 
         # 3/4. create/update payload + persisted load field.
-        result = create_container_work_orders(
-            intake_id=intake_id,
-            draft=production_equivalent_draft,
-            conversation_key="RICGX1235800",
-            subject="FCL Sea Freight Booking Confirmation - RICGX1235800",
-            sender="bookings@fleurdelis.example.com",
-            container_qty=4,
-            containers_created=0,
-        )
-        assert result["errors"] == []
-        assert len(result["created_load_ids"]) == 4
+        result = _approve(intake_id, production_equivalent_draft)
+        assert len(result.created_load_ids) == 4
 
         loads_df = db_client.read_df(
             "select full_return_terminal from loads where parent_booking_key = :key",

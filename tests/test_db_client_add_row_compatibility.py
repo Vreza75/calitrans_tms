@@ -36,13 +36,13 @@ def sqlite_loads_db(monkeypatch, tmp_path):
             text(
                 "create table loads ("
                 "id integer primary key autoincrement, type text, booking_number text, "
-                "status text, source_intake_id integer)"
+                "status text, source_intake_id integer, source_movement_slot integer)"
             )
         )
         conn.execute(
             text(
                 "create unique index ux_loads_source_intake_id "
-                "on loads (source_intake_id) where source_intake_id is not null"
+                "on loads (source_intake_id) where source_intake_id is not null and source_movement_slot is null"
             )
         )
         conn.execute(
