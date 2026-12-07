@@ -67,8 +67,9 @@ def _stub_no_load_match(monkeypatch) -> None:
     Supabase instance. Load-matching behavior is not what these tests
     verify; only that a match found for a *legitimately trusted* field
     never comes from *audit-only* content and never opens a case."""
-    monkeypatch.setattr(operations_inbox_service, "find_matching_load", lambda *a, **k: (None, 0))
-    monkeypatch.setattr(operations_inbox_service, "find_load_match_candidates", lambda *a, **k: [])
+    from services.load_matching_service import LoadMatch
+
+    monkeypatch.setattr(operations_inbox_service, "resolve_load_match", lambda *a, **k: LoadMatch("no_match"))
 
 
 def scope_of(body: str):

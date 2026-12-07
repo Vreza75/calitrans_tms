@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
 
+from sqlalchemy import text
+
 from db_client import read_df
+from services.email_parser import extract_latest_email_body
+from services.operations_field_service import extract_operational_fields
 from utils.text_helpers import safe_str
 
 
@@ -146,219 +151,144 @@ def _extract_load_id_hint(text: str) -> str:
     return match.group(1) if match else ""
 
 
-def _extract_date_hint(text: str) -> str:
-    match = re.search(r"\b(\d{1,2}/\d{1,2}(?:/\d{2,4})?)\b", str(text or ""))
-    if not match:
-        return ""
+@dataclass(frozen=True)
+class LoadMatch:
+    outcome: str
+    candidates: tuple[dict, ...] = ()
 
-    parsed = pd.to_datetime(match.group(1), errors="coerce")
-    if pd.isna(parsed):
-        return ""
+    @property
+    def load_id(self) -> int | None:
+        return self.candidates[0]["Load ID"] if self.outcome == "unique_match" else None
 
-    return parsed.strftime("%Y-%m-%d")
-
-
-def _row_match_text(row: dict, column: str) -> str:
-    return safe_str(row.get(column, "")).upper()
+    @property
+    def confidence(self) -> int:
+        return self.candidates[0]["Match Score"] if self.candidates else 0
 
 
-def _score_load_match_row(row: dict, search: dict) -> tuple[int, list[str]]:
-    score = 0
-    reasons: list[str] = []
+_IDENTIFIERS = {
+    "booking_number": ("Booking Number", 100),
+    "container_number": ("Container Number", 98),
+    "reference_number": ("Reference Number", 90),
+}
 
-    checks = [
-        ("booking", "booking_number", 100, "Booking"),
-        ("container", "container_number", 98, "Container"),
-        ("reference", "reference_number", 90, "Reference"),
-        ("load_id", "id", 95, "Load ID"),
-        ("load_id", "load_id", 90, "External Load ID"),
-        ("vessel", "vessel_name", 65, "Vessel"),
-    ]
 
-    for search_key, column, points, label in checks:
-        needle = safe_str(search.get(search_key, "")).upper()
-        haystack = _row_match_text(row, column)
+def _normalized(value: Any) -> str:
+    return safe_str(value).strip().upper()
 
-        if needle and haystack and (needle == haystack or needle in haystack):
-            score = max(score, points)
-            reasons.append(label)
 
-    customer = safe_str(search.get("customer", "")).lower()
-    row_customer = safe_str(row.get("customer", "")).lower()
+def resolve_load_match(
+    tokens: dict,
+    parsed: dict | None = None,
+    subject: str = "",
+    body: str = "",
+    *,
+    conn=None,
+) -> LoadMatch:
+    """Resolve exact operational identifiers in customer scope.
 
-    date_hint = safe_str(search.get("date", ""))
-    row_date = safe_str(row.get("delivery_need_date", ""))
-    date_matches = bool(date_hint and date_hint in row_date)
+    Retrieve all matching rows before deciding uniqueness. List-display
+    limits, row recency, and weak similarity cannot break a tie.
+    """
+    parsed = parsed or {}
+    extracted = extract_operational_fields(subject=subject, newest_message=extract_latest_email_body(body, include_signature=False))
+    evidence = [*extracted["candidates"], *(parsed.get("_field_candidates") or [])]
+    identifiers = {}
+    for column, (field, _) in _IDENTIFIERS.items():
+        values = {
+            _normalized(value) for value in (tokens.get(column), parsed.get(field))
+            if _normalized(value)
+        }
+        # Check every validated booking label before using the selected value.
+        # Container lists and reference provenance remain in the parser output.
+        if column == "booking_number":
+            values.update(
+                _normalized(candidate["value"]) for candidate in evidence
+                if isinstance(candidate, dict) and candidate.get("field") == field
+                and candidate.get("valid") and candidate.get("source") != "quoted_history"
+                and _normalized(candidate.get("value"))
+            )
+        if len(values) > 1:
+            return LoadMatch("conflicting_identifiers")
+        if values:
+            identifiers[column] = next(iter(values))
 
-    if customer and len(customer) >= 4 and customer in row_customer:
-        score = max(score, 55)
-        reasons.append("Customer")
+    load_id = _extract_load_id_hint(f"{subject} {body}")
+    if not identifiers and not load_id:
+        return LoadMatch("insufficient_evidence")
 
-        if date_matches:
-            score = max(score, 82)
-            reasons.append("Date")
+    predicates = [f"upper(btrim({column})) = :{column}" for column in identifiers]
+    params = dict(identifiers)
+    if load_id:
+        predicates.append("(cast(id as text) = :load_id or upper(btrim(load_id)) = :load_id)")
+        params["load_id"] = load_id
+    sql = (
+        "select id, load_id, booking_number, container_number, reference_number, customer, "
+        "status, driver_name, pickup_appointment, delivery_appointment, vessel_name "
+        f"from loads where {' or '.join(predicates)} order by id"
+    )
+    try:
+        if conn is None:
+            rows = read_df(sql, params).to_dict("records")
+        else:
+            rows = conn.execute(text(sql), params).mappings().all()
+    except Exception:
+        return LoadMatch("lookup_unavailable")
 
-    elif date_matches:
-        score = max(score, 45)
-        reasons.append("Date")
+    customer = _normalized(parsed.get("Customer"))
+    if not customer:
+        return LoadMatch("unresolved_customer")
+    if not rows:
+        return LoadMatch("no_match")
 
-    return score, reasons
+    scoped = [row for row in rows if _normalized(row.get("customer")) == customer]
+    if not scoped:
+        if any(not _normalized(row.get("customer")) for row in rows):
+            return LoadMatch("unresolved_customer")
+        return LoadMatch("customer_mismatch")
+
+    candidates = []
+    for row in scoped:
+        matches = [
+            (field, score) for column, (field, score) in _IDENTIFIERS.items()
+            if column in identifiers and _normalized(row.get(column)) == identifiers[column]
+        ]
+        if len(matches) != len(identifiers):
+            continue
+        if load_id:
+            if load_id not in {str(row["id"]), _normalized(row.get("load_id"))}:
+                continue
+            matches.append(("Load ID", 95))
+        candidates.append({
+            "Load ID": int(row["id"]),
+            "External Load ID": safe_str(row.get("load_id")),
+            "Booking Number": safe_str(row.get("booking_number")),
+            "Container Number": safe_str(row.get("container_number")),
+            "Reference Number": safe_str(row.get("reference_number")),
+            "Customer": safe_str(row.get("customer")),
+            "Status": safe_str(row.get("status")),
+            "Driver": safe_str(row.get("driver_name")),
+            "Pickup Appointment": safe_str(row.get("pickup_appointment")),
+            "Delivery Appointment": safe_str(row.get("delivery_appointment")),
+            "Vessel": safe_str(row.get("vessel_name")),
+            "Match Score": max(score for _, score in matches),
+            "Match Reason": ", ".join(field for field, _ in matches),
+        })
+    if not candidates:
+        return LoadMatch("conflicting_identifiers")
+    return LoadMatch("unique_match" if len(candidates) == 1 else "ambiguous", tuple(candidates))
 
 
 def find_load_match_candidates(
-    tokens: dict,
-    parsed: dict | None = None,
-    subject: str = "",
-    body: str = "",
-    limit: int = 5,
+    tokens: dict, parsed: dict | None = None, subject: str = "", body: str = "", limit: int = 5,
 ) -> list[dict]:
-    parsed = parsed or {}
-    text = f"{subject or ''} {body or ''} {parsed}"
-
-    columns = existing_load_columns()
-
-    select_columns = [
-        column
-        for column in [
-            "id",
-            "load_id",
-            "booking_number",
-            "reference_number",
-            "container_number",
-            "customer",
-            "delivery_need_date",
-            "status",
-            "driver_name",
-            "pickup_appointment",
-            "delivery_appointment",
-            "vessel_name",
-            "updated_at",
-        ]
-        if column in columns
-    ]
-
-    if "id" not in select_columns:
-        return []
-
-    search = {
-        "booking": safe_str(tokens.get("booking_number") or parsed.get("Booking Number", "")),
-        "container": safe_str(tokens.get("container_number") or parsed.get("Container Number", "")),
-        "reference": safe_str(tokens.get("reference_number") or parsed.get("Reference Number", "")),
-        "load_id": _extract_load_id_hint(text),
-        "customer": safe_str(parsed.get("Customer", "")),
-        "date": _extract_date_hint(text),
-        "vessel": safe_str(parsed.get("Vessel", "") or parsed.get("Vessel Name", "")),
-    }
-
-    conditions: list[str] = []
-    params: dict[str, Any] = {"limit": max(int(limit) * 4, 20)}
-
-    if search["booking"] and "booking_number" in columns:
-        conditions.append("lower(coalesce(booking_number, '')) like lower(:booking_like)")
-        params["booking_like"] = f"%{search['booking']}%"
-
-    if search["container"] and "container_number" in columns:
-        conditions.append("lower(coalesce(container_number, '')) like lower(:container_like)")
-        params["container_like"] = f"%{search['container']}%"
-
-    if search["reference"] and "reference_number" in columns:
-        conditions.append("lower(coalesce(reference_number, '')) like lower(:reference_like)")
-        params["reference_like"] = f"%{search['reference']}%"
-
-    if search["load_id"]:
-        conditions.append("cast(id as text) = :load_id")
-        params["load_id"] = search["load_id"]
-
-        if "load_id" in columns:
-            conditions.append("lower(coalesce(load_id, '')) = lower(:external_load_id)")
-            params["external_load_id"] = search["load_id"]
-
-    if search["customer"] and len(search["customer"]) >= 4 and "customer" in columns:
-        conditions.append("lower(coalesce(customer, '')) like lower(:customer_like)")
-        params["customer_like"] = f"%{search['customer']}%"
-
-    if search["vessel"] and "vessel_name" in columns:
-        conditions.append("lower(coalesce(vessel_name, '')) like lower(:vessel_like)")
-        params["vessel_like"] = f"%{search['vessel']}%"
-
-    if not conditions:
-        return []
-
-    order_clause = "updated_at desc nulls last, id desc" if "updated_at" in columns else "id desc"
-
-    try:
-        match_df = read_df(
-            f"""
-            select {", ".join(select_columns)}
-            from loads
-            where {" or ".join(conditions)}
-            order by {order_clause}
-            limit :limit
-            """,
-            params,
-        )
-    except Exception:
-        return []
-
-    candidates: list[dict] = []
-
-    for _, row in match_df.iterrows():
-        row_dict = row.to_dict()
-        score, reasons = _score_load_match_row(row_dict, search)
-
-        if score <= 0:
-            continue
-
-        candidates.append(
-            {
-                "Load ID": int(row_dict["id"]),
-                "External Load ID": safe_str(row_dict.get("load_id", "")),
-                "Booking Number": safe_str(row_dict.get("booking_number", "")),
-                "Container Number": safe_str(row_dict.get("container_number", "")),
-                "Reference Number": safe_str(row_dict.get("reference_number", "")),
-                "Customer": safe_str(row_dict.get("customer", "")),
-                "Status": safe_str(row_dict.get("status", "")),
-                "Driver": safe_str(row_dict.get("driver_name", "")),
-                "Pickup Appointment": safe_str(row_dict.get("pickup_appointment", "")),
-                "Delivery Appointment": safe_str(row_dict.get("delivery_appointment", "")),
-                "Vessel": safe_str(row_dict.get("vessel_name", "")),
-                "Match Score": int(score),
-                "Match Reason": ", ".join(reasons),
-            }
-        )
-
-    candidates = sorted(candidates, key=lambda item: item["Match Score"], reverse=True)
-    return candidates[: int(limit)]
+    return list(resolve_load_match(tokens, parsed, subject, body).candidates[:limit])
 
 
 def find_matching_load(
-    tokens: dict,
-    parsed: dict | None = None,
-    subject: str = "",
-    body: str = "",
+    tokens: dict, parsed: dict | None = None, subject: str = "", body: str = "",
 ) -> tuple[int | None, int]:
-    candidates = find_load_match_candidates(
-        tokens,
-        parsed=parsed,
-        subject=subject,
-        body=body,
-        limit=5,
-    )
-
-    if not candidates:
-        return None, 0
-
-    top = candidates[0]
-    top_score = int(top.get("Match Score", 0) or 0)
-    second_score = int(candidates[1].get("Match Score", 0) or 0) if len(candidates) > 1 else 0
-
-    if top_score >= 90 and top_score - second_score >= 5:
-        return int(top["Load ID"]), top_score
-
-    if top_score >= 98:
-        return int(top["Load ID"]), top_score
-
-    return None, top_score
+    result = resolve_load_match(tokens, parsed, subject, body)
+    return result.load_id, result.confidence
 
 
 def _clean_ai_context_value(value: Any) -> str:
