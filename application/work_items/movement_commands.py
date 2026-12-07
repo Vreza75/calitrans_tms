@@ -19,6 +19,14 @@ class MovementApproval:
     created_load_ids: tuple[int, ...]
 
 
+# Lifecycle states that make a draft/intake ineligible for approval. Checked
+# before any business write so a cancelled or rejected source can never
+# produce child loads, even if it still carries a confirmed quantity.
+_INELIGIBLE_DRAFT_STATUSES = {"cancelled"}
+_INELIGIBLE_INTAKE_STATUSES = {"rejected", "duplicate"}
+_INELIGIBLE_REVIEW_STATUSES = {"order cancelled"}
+
+
 def approve_container_movements(
     *, actor: AuthenticatedActor, intake_id: int, conversation_key: str, expected_quantity: int,
 ) -> MovementApproval:
@@ -31,7 +39,8 @@ def approve_container_movements(
             if draft is None:
                 raise NotFoundError("Booking draft not found.")
             intake = conn.execute(text("""
-                select id, case_id, source_subject, source_sender, conversation_key, filename, file_path, parsed_data
+                select id, case_id, source_subject, source_sender, conversation_key, filename, file_path,
+                       parsed_data, intake_status, review_status
                 from order_intake where id = :id for update
             """), {"id": intake_id}).mappings().one_or_none()
             if intake is None:
@@ -44,6 +53,13 @@ def approve_container_movements(
 
 
 def _approve_locked(conn, actor, intake, draft, expected_quantity):
+    if safe_str(draft["draft_status"]).strip().casefold() in _INELIGIBLE_DRAFT_STATUSES:
+        raise ConflictError("Booking draft was cancelled and cannot be approved.")
+    if safe_str(intake["intake_status"]).strip().casefold() in _INELIGIBLE_INTAKE_STATUSES:
+        raise ConflictError("Originating intake is rejected or a duplicate and cannot be approved.")
+    if safe_str(intake["review_status"]).strip().casefold() in _INELIGIBLE_REVIEW_STATUSES:
+        raise ConflictError("Originating intake was cancelled and cannot be approved.")
+
     quantity = draft["container_qty"]
     if not draft["dispatcher_confirmed_at"] or quantity is None or quantity != expected_quantity:
         raise ConflictError("Confirm the current movement quantity before approving the booking.")

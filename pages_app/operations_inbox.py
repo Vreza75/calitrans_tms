@@ -2961,6 +2961,10 @@ def _render_active_pending_order_draft_panel(
             quantity=container_qty, remaining=remaining_to_create, disabled=create_child_loads_disabled,
         )
 
+
+def _ops_extract_ai_reply_draft(ai_suggestion: dict | None) -> str:
+    """Pull a usable reply body out of an AI suggestion payload, regardless
+    of which key the configured agent used for it."""
     if not isinstance(ai_suggestion, dict):
         return ""
 
@@ -2987,6 +2991,7 @@ def _render_active_pending_order_draft_panel(
                 return ops._safe_str(value).strip()
 
     return ""
+
 
 def _ops_new_outbound_message_id(selected_id: int) -> str:
     """

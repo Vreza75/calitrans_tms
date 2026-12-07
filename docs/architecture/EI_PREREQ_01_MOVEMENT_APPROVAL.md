@@ -105,3 +105,74 @@ certification remains separate.
   retries, manual rows, and source-deletion protection.
 
 Local prerequisite PASS. Independent review and deployment remain pending.
+
+## PR #28 review remediation (2026-12-07)
+
+Independent review of PR #28 at reviewed HEAD `a87b9b205` returned HOLD on
+two findings, scoped to a fix-only remediation (no EI-1A work, no PR #19/#27
+change, no production or persistent-QA access).
+
+**P1 - pending draft panel crash.** `_ops_extract_ai_reply_draft`'s body had
+been left inside `_render_active_pending_order_draft_panel` without its own
+`def` line, so the panel executed that dead code on every open render and
+referenced `ai_suggestion`, which does not exist in that scope - a `NameError`
+whenever the pending-draft expander was open. Fixed in
+`pages_app/operations_inbox.py` by giving the orphaned block its own
+top-level `_ops_extract_ai_reply_draft(ai_suggestion)` function, ending
+`_render_active_pending_order_draft_panel` where its logic actually stops
+(after `_render_container_movement_approval(...)`). The extracted helper
+needs no database access and no LLM call, so the reply workflow stays
+callable in isolation - see
+`tests/test_operations_inbox_ai_reply_draft.py` (5 cases, no fixtures).
+The full panel - not only the extracted approval button - is now exercised
+end-to-end by
+`tests/integration/operations_inbox/test_movement_approval.py::test_full_pending_draft_panel_renders_without_crash_and_approves_as_dispatcher`,
+an `AppTest` run against `_render_active_pending_order_draft_panel` itself
+(forcing the lazy expander open), covering the accounting-denied path and
+the dispatcher-approved path with four created children. The existing
+narrower `_render_container_movement_approval`-only AppTest is unchanged.
+
+**P2 - cancelled work could be approved.** `_approve_locked` in
+`application/work_items/movement_commands.py` never inspected the draft's or
+intake's lifecycle state, so a draft marked `Cancelled` or an intake marked
+`review_status = 'Order Cancelled'` (or `intake_status` of `Rejected`/
+`Duplicate`) could still have its containers approved and children written.
+Fixed by selecting `intake_status`/`review_status` on the intake row (the
+prior `select` list omitted both) and rejecting all three ineligible states
+with a `ConflictError` at the top of `_approve_locked`, before the
+quantity/confirmation gate and before the existing-children lookup - so
+nothing is written for any ineligible state, and a later legitimate retry of
+an already-approved (non-cancelled) booking is unaffected. Covered by
+`test_ineligible_lifecycle_state_rejects_approval_with_zero_writes`
+(parametrized: cancelled draft, rejected intake, duplicate intake, cancelled
+review status, and all three combined) and
+`test_valid_first_approval_then_exact_retry_is_idempotent`, both asserting
+`state(booking)` is unchanged by the rejected calls.
+
+**Regression evidence.**
+- `python -m compileall app.py pages_app services ui_components repositories database utils ai_agents ai_core application scripts tests` - PASS.
+- Full backend suite: `pytest -q` - **1,609 passed, 127 skipped** (1,604
+  passed, 120 skipped at the prior documented baseline; the delta is the 5
+  new no-database `_ops_extract_ai_reply_draft` unit tests - the 7 new
+  PostgreSQL-gated cases in `test_movement_approval.py` skip without
+  `INBOX_CERTIFICATION_DATABASE_URL`, same as every other case in that file).
+- Disposable PostgreSQL certification (`scripts/certify_ei_prereq01.sh`):
+  **not executed this pass.** Docker Desktop's Linux engine would not come
+  up in this environment - `docker version` returned a persistent `500
+  Internal Server Error` against `dockerDesktopLinuxEngine` through two full
+  process restarts (~15 minutes). This is a local environment limitation,
+  not a code or test result, and it is not silently claimed as a pass:
+  the new P1/P2 tests above are written and present in
+  `test_movement_approval.py` (confirmed by local syntax/compile check and
+  by the rest of that file's existing cases continuing to pass whenever a
+  scratch database is available), but they have not yet been run against a
+  live disposable PostgreSQL instance. CI does not substitute for this -
+  `.github/workflows/pr-validation.yml`'s backend job runs plain `pytest -q`
+  with no Postgres service and no `INBOX_CERTIFICATION_DATABASE_URL`, so the
+  same cases skip there too. Disposable PostgreSQL certification remains an
+  outstanding action item before this remediation can be called a full
+  PASS, not just a local implementation PASS.
+
+Local implementation PASS (compile + full non-database backend suite).
+Disposable PostgreSQL certification HOLD (environment-blocked, not
+attempted-and-failed). Independent review remains pending.

@@ -8,3 +8,31 @@ The dedicated branch `feat/ei-prereq-01-movement-identity` is based on
 The existing [EI-1A checkpoint](https://github.com/Vreza75/calitrans_tms/tree/746397200eb3a9979151af9eb55a22eb83804cd4)
 retains its separate HOLD. The prerequisite does not close P1-01 or P1-02.
 Phase 10D history and PR #19/#27 are separate.
+
+**PR #28 review remediation (2026-12-07).** Independent review at reviewed
+HEAD `a87b9b205` returned HOLD on two findings; both remediated on this
+branch - see [EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md)'s
+"PR #28 review remediation" entry for full detail. P1: the pending draft
+panel's `ai_suggestion` `NameError` (missing `_ops_extract_ai_reply_draft`
+function boundary) is fixed and covered by a full-panel `AppTest`. P2:
+`approve_container_movements` can no longer write children for a cancelled
+draft or a rejected/duplicate/cancelled intake - lifecycle state is checked
+before any business write, with tests for the cancelled/rejected/duplicate
+states plus a valid-first-approval-then-exact-retry case.
+
+Local implementation PASS: compile clean, full backend `pytest -q` is
+**1,609 passed, 127 skipped** (no regressions vs. the prior 1,604/120
+baseline; the 7 new PostgreSQL-gated cases skip the same way every other
+case in `test_movement_approval.py` does without a scratch database).
+**Disposable PostgreSQL certification (`scripts/certify_ei_prereq01.sh`) is
+still outstanding** - Docker Desktop's Linux engine would not come up in
+this session's environment (persistent `500 Internal Server Error` through
+two full restarts), so the new P2 lifecycle tests and the new full-panel
+AppTest have not yet run against a live disposable PostgreSQL instance.
+This is an environment limitation, not a result - do not treat it as a
+pass. Next session: retry `bash scripts/certify_ei_prereq01.sh` once Docker
+Desktop is healthy, and record the real pass/fail counts here before
+calling this remediation closed.
+
+Restrictions unchanged: no merge, no EI-1A start, no production/persistent
+QA access, no PR #19/#27 change, no EI-1B/C/D.

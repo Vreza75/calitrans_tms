@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from threading import Barrier
+from unittest import mock
 from uuid import uuid4
 
 import pytest
@@ -201,6 +202,109 @@ _render_container_movement_approval(
     assert not app.exception
     assert not app.error
     assert len(state(booking)[0]) == 4
+
+
+@pytest.mark.parametrize(
+    "draft_status, intake_status, review_status, match",
+    [
+        ("Cancelled", None, None, "draft was cancelled"),
+        (None, "Rejected", None, "rejected or a duplicate"),
+        (None, "Duplicate", None, "rejected or a duplicate"),
+        (None, None, "Order Cancelled", "intake was cancelled"),
+        ("Cancelled", "Rejected", "Order Cancelled", "draft was cancelled"),
+    ],
+)
+def test_ineligible_lifecycle_state_rejects_approval_with_zero_writes(
+    booking, draft_status, intake_status, review_status, match,
+):
+    engine, group, intake = booking
+    with engine.begin() as conn:
+        if draft_status is not None:
+            conn.execute(
+                text("update order_intake_drafts set draft_status=:v where conversation_key=:group"),
+                {"v": draft_status, "group": group},
+            )
+        if intake_status is not None:
+            conn.execute(
+                text("update order_intake set intake_status=:v where id=:intake"),
+                {"v": intake_status, "intake": intake},
+            )
+        if review_status is not None:
+            conn.execute(
+                text("update order_intake set review_status=:v where id=:intake"),
+                {"v": review_status, "intake": intake},
+            )
+    before = state(booking)
+    with pytest.raises(ConflictError, match=match):
+        approve(booking)
+    assert state(booking) == before
+
+
+def test_valid_first_approval_then_exact_retry_is_idempotent(booking):
+    first = approve(booking)
+    assert len(first.created_load_ids) == 4
+    assert set(first.load_ids_by_slot) == {1, 2, 3, 4}
+    after_first = state(booking)
+
+    retry = approve(booking)
+    assert retry.load_ids_by_slot == first.load_ids_by_slot
+    assert retry.created_load_ids == ()
+    assert state(booking) == after_first
+
+
+def test_full_pending_draft_panel_renders_without_crash_and_approves_as_dispatcher(booking):
+    """Exercises the real _render_active_pending_order_draft_panel (not just
+    the extracted approval button) to reproduce the reported ai_suggestion
+    NameError: that dead code lived inside this panel's function body until
+    it was split out into _ops_extract_ai_reply_draft."""
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    _, group, intake = booking
+    script = """
+import streamlit as st
+from pages_app.operations_inbox import _render_active_pending_order_draft_panel
+_render_active_pending_order_draft_panel(
+    selected_id=st.session_state.intake_id,
+    selected_conversation_key=st.session_state.group,
+    matched_load_id=None,
+    final_decision={"queue": "New Orders", "work_type": "New Booking"},
+    subject="New Booking",
+    sender="customer@example.invalid",
+)
+"""
+    app = AppTest.from_string(script, default_timeout=15)
+    app.session_state["intake_id"] = intake
+    app.session_state["group"] = group
+    app.session_state["calitrans_authenticated_actor"] = ACCOUNTING
+
+    real_expander = st.expander
+
+    def _force_open_expander(label, *args, **kwargs):
+        container = real_expander(label, *args, **kwargs)
+        container.open = True
+        return container
+
+    approve_button_key = f"create_child_container_work_orders_{intake}_{group}"
+
+    with mock.patch.object(st, "expander", _force_open_expander):
+        app.run()
+        assert not app.exception
+        # The real panel renders the "Save Latest Agreed Draft Details" form
+        # submit button before the approval button - select by key, not
+        # position, so this stays correct if the panel grows more buttons.
+        approve_button = app.button(key=approve_button_key)
+
+        approve_button.click().run()
+        assert not app.exception
+        assert "does not have permission" in app.error[0].value
+        assert state(booking)[0] == []
+
+        app.session_state["calitrans_authenticated_actor"] = DISPATCHER
+        app.button(key=approve_button_key).click().run()
+        assert not app.exception
+        assert not app.error
+        assert len(state(booking)[0]) == 4
 
 
 def test_migration_preserves_preexisting_rows_and_rejects_wrong_index(booking):
