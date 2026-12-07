@@ -97,8 +97,8 @@ from services.load_matching_service import (
     existing_load_columns,
     fetch_ai_load_context,
     find_ai_load_candidates,
-    find_load_match_candidates,
-    find_matching_load,
+    resolve_load_match,
+    find_load_match_candidates as find_load_match_candidates,
     valid_ai_suggested_load_id,
 )
 
@@ -1873,6 +1873,9 @@ def update_load_from_inbox_item(
     )
 
     with transaction() as conn:
+        from application.work_items.email_matching import require_email_load_match
+
+        require_email_load_match(conn, int(work_item_id), approved_fields=approved_fields, load_id=resolved_load_id)
         update_result = update_load_from_operations_pdf(
             resolved_load_id,
             approved_fields,
@@ -2723,20 +2726,9 @@ def build_operations_email_classification(
     detected_type = classify_customer_request(subject, body, parsed)
     tokens = extract_reference_tokens(f"{subject}\n{body}\n{flatten_parsed_values_for_scan(parsed)}")
 
-    load_match_candidates = find_load_match_candidates(
-        tokens,
-        parsed=parsed,
-        subject=subject,
-        body=body,
-        limit=5,
-    )
-
-    matched_load_id, match_confidence = find_matching_load(
-        tokens,
-        parsed=parsed,
-        subject=subject,
-        body=body,
-    )
+    match = resolve_load_match(tokens, parsed, subject, body)
+    load_match_candidates = list(match.candidates[:5])
+    matched_load_id, match_confidence = match.load_id, match.confidence
 
     confidence = classification_confidence(
         detected_type,
@@ -2783,6 +2775,7 @@ def build_operations_email_classification(
         "action_required": action_required,
         "intent_scores": intent_scores,
         "load_match_candidates": load_match_candidates,
+        "load_match_outcome": match.outcome,
     }
 
 
@@ -5378,11 +5371,14 @@ def render_operations_pdf_panel(
 
         with load_cols[1]:
             if matched_load_id and st.button("Update Matched Load", key=f"update_load_from_ops_attachment_{intake_id}_{selected_index}", use_container_width=True):
-                result = update_load_from_operations_pdf(
-                    matched_load_id,
-                    document_fields,
-                    overwrite=False,
-                )
+                try:
+                    from application.work_items.email_matching import require_email_load_match
+
+                    with transaction() as conn:
+                        require_email_load_match(conn, int(intake_id), approved_fields=document_fields, load_id=matched_load_id)
+                        result = update_load_from_operations_pdf(matched_load_id, document_fields, overwrite=False, conn=conn)
+                except Exception as exc:
+                    result = {"error": str(exc)}
                 if result.get("updated_fields"):
                     st.success("Updated load fields: " + ", ".join(result.get("updated_fields", [])))
                     refresh_data()
