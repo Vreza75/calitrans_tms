@@ -53,6 +53,16 @@ ELIGIBLE_REVIEW_STATUSES = frozenset({
     "Open", "Needs Review", "Waiting on Customer", "Waiting Customer",
 })
 
+# Request types that represent a confirmed new booking, exactly as persisted.
+# 'New Booking' is written by email-sync triage (KNOWN_REQUEST_TYPES), the
+# classification writer and the Inbox true-new-booking correction; the Inbox
+# render path persists 'Pending Order Reply' when a customer reply is merged
+# into the pending draft. Every other value - quotes, cancellations, updates,
+# billing, documents, blank, case variants and UI-only routing labels such as
+# 'Pending Order Draft' that no writer persists - fails closed. The command
+# reads only persisted classification, never caller- or UI-derived types.
+ELIGIBLE_REQUEST_TYPES = frozenset({"New Booking", "Pending Order Reply"})
+
 APPROVED_DRAFT_STATUS = "Container Work Orders Created"
 APPROVED_INTAKE_STATUS = "Created Load"
 APPROVED_REVIEW_STATUS = "Order Created"
@@ -79,7 +89,7 @@ def approve_container_movements(
                 raise NotFoundError("Booking draft not found.")
             intake = conn.execute(text("""
                 select id, case_id, source_subject, source_sender, conversation_key, filename, file_path,
-                       parsed_data, intake_status, review_status, linked_load_id, matched_load_id
+                       parsed_data, intake_status, review_status, linked_load_id, matched_load_id, request_type
                 from order_intake where id = :id for update
             """), {"id": intake_id}).mappings().one_or_none()
             if intake is None:
@@ -226,7 +236,25 @@ def _verify_exact_retry(intake, draft, existing, quantity):
 
 
 def _require_first_approval_eligible(conn, intake, draft):
-    """Lifecycle allowlist plus existing-association protection for a first approval."""
+    """Request-type and lifecycle allowlists plus existing-association protection."""
+    _require_eligible(intake["request_type"], ELIGIBLE_REQUEST_TYPES, "Originating intake request type")
+    # The draft's recorded origin and latest-message intakes must agree: a
+    # booking whose source was reclassified as a quote, or whose latest
+    # message is a cancellation, cannot be approved from another intake.
+    related = sorted(
+        {draft["created_from_intake_id"], draft["last_intake_id"]} - {None, intake["id"]}
+    )
+    if related:
+        rows = conn.execute(text("""
+            select id, request_type from order_intake
+            where id = any(:ids) order by id for share
+        """), {"ids": related}).mappings().all()
+        if len(rows) != len(related):
+            raise ConflictError("Booking draft source intake is missing; the booking requires review.")
+        for row in rows:
+            _require_eligible(
+                row["request_type"], ELIGIBLE_REQUEST_TYPES, f"Booking draft source intake {row['id']} request type",
+            )
     _require_eligible(draft["draft_status"], ELIGIBLE_DRAFT_STATUSES, "Booking draft status")
     _require_eligible(draft["request_stage"], ELIGIBLE_DRAFT_STAGES, "Booking draft stage")
     _require_eligible(intake["intake_status"], ELIGIBLE_INTAKE_STATUSES, "Originating intake status")

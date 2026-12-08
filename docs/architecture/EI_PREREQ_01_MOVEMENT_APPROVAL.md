@@ -263,3 +263,105 @@ thirteen tampered-retry cases plus a quantity-mismatch retry.
 - `operations_cases.linked_load_id` is not checked; a case can group several
   intakes, so it is not treated as an intake-to-load relationship.
 - Hosted CI still skips every PostgreSQL-gated case.
+
+## PR #28 third remediation: request-type eligibility (2026-12-08)
+
+Independent review at `90ee8af26394542864770c13028a44a0bc071b0a` returned
+HOLD on one confirmed P2: `approve_container_movements` never consulted
+`order_intake.request_type`, so an intake reclassified through the real
+classification writer as `Quote Request`, `Cancellation`, `Booking Update`,
+`Billing` or `POD Request` still produced child loads. The draft panel's
+visibility predicate (`queue == 'New Orders'`, a new-order `work_type`, or
+any subject containing "new booking") was the only gate.
+
+**Writers and normalisation (inspected).**
+- Email sync inserts the triage result; triage only emits
+  `KNOWN_REQUEST_TYPES` constants (`services/operations_email_triage_service.py`).
+- `update_intake_classification` (service and repository copies) writes the
+  value it is given; the Inbox calls it with a `REQUEST_TYPES` value.
+- The Inbox render path persists `New Booking` for a true new-booking email
+  and `Pending Order Reply` when a customer reply is merged into the pending
+  draft.
+- `effective_operations_request_type_for_row` only ever downgrades a stored
+  `New Booking` for display; it never upgrades another type. `Pending Order
+  Draft` / `Pending Order Ready` are recognised by UI routing but written by
+  no code path. The column is `NOT NULL DEFAULT 'Needs Classification'`.
+
+**Rule.** First approval requires the approving intake's persisted
+`request_type` to be exactly `New Booking` or `Pending Order Reply`
+(surrounding whitespace ignored). Every distinct intake the draft records as
+`created_from_intake_id` or `last_intake_id` must also be eligible; those rows
+are read `FOR SHARE` after the existing draft-then-intake `FOR UPDATE` locks,
+and a missing row is a conflict. The check runs before any first-approval
+write and never converts a type. The command has no request-type parameter,
+so neither a caller nor UI-derived classification can supply one. Exact
+retries are unchanged and still return saved IDs with zero writes, even after
+a later reclassification. Lifecycle and existing-link protections are
+unchanged.
+
+**Regressions** (all through the real `update_intake_classification`,
+whole-table before/after snapshots of loads, status events, communications,
+documents, intakes and drafts):
+- the five demonstrated types;
+- 16 unsupported values: the other `REQUEST_TYPES`, UI-only labels,
+  `Needs Classification`, case variants and blank;
+- the schema default;
+- a "New Booking" subject over a persisted `Quote Request`;
+- four inconsistent-source cases (`Cancellation` / `Quote Request` on the
+  draft's origin or latest intake);
+- legitimate `New Booking` and `Pending Order Reply` approvals;
+- exact retry after a later reclassification;
+- a signature guard.
+
+The fixture intake now carries `New Booking`, as the real sync and render
+path would.
+
+**Evidence.**
+- Reproduction at `90ee8af`: all 27 bypass/unsupported cases failed
+  (children created); the legitimate cases passed.
+- First run after the fix: 114 passed, 1 failed. The null-type test was
+  invalid because the column is `NOT NULL`; it was replaced with a
+  schema-default test. Then **115 passed, 3 deselected**.
+- Compile PASS. Full backend `pytest -q`: **1,609 passed, 209 skipped**.
+- `scripts/certify_ei_prereq01.sh` (PostgreSQL 17 in Docker) **could not run**
+  in this environment. Docker Hub, `mirror.gcr.io`, `public.ecr.aws`, `ghcr.io`
+  and `quay.io` are all blocked by the network allowlist. The figures above
+  come from the same test selection on a run-owned local PostgreSQL 16 cluster
+  with the wrapper's controls.
+
+**New finding: approval-stage false rejection (from the second remediation).**
+`update_pending_order_draft_fields` persists `request_stage = 'Initial Order
+Request'` when a non-reply email's fields are merged. Its only guard is
+`created_load_id is null`, so the merge also runs on drafts the dispatcher has
+already confirmed. `ELIGIBLE_DRAFT_STAGES` omits that value. A confirmed new
+booking can therefore be refused (fail-closed, zero writes) after its
+original email is re-rendered. This was not changed here because it is
+outside the request-type scope. Recommended fix: add `Initial Order Request`
+to the stage allowlist, with a regression test through that writer.
+
+## Known issue P3: later email resets an approved draft's state
+
+*Documented only; not corrected in the P2 remediations.*
+
+`_ops_upsert_pending_order_draft` in `pages_app/operations_inbox.py` uses
+`on conflict (conversation_key) do update` to set `draft_status`,
+`request_stage` and `last_intake_id` from the incoming email, with no
+`created_load_id is null` guard.
+
+**Effect.** When a later email on an approved booking's conversation is
+processed, an approved draft (`Container Work Orders Created`) can revert to
+`Ready To Create` / `Needs Details`, and `last_intake_id` moves to the new
+email.
+
+**Impact.**
+- A second approval stays blocked, because `created_load_id` and
+  `containers_created` are kept.
+- An exact retry after that email reports a conflict instead of the saved
+  IDs.
+- The draft panel shows a misleading pending status.
+- The draft's latest-intake pointer no longer names the approving intake.
+
+**Proposed correction** (separate change):
+- keep `draft_status`, `request_stage` and `last_intake_id` when
+  `created_load_id is not null`;
+- add a regression test through the real upsert after approval.

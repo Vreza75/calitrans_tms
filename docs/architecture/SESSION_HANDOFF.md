@@ -49,5 +49,21 @@ cases are part of that run. The PostgreSQL 17 Docker wrapper is still
 unexecuted for this change. Next: independent re-review; consider the P3
 draft-upsert status reset noted in that document.
 
+**PR #28 third remediation (2026-12-08).** Review at `90ee8af` returned HOLD
+on one P2: approval ignored `request_type`. `approve_container_movements`
+now requires a persisted `New Booking` or `Pending Order Reply` on the
+approving intake and on the draft's origin and latest intakes. The check runs
+under the existing locks, before any write, and exact retries are unchanged.
+See "PR #28 third remediation" in
+[EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md).
+Full backend: 1,609 passed, 209 skipped. Disposable PostgreSQL 16: 115 passed.
+
+**Still open:**
+- `scripts/certify_ei_prereq01.sh` (PostgreSQL 17 Docker) has not run;
+  every container registry is blocked here. Run it where Docker Hub is
+  reachable.
+- The `Initial Order Request` stage false rejection (see the same document).
+- The separately documented P3 later-email draft reset.
+
 Restrictions unchanged: no merge, no EI-1A start, no production/persistent
 QA access, no PR #19/#27 change, no EI-1B/C/D.

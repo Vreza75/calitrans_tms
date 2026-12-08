@@ -36,8 +36,8 @@ def booking():
         group = f"QA-MOVEMENT-{uuid4().hex}"
         with engine.begin() as conn:
             intake = conn.execute(text("""
-                insert into order_intake (source, intake_status, conversation_key)
-                values ('synthetic', 'Needs Review', :group) returning id
+                insert into order_intake (source, intake_status, conversation_key, request_type)
+                values ('synthetic', 'Needs Review', :group, 'New Booking') returning id
             """), {"group": group}).scalar_one()
             conn.execute(text("""
                 insert into order_intake_drafts (
@@ -587,3 +587,123 @@ def test_retry_with_conflicting_or_incomplete_mapping_is_rejected_with_zero_writ
 def test_retry_with_different_expected_quantity_is_rejected_with_zero_writes(booking):
     _approved(booking)
     _assert_rejected_with_zero_writes(booking, "movement quantity", quantity=3)
+
+
+# --- PR #28 P2 remediation: authoritative request-type eligibility ---
+
+def _classify(intake_id, request_type, group, matched_load_id=None):
+    """Drive the real classification writer used by the Inbox page."""
+    from services.operations_inbox_service import update_intake_classification
+
+    update_intake_classification(intake_id, request_type, group, matched_load_id, 90)
+
+
+def _second_intake(booking, request_type):
+    engine, group, _ = booking
+    with engine.begin() as conn:
+        return conn.execute(text("""
+            insert into order_intake (source, intake_status, conversation_key, request_type)
+            values ('synthetic', 'Synced', :group, :type) returning id
+        """), {"group": group, "type": request_type}).scalar_one()
+
+
+@pytest.mark.parametrize("request_type", [
+    "Quote Request", "Cancellation", "Booking Update", "Billing", "POD Request",
+])
+def test_demonstrated_ineligible_request_types_reject_first_approval_with_zero_writes(booking, request_type):
+    _, group, intake = booking
+    _classify(intake, request_type, group)
+    _assert_rejected_with_zero_writes(booking, f"request type '{request_type}'")
+
+
+@pytest.mark.parametrize("request_type", [
+    "Appointment Update", "Missing Information", "Business Communication", "Driver Issue", "Port Issue",
+    "Customer Request", "No Action / FYI", "Spam/Marketing", "Other",
+    # Recognised by UI routing or display but never persisted by any writer.
+    "Pending Order Draft", "Pending Order Ready", "Needs Classification",
+    # Not a persisted spelling of New Booking.
+    "new booking", "NEW BOOKING", "New Booking Request", "",
+])
+def test_unsupported_request_type_evidence_rejects_first_approval_with_zero_writes(booking, request_type):
+    _, group, intake = booking
+    _classify(intake, request_type, group)
+    _assert_rejected_with_zero_writes(booking, f"request type '{request_type}'")
+
+
+def test_unclassified_schema_default_request_type_rejects_first_approval_with_zero_writes(booking):
+    """request_type is NOT NULL; an unclassified intake carries the schema
+    default 'Needs Classification' and must not approve."""
+    engine, _, intake = booking
+    with engine.begin() as conn:
+        conn.execute(text("update order_intake set request_type = default where id=:i"), {"i": intake})
+    _assert_rejected_with_zero_writes(booking, "request type 'Needs Classification'")
+
+
+def test_new_booking_subject_cannot_bypass_persisted_quote_classification(booking):
+    """The draft panel is also shown for any subject containing 'new booking';
+    the command must still go by the persisted classification."""
+    engine, group, intake = booking
+    with engine.begin() as conn:
+        conn.execute(text("update order_intake set source_subject='New Booking 4x40HC' where id=:i"), {"i": intake})
+    _classify(intake, "Quote Request", group)
+    _assert_rejected_with_zero_writes(booking, "request type 'Quote Request'")
+
+
+@pytest.mark.parametrize("pointer", ["last_intake_id", "created_from_intake_id"])
+@pytest.mark.parametrize("request_type", ["Cancellation", "Quote Request"])
+def test_inconsistent_request_type_on_draft_source_intake_rejects_first_approval(booking, pointer, request_type):
+    """The approving intake says New Booking, but another intake the draft
+    records as its origin or latest message was classified otherwise."""
+    engine, group, _ = booking
+    other = _second_intake(booking, "Pending Order Reply")
+    _classify(other, request_type, group)
+    with engine.begin() as conn:
+        conn.execute(text(f"update order_intake_drafts set {pointer}=:o where conversation_key=:g"),
+                     {"o": other, "g": group})
+    _assert_rejected_with_zero_writes(booking, f"request type '{request_type}'")
+
+
+def test_new_booking_via_real_classification_writer_approves(booking):
+    engine, group, intake = booking
+    _classify(intake, "New Booking", group)
+    result = approve(booking)
+    assert set(result.load_ids_by_slot) == {1, 2, 3, 4} and len(result.created_load_ids) == 4
+
+
+def test_pending_order_reply_intake_on_new_booking_draft_approves(booking):
+    """A customer reply merged into the pending draft is persisted as
+    'Pending Order Reply' by the Inbox render path and may approve."""
+    engine, group, intake = booking
+    reply = _second_intake(booking, "Booking Update")
+    with engine.begin() as conn:
+        # Mirrors the pages_app/operations_inbox.py pending-reply update.
+        conn.execute(text("""
+            update order_intake set request_type = 'Pending Order Reply', review_status = 'Open',
+                conversation_key = :g where id = :r
+        """), {"g": group, "r": reply})
+        conn.execute(text("update order_intake_drafts set last_intake_id=:r where conversation_key=:g"),
+                     {"r": reply, "g": group})
+    result = approve_container_movements(
+        actor=DISPATCHER, intake_id=reply, conversation_key=group, expected_quantity=4,
+    )
+    assert len(result.created_load_ids) == 4
+    with engine.connect() as conn:
+        linked = conn.execute(text("select linked_load_id from order_intake where id=:r"), {"r": reply}).scalar_one()
+        untouched = conn.execute(text("select linked_load_id from order_intake where id=:i"), {"i": intake}).scalar_one()
+    assert linked == result.load_ids_by_slot[1] and untouched is None
+
+
+def test_exact_retry_after_later_reclassification_returns_ids_with_zero_writes(booking):
+    _, group, intake = booking
+    first = _approved(booking)
+    _classify(intake, "Booking Update", group, matched_load_id=first.load_ids_by_slot[1])
+    before = snapshot(booking)
+    retry = approve(booking)
+    assert retry.load_ids_by_slot == first.load_ids_by_slot and retry.created_load_ids == ()
+    assert snapshot(booking) == before
+
+
+def test_command_accepts_no_caller_supplied_request_type():
+    import inspect
+
+    assert "request_type" not in inspect.signature(approve_container_movements).parameters
