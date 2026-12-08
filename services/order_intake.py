@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import text
+from sqlalchemy import column, select, table, text
 from sqlalchemy.engine import Connection
 
 from database.db_client import DispatchDatabaseClient, execute, read_df
@@ -200,6 +200,14 @@ def create_load_from_intake_with_status(
     if conn is None:
         with transaction() as active:
             return create_load_from_intake_with_status(record_id, edited_data, conn=active)
+
+    # Serialize every creation attempt for this intake on its row lock
+    # (the same lock require_email_load_match, child approval and the
+    # movement-identity trigger take) BEFORE looking for an earlier load, so
+    # an overlapping identical request sees the committed load of the first
+    # one and returns it instead of re-matching it as a unique_match.
+    intake_row = table("order_intake", column("id"))
+    conn.execute(select(intake_row.c.id).where(intake_row.c.id == record_id).with_for_update())
 
     # Keep successful single-load retries idempotent even after the source
     # starts matching the load this very work item previously created. Only

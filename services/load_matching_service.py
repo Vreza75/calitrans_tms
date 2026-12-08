@@ -155,10 +155,25 @@ def _extract_load_id_hint(text: str) -> str:
 class LoadMatch:
     outcome: str
     candidates: tuple[dict, ...] = ()
+    corroborated: bool = False
 
     @property
     def load_id(self) -> int | None:
+        """The load a business mutation may target: verified customer scope only."""
         return self.candidates[0]["Load ID"] if self.outcome == "unique_match" else None
+
+    @property
+    def routing_load_id(self) -> int | None:
+        """The load Inbox classification may route to for dispatcher review.
+
+        Besides a verified unique match, a weak (sender-derived) customer may
+        route to a single load matched by at least two independent exact
+        identifiers. That never authorizes a mutation (see load_id)."""
+        if self.outcome == "unique_match":
+            return self.load_id
+        if self.outcome == "unverified_customer" and self.corroborated and len(self.candidates) == 1:
+            return self.candidates[0]["Load ID"]
+        return None
 
     @property
     def confidence(self) -> int:
@@ -176,6 +191,50 @@ def _normalized(value: Any) -> str:
     return safe_str(value).strip().upper()
 
 
+# Customer candidates that come from an explicit customer label in the email
+# body or a document. Signature, sender-identity and sender-domain values are
+# weak evidence: anyone can write them, so they never verify identity.
+_VERIFIED_CUSTOMER_METHODS = frozenset({"customer_label", "document_label"})
+
+
+def customer_evidence(
+    parsed: dict | None, evidence: list | None = None, *, has_text: bool = False,
+) -> tuple[str, bool]:
+    """Return (normalized customer, verified) for email evidence.
+
+    ``evidence`` is the field-candidate list from the shared extractor run on
+    the email text, plus any persisted ``_field_candidates`` (classification
+    strips underscore keys, so the resolver re-extracts from the text). The
+    customer is verified only when a valid, non-quoted labeled candidate
+    carries the same value. With neither email text nor candidates (legacy or
+    structured callers) the strict behaviour is kept and it counts as
+    verified.
+    """
+    parsed = parsed or {}
+    customer = _normalized(parsed.get("Customer"))
+    persisted = parsed.get("_field_candidates")
+    candidates = [*(evidence or []), *(persisted if isinstance(persisted, list) else [])]
+    if not customer:
+        return "", False
+    if not has_text and not isinstance(persisted, list):
+        return customer, True
+    verified = any(
+        isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")
+        and c.get("source") != "quoted_history" and c.get("method") in _VERIFIED_CUSTOMER_METHODS
+        and _normalized(c.get("value")) == customer
+        for c in candidates
+    )
+    return customer, verified
+
+
+def email_customer_evidence(parsed: dict | None, subject: str = "", body: str = "") -> tuple[str, bool]:
+    """customer_evidence() using the shared extractor on the email text."""
+    extracted = extract_operational_fields(
+        subject=subject, newest_message=extract_latest_email_body(body, include_signature=False),
+    )
+    return customer_evidence(parsed, extracted["candidates"], has_text=bool(subject or body))
+
+
 def resolve_load_match(
     tokens: dict,
     parsed: dict | None = None,
@@ -183,6 +242,7 @@ def resolve_load_match(
     body: str = "",
     *,
     conn=None,
+    confirmed_customer: str | None = None,
 ) -> LoadMatch:
     """Resolve exact operational identifiers in customer scope.
 
@@ -234,11 +294,27 @@ def resolve_load_match(
     except Exception:
         return LoadMatch("lookup_unavailable")
 
-    customer = _normalized(parsed.get("Customer"))
+    if confirmed_customer is not None:
+        customer, verified = _normalized(confirmed_customer), True
+    else:
+        customer, verified = customer_evidence(
+            parsed, extracted["candidates"], has_text=bool(subject or body),
+        )
     if not customer:
         return LoadMatch("unresolved_customer")
     if not rows:
         return LoadMatch("no_match")
+
+    if not verified:
+        # Weak sender-derived customer: it can neither scope nor contradict.
+        # Surface exact-identifier candidates for review; never choose
+        # between loads, never authorize a mutation.
+        candidates = _candidates(rows, identifiers, load_id)
+        if not candidates:
+            return LoadMatch("conflicting_identifiers")
+        if len(candidates) > 1:
+            return LoadMatch("ambiguous", tuple(candidates))
+        return LoadMatch("unverified_customer", tuple(candidates), corroborated=len(identifiers) >= 2)
 
     scoped = [row for row in rows if _normalized(row.get("customer")) == customer]
     if not scoped:
@@ -246,8 +322,16 @@ def resolve_load_match(
             return LoadMatch("unresolved_customer")
         return LoadMatch("customer_mismatch")
 
+    candidates = _candidates(scoped, identifiers, load_id)
+    if not candidates:
+        return LoadMatch("conflicting_identifiers")
+    return LoadMatch("unique_match" if len(candidates) == 1 else "ambiguous", tuple(candidates))
+
+
+def _candidates(rows, identifiers: dict, load_id: str) -> list[dict]:
+    """Rows that match every supplied exact identifier (and load-ID hint)."""
     candidates = []
-    for row in scoped:
+    for row in rows:
         matches = [
             (field, score) for column, (field, score) in _IDENTIFIERS.items()
             if column in identifiers and _normalized(row.get(column)) == identifiers[column]
@@ -273,9 +357,7 @@ def resolve_load_match(
             "Match Score": max(score for _, score in matches),
             "Match Reason": ", ".join(field for field, _ in matches),
         })
-    if not candidates:
-        return LoadMatch("conflicting_identifiers")
-    return LoadMatch("unique_match" if len(candidates) == 1 else "ambiguous", tuple(candidates))
+    return candidates
 
 
 def find_load_match_candidates(

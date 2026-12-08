@@ -73,7 +73,8 @@ def test_document_or_inbox_create_cannot_write_during_lookup_outage(monkeypatch)
         existing.scalar_one_or_none.return_value = None
         children = Mock()  # no child movements for this intake
         children.scalar_one_or_none.return_value = None
-        return [existing, children, origin, RuntimeError("synthetic lookup unavailable")]
+        lock = Mock()  # intake row lock taken before the retry lookup
+        return [lock, existing, children, origin, RuntimeError("synthetic lookup unavailable")]
 
     conn = _connection(rows)
     writer = Mock()

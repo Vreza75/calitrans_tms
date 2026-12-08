@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import column, select, table
 
 from application.exceptions import ConflictError, NotFoundError
-from services.load_matching_service import resolve_load_match
+from services.load_matching_service import email_customer_evidence, resolve_load_match
 from utils.text_helpers import safe_str
 
 EMAIL_INTAKE_SOURCES = frozenset({
@@ -40,13 +40,23 @@ def require_email_load_match(
     supplied = approved_fields or {}
     identifiers = {key: supplied[key] for key in ("Booking Number", "Reference Number", "Container Number") if key in supplied}
     tokens = {key.lower().replace(" ", "_"): value for key, value in identifiers.items()}
-    customer = safe_str(parsed.get("Customer")).strip()
+    customer, verified = email_customer_evidence(parsed, row["source_subject"] or "", row["raw_text"] or "")
     approved_customer = safe_str(supplied.get("Customer")).strip()
-    if supplied and approved_customer and customer.casefold() != approved_customer.casefold():
-        raise ConflictError("Email customer evidence does not match the approved customer.")
+    confirmed_customer = None
+    if supplied and approved_customer:
+        if verified or not customer:
+            # Explicitly labeled (or absent) email evidence must agree with
+            # the approved customer.
+            if customer.casefold() != approved_customer.casefold():
+                raise ConflictError("Email customer evidence does not match the approved customer.")
+        else:
+            # Weak sender-derived evidence yields to the dispatcher-approved
+            # customer, which then scopes the lookup like verified evidence.
+            confirmed_customer = approved_customer
 
     result = resolve_load_match(
         tokens, parsed, row["source_subject"] or "", row["raw_text"] or "", conn=conn,
+        confirmed_customer=confirmed_customer,
     )
     if load_id is None and result.outcome == "no_match":
         return

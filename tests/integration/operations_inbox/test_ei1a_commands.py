@@ -80,7 +80,10 @@ def test_email_commands_fail_closed_and_authorized_controls_persist(monkeypatch)
         assert retry.status_code == 200 and retry.json()["load_id"] == load_id
         assert snapshot() == after_create
 
-        update = intake("Booking Number: QA-EI1A-123")
+        # A mutation needs verified customer evidence: the update email
+        # labels its customer (sender-derived evidence alone is weak and is
+        # covered as a negative control in test_ei1a_remediation.py).
+        update = intake("Booking Number: QA-EI1A-123\nCustomer: Synthetic EI Shipper")
         before_update = snapshot()
         payload = {"load_id": load_id + 1000, "approved_fields": {"Warehouse": "Synthetic Dock"}}
         rejected = client.post(f"/api/v1/work-items/{update}/update-load", json=payload, headers=headers)

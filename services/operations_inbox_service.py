@@ -2728,7 +2728,9 @@ def build_operations_email_classification(
 
     match = resolve_load_match(tokens, parsed, subject, body)
     load_match_candidates = list(match.candidates[:5])
-    matched_load_id, match_confidence = match.load_id, match.confidence
+    # Routing may follow a corroborated weak-customer match for dispatcher
+    # review; mutations re-check under lock and require match.load_id.
+    matched_load_id, match_confidence = match.routing_load_id, match.confidence
 
     confidence = classification_confidence(
         detected_type,
