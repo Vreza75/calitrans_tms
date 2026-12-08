@@ -1,0 +1,81 @@
+# Session Handoff
+
+## EI-PREREQ-01
+
+The dedicated branch `feat/ei-prereq-01-movement-identity` is based on
+`978ce8abdd69dac47fa155cb29b4147542bb5371`. See the
+[approval contract and deployment plan](EI_PREREQ_01_MOVEMENT_APPROVAL.md).
+The existing [EI-1A checkpoint](https://github.com/Vreza75/calitrans_tms/tree/746397200eb3a9979151af9eb55a22eb83804cd4)
+retains its separate HOLD. The prerequisite does not close P1-01 or P1-02.
+Phase 10D history and PR #19/#27 are separate.
+
+**PR #28 review remediation (2026-12-07).** Independent review at reviewed
+HEAD `a87b9b205` returned HOLD on two findings; both remediated on this
+branch - see [EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md)'s
+"PR #28 review remediation" entry for full detail. P1: the pending draft
+panel's `ai_suggestion` `NameError` (missing `_ops_extract_ai_reply_draft`
+function boundary) is fixed and covered by a full-panel `AppTest`. P2:
+`approve_container_movements` can no longer write children for a cancelled
+draft or a rejected/duplicate/cancelled intake - lifecycle state is checked
+before any business write, with tests for the cancelled/rejected/duplicate
+states plus a valid-first-approval-then-exact-retry case.
+
+Local implementation PASS: compile clean, full backend `pytest -q` is
+**1,609 passed, 127 skipped** (no regressions vs. the prior 1,604/120
+baseline; the 7 new PostgreSQL-gated cases skip the same way every other
+case in `test_movement_approval.py` does without a scratch database).
+**Disposable PostgreSQL certification (`scripts/certify_ei_prereq01.sh`) is
+still outstanding** - Docker Desktop's Linux engine would not come up in
+this session's environment (persistent `500 Internal Server Error` through
+two full restarts), so the new P2 lifecycle tests and the new full-panel
+AppTest have not yet run against a live disposable PostgreSQL instance.
+This is an environment limitation, not a result - do not treat it as a
+pass. Next session: retry `bash scripts/certify_ei_prereq01.sh` once Docker
+Desktop is healthy, and record the real pass/fail counts here before
+calling this remediation closed.
+
+**PR #28 second remediation (2026-12-07).** Review at `32d32c7` returned
+HOLD on the remaining P2 (incomplete lifecycle denylist, unprotected existing
+links). `approve_container_movements` now uses an explicit allowlist of
+persisted pending states for first approval, rejects any existing
+intake/draft load pointer or intake load communication, and verifies the
+complete committed mapping and pointers before returning IDs on retry - see
+"PR #28 second remediation" in
+[EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md).
+Full backend: 1,609 passed, 178 skipped. Disposable PostgreSQL (local
+PostgreSQL 16 cluster, Docker Hub unreachable): 84 passed, 3 deselected -
+this also supersedes the outstanding item above, since the earlier P1/P2
+cases are part of that run. The PostgreSQL 17 Docker wrapper is still
+unexecuted for this change. Next: independent re-review; consider the P3
+draft-upsert status reset noted in that document.
+
+**PR #28 third remediation (2026-12-08).** Review at `90ee8af` returned HOLD
+on one P2: approval ignored `request_type`. `approve_container_movements`
+now requires a persisted `New Booking` or `Pending Order Reply` on the
+approving intake and on the draft's origin and latest intakes. The check runs
+under the existing locks, before any write, and exact retries are unchanged.
+See "PR #28 third remediation" in
+[EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md).
+Full backend: 1,609 passed, 209 skipped. Disposable PostgreSQL 16: 115 passed.
+
+**Still open:**
+- `scripts/certify_ei_prereq01.sh` (PostgreSQL 17 Docker) has not run;
+  every container registry is blocked here. Run it where Docker Hub is
+  reachable.
+- The separately documented P3 later-email draft reset.
+
+**PR #28 fourth remediation (2026-12-08).** Reproduced with the real
+dispatcher save plus a revisit of the original booking email: the revisit
+persists `request_stage = 'Initial Order Request'` on a confirmed draft, and
+approval was refused. That canonical pending stage is now eligible; no other
+check changed. 15 regressions were added (see "PR #28 fourth remediation" in
+[EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md)).
+Disposable PostgreSQL 16: 130 passed. Full backend: 1,609 passed, 224
+skipped.
+
+**Still open:**
+- the PostgreSQL 17 Docker wrapper run;
+- the separately documented P3 later-email draft reset.
+
+Restrictions unchanged: no merge, no EI-1A start, no production/persistent
+QA access, no PR #19/#27 change, no EI-1B/C/D.

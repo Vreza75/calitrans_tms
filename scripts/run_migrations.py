@@ -68,6 +68,7 @@ MIGRATION_ORDER = [
     "communications_foundation_migration.sql",
     "operations_fast_triage_migration.sql",
     "loads_source_intake_idempotency_migration.sql",
+    "source_movement_identity_migration.sql",
     "ai_usage_log_migration.sql",
     "app_users_migration.sql",
     "outbox_migration.sql",

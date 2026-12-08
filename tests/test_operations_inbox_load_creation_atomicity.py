@@ -35,7 +35,7 @@ def sqlite_inbox_db(monkeypatch, tmp_path):
                 "create table loads ("
                 "id integer primary key autoincrement, type text, booking_number text, "
                 "reference_number text, customer text, status text, updated_at text, "
-                "source_intake_id integer)"
+                "source_intake_id integer, source_movement_slot integer)"
             )
         )
         # Mirrors database/loads_source_intake_idempotency_migration.sql's
@@ -45,7 +45,7 @@ def sqlite_inbox_db(monkeypatch, tmp_path):
         conn.execute(
             text(
                 "create unique index ux_loads_source_intake_id "
-                "on loads (source_intake_id) where source_intake_id is not null"
+                "on loads (source_intake_id) where source_intake_id is not null and source_movement_slot is null"
             )
         )
         conn.execute(

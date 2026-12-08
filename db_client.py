@@ -11,7 +11,7 @@ import pandas as pd
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.url import make_url
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
 from application.exceptions import ConflictError
 from config import DOCUMENT_STORAGE_DIR, EDITABLE_COLUMNS, get_config_source, get_secret
@@ -641,6 +641,11 @@ class DispatchDatabaseClient:
         *,
         source_intake_id: int | None = None,
         conn: Connection | None = None,
+        movement_slot: int | None = None,
+        booking_group: str | None = None,
+        movement_total: int | None = None,
+        created_by: str = "streamlit",
+        movement_fields: dict[str, Any] | None = None,
     ):
         """Insert one loads row plus its creation status_events row.
 
@@ -652,14 +657,11 @@ class DispatchDatabaseClient:
 
         `source_intake_id` is optional and defaults to None (existing
         manual/legacy callers are unaffected). Pass the order_intake row
-        id that is creating this load to make creation idempotent: a
-        second call with the same source_intake_id does not insert a
-        second row - it resolves to the load created by the first call.
-        This is enforced by ux_loads_source_intake_id (a partial unique
-        index on loads.source_intake_id where not null - see
-        database/loads_source_intake_idempotency_migration.sql), not by
-        a Python-side existence check, so it holds under concurrent
-        callers. The returned object's `.created` flag is False when an
+        id that is creating this load to make creation idempotent.
+        The single-load index covers slot-null rows. An approved child
+        uses the intake and movement slot together as its identity.
+        Both conflict targets rely on database uniqueness so concurrent
+        retries resolve consistently. The returned object's `.created` flag is False when an
         existing row was resolved this way instead of a new one being
         inserted."""
         db_data: dict[str, Any] = {}
@@ -674,30 +676,46 @@ class DispatchDatabaseClient:
         placeholders = [f":{col}" for col in columns]
         insert_params = {col: db_data[col] for col in columns}
 
+        if movement_slot is not None:
+            if source_intake_id is None or conn is None or not booking_group or movement_total is None:
+                raise ValueError("Child creation requires an intake, booking group, plan and open transaction.")
+            child_values = {
+                "source_movement_slot": movement_slot,
+                "parent_booking_key": booking_group,
+                "container_sequence": movement_slot,
+                "container_total": movement_total,
+                "is_placeholder_container": True,
+            }
+            for column in ("commodity", "empty_pickup_location", "port_of_loading",
+                           "port_of_discharge", "vessel_name", "steamship_line"):
+                value = _clean_value(column, (movement_fields or {}).get(column))
+                if value is not None:
+                    child_values[column] = value
+            columns.extend(child_values)
+            placeholders.extend(f":{column}" for column in child_values)
+            insert_params.update(child_values)
+
+        conflict_clause = ""
+        existing_by_source_sql = None
         if source_intake_id is not None:
-            columns = columns + ["source_intake_id"]
-            placeholders = placeholders + [":source_intake_id"]
+            columns.append("source_intake_id")
+            placeholders.append(":source_intake_id")
             insert_params["source_intake_id"] = source_intake_id
+            if movement_slot is None:
+                key = "source_intake_id"
+                predicate = "source_intake_id is not null and source_movement_slot is null"
+                lookup = "source_intake_id = :source_intake_id and source_movement_slot is null"
+            else:
+                key = "source_intake_id, source_movement_slot"
+                predicate = "source_intake_id is not null and source_movement_slot is not null"
+                lookup = "source_intake_id = :source_intake_id and source_movement_slot = :source_movement_slot"
+            conflict_clause = f"on conflict ({key}) where {predicate} do nothing"
+            existing_by_source_sql = text(f"select id from loads where {lookup}")
 
-            insert_sql = text(
-                f"""
-                insert into loads ({", ".join(columns)})
-                values ({", ".join(placeholders)})
-                on conflict (source_intake_id) where source_intake_id is not null
-                do nothing
-                returning id
-                """
-            )
-        else:
-            insert_sql = text(
-                f"""
-                insert into loads ({", ".join(columns)})
-                values ({", ".join(placeholders)})
-                returning id
-                """
-            )
-
-        existing_by_source_sql = text("select id from loads where source_intake_id = :source_intake_id")
+        insert_sql = text(
+            f"insert into loads ({', '.join(columns)}) values ({', '.join(placeholders)}) "
+            f"{conflict_clause} returning id"
+        )
         audit_sql = text(
             """
             insert into status_events (load_id, new_status, notes, created_by)
@@ -711,15 +729,20 @@ class DispatchDatabaseClient:
                 self.created = created
 
         def _run(active_conn: Connection) -> "CreatedRow":
-            new_id = active_conn.execute(insert_sql, insert_params).scalar_one_or_none()
+            try:
+                new_id = active_conn.execute(insert_sql, insert_params).scalar_one_or_none()
+            except IntegrityError as exc:
+                if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) == "loads_source_creation_mode":
+                    raise ConflictError("The intake already has a different creation mode or booking group.") from exc
+                raise
 
-            if new_id is None:
+            if new_id is None and existing_by_source_sql is not None:
                 # ON CONFLICT ... DO NOTHING fired: a load for this
                 # source_intake_id already exists from an earlier,
                 # already-committed call - resolve and return it instead
                 # of treating this as a failure.
                 existing_id = active_conn.execute(
-                    existing_by_source_sql, {"source_intake_id": source_intake_id}
+                    existing_by_source_sql, insert_params
                 ).scalar_one()
                 return CreatedRow(int(existing_id), created=False)
 
@@ -729,7 +752,7 @@ class DispatchDatabaseClient:
                     "load_id": new_id,
                     "new_status": db_data.get("status") or "New",
                     "notes": "Load created",
-                    "created_by": "streamlit",
+                    "created_by": created_by,
                 },
             )
             return CreatedRow(int(new_id), created=True)

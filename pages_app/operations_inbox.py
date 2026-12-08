@@ -13,7 +13,10 @@ from uuid import uuid4
 from db_client import check_schema_readiness
 from services.email_parser import extract_latest_email_body
 from services.operations_field_service import reconcile_parsed_sources, validate_field_value
-from services.operations_multi_container_service import create_container_work_orders
+from application.exceptions import ApplicationError
+from application.work_items.movement_commands import approve_container_movements
+from ui_components.auth_gate import get_current_principal
+from utils.error_sanitizer import sanitize_exception_message
 from services.operations_open_timing import WorkItemOpenTiming
 from services.workflow_constants import normalize_service_flow
 from config import get_config_source
@@ -2546,6 +2549,35 @@ def _ops_route_cargo_section_title(service_flow: str) -> str:
     return _ROUTE_CARGO_SECTION_TITLES.get(service_flow, "Route and Cargo Details")
 
 
+def _render_container_movement_approval(
+    *, intake_id: int, conversation_key: str, quantity: int | None, remaining: int, disabled: bool,
+) -> None:
+    if not st.button(
+        f"Create {remaining} Container Work Order(s)",
+        key=f"create_child_container_work_orders_{intake_id}_{conversation_key}",
+        use_container_width=True, disabled=disabled or quantity is None,
+    ):
+        return
+
+    principal = get_current_principal()
+    if principal is None:
+        st.error("Sign in to approve container work orders.")
+        return
+    try:
+        result = approve_container_movements(
+            actor=principal, intake_id=intake_id, conversation_key=conversation_key,
+            expected_quantity=quantity,
+        )
+    except ApplicationError as exc:
+        st.error(str(exc))
+    except Exception as exc:
+        st.error(f"Container work orders could not be approved: {sanitize_exception_message(exc)}")
+    else:
+        st.success("Approved container work orders: " + ", ".join(map(str, result.load_ids_by_slot.values())))
+        refresh_data()
+        st.rerun()
+
+
 def _render_active_pending_order_draft_panel(
     *,
     selected_id: int,
@@ -2924,42 +2956,15 @@ def _render_active_pending_order_draft_panel(
             or bool(creation_missing)
         )
 
-        if st.button(
-            f"Create {remaining_to_create} Container Work Order(s)",
-            key=f"create_child_container_work_orders_{selected_id}_{draft_conversation_key}",
-            use_container_width=True,
-            disabled=create_child_loads_disabled,
-        ):
-            creation_result = create_container_work_orders(
-                intake_id=int(selected_id),
-                draft=draft,
-                conversation_key=draft_conversation_key,
-                subject=subject,
-                sender=sender,
-                container_qty=container_qty,
-                containers_created=containers_created,
-            )
+        _render_container_movement_approval(
+            intake_id=int(selected_id), conversation_key=draft_conversation_key,
+            quantity=container_qty, remaining=remaining_to_create, disabled=create_child_loads_disabled,
+        )
 
-            created_load_ids = creation_result.get("created_load_ids", [])
-            creation_errors = creation_result.get("errors", [])
 
-            if created_load_ids:
-                st.success(
-                    "Created container work orders: "
-                    + ", ".join(map(str, created_load_ids))
-                )
-
-            if creation_errors:
-                st.warning("Some work orders were not created:\n- " + "\n- ".join(creation_errors))
-
-            refresh_data()
-            st.rerun()
-def _ops_extract_ai_reply_draft(ai_suggestion: dict) -> str:
-    """
-    Pull the reply draft text from an AI suggestion response using several possible keys.
-    This keeps the UI stable even if the AI response schema changes slightly.
-    """
-
+def _ops_extract_ai_reply_draft(ai_suggestion: dict | None) -> str:
+    """Pull a usable reply body out of an AI suggestion payload, regardless
+    of which key the configured agent used for it."""
     if not isinstance(ai_suggestion, dict):
         return ""
 
@@ -2986,6 +2991,7 @@ def _ops_extract_ai_reply_draft(ai_suggestion: dict) -> str:
                 return ops._safe_str(value).strip()
 
     return ""
+
 
 def _ops_new_outbound_message_id(selected_id: int) -> str:
     """
