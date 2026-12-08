@@ -207,11 +207,11 @@ _render_container_movement_approval(
 @pytest.mark.parametrize(
     "draft_status, intake_status, review_status, match",
     [
-        ("Cancelled", None, None, "draft was cancelled"),
-        (None, "Rejected", None, "rejected or a duplicate"),
-        (None, "Duplicate", None, "rejected or a duplicate"),
-        (None, None, "Order Cancelled", "intake was cancelled"),
-        ("Cancelled", "Rejected", "Order Cancelled", "draft was cancelled"),
+        ("Cancelled", None, None, "draft status 'Cancelled'"),
+        (None, "Rejected", None, "intake status 'Rejected'"),
+        (None, "Duplicate", None, "intake status 'Duplicate'"),
+        (None, None, "Order Cancelled", "review status 'Order Cancelled'"),
+        ("Cancelled", "Rejected", "Order Cancelled", "draft status 'Cancelled'"),
     ],
 )
 def test_ineligible_lifecycle_state_rejects_approval_with_zero_writes(
@@ -366,3 +366,224 @@ def test_single_and_child_approval_race_has_one_winning_mode(booking):
     loads = state(booking)[0]
     assert len(loads) == (4 if batch_result else 1)
     assert all((row["source_movement_slot"] is not None) == bool(batch_result) for row in loads)
+
+
+# --- PR #28 P2 remediation: explicit first-approval eligibility and exact retry ---
+
+_SNAPSHOT_TABLES = (
+    "loads", "status_events", "load_communications", "documents", "order_intake", "order_intake_drafts",
+)
+
+
+def snapshot(booking):
+    """Whole-table persisted snapshot: every load, creation audit, communication,
+    document, intake association and draft-progress row in the run-owned database."""
+    engine, _, _ = booking
+    with engine.connect() as conn:
+        return {
+            table: conn.execute(text(f"select to_jsonb(t) from {table} t order by t.id")).scalars().all()
+            for table in _SNAPSHOT_TABLES
+        }
+
+
+def _set(booking, table, column, value):
+    engine, group, intake = booking
+    where = "conversation_key=:group" if table == "order_intake_drafts" else "id=:intake"
+    with engine.begin() as conn:
+        conn.execute(text(f"update {table} set {column}=:v where {where}"), {"v": value, "group": group, "intake": intake})
+
+
+def _assert_rejected_with_zero_writes(booking, match, quantity=4):
+    _, group, intake = booking
+    before = snapshot(booking)
+    with pytest.raises(ConflictError, match=match):
+        approve_container_movements(
+            actor=DISPATCHER, intake_id=intake, conversation_key=group, expected_quantity=quantity,
+        )
+    assert snapshot(booking) == before
+
+
+def test_closed_work_item_via_canonical_close_command_cannot_be_approved(booking):
+    from application.work_items.commands import close_work_item
+
+    _, _, intake = booking
+    close_work_item(intake, actor=DISPATCHER, reason="No action required.")
+    _assert_rejected_with_zero_writes(booking, "review status 'Closed'")
+
+
+@pytest.mark.parametrize(
+    "table, column, value, match",
+    [
+        # Archived and historical work.
+        ("order_intake", "review_status", "Archived", "review status 'Archived'"),
+        ("order_intake", "review_status", "Historical", "review status 'Historical'"),
+        # Attached and exported work.
+        ("order_intake", "review_status", "Attached", "review status 'Attached'"),
+        ("order_intake", "review_status", "Exported", "review status 'Exported'"),
+        # Quote and order already created.
+        ("order_intake", "review_status", "Quote Created", "review status 'Quote Created'"),
+        ("order_intake", "review_status", "Order Created", "review status 'Order Created'"),
+        # Cancelled, rejected and duplicate work.
+        ("order_intake", "review_status", "Order Cancelled", "review status 'Order Cancelled'"),
+        ("order_intake", "intake_status", "Rejected", "intake status 'Rejected'"),
+        ("order_intake", "intake_status", "Duplicate", "intake status 'Duplicate'"),
+        # Created Load intake status.
+        ("order_intake", "intake_status", "Created Load", "intake status 'Created Load'"),
+        # Completed draft states.
+        ("order_intake_drafts", "draft_status", "Created", "draft status 'Created'"),
+        ("order_intake_drafts", "draft_status", "Container Work Orders Created",
+         "draft status 'Container Work Orders Created'"),
+        ("order_intake_drafts", "draft_status", "Cancelled", "draft status 'Cancelled'"),
+        ("order_intake_drafts", "request_stage", "Order Created", "draft stage 'Order Created'"),
+        ("order_intake_drafts", "request_stage", "Container Work Orders Created",
+         "draft stage 'Container Work Orders Created'"),
+        # Outbound sent copy persisted by the sync path ('Synced' + 'Closed').
+        ("order_intake", "review_status", "Closed", "review status 'Closed'"),
+        # Unknown lifecycle states fail closed.
+        ("order_intake", "review_status", "Escalated Elsewhere", "review status 'Escalated Elsewhere'"),
+        ("order_intake", "review_status", "", "review status ''"),
+        ("order_intake", "intake_status", "Imported Legacy", "intake status 'Imported Legacy'"),
+        ("order_intake_drafts", "draft_status", "Superseded", "draft status 'Superseded'"),
+        ("order_intake_drafts", "request_stage", "Unrecognised Stage", "draft stage 'Unrecognised Stage'"),
+    ],
+)
+def test_ineligible_or_unknown_lifecycle_rejects_first_approval_with_zero_writes(
+    booking, table, column, value, match,
+):
+    _set(booking, table, column, value)
+    _assert_rejected_with_zero_writes(booking, match)
+
+
+def test_existing_manual_load_attachment_via_canonical_link_command_is_preserved(booking):
+    from application.work_items.commands import link_work_item_to_load
+
+    engine, _, intake = booking
+    manual = DispatchDatabaseClient().add_row({"Booking Number": "QA-MANUAL-ATTACH"})
+    link_work_item_to_load(intake, manual.id, actor=DISPATCHER)
+    # Re-open the review status so only the load association blocks approval.
+    _set(booking, "order_intake", "review_status", "Open")
+    _assert_rejected_with_zero_writes(booking, "already linked to load")
+    with engine.connect() as conn:
+        assert conn.execute(text("select matched_load_id from order_intake where id=:i"), {"i": intake}).scalar_one() == manual.id
+
+
+@pytest.mark.parametrize("pointer", [
+    "intake_linked", "intake_matched", "intake_both_mismatched", "draft_created_load", "draft_containers_created",
+    "intake_communication",
+])
+def test_existing_mismatched_load_pointers_reject_first_approval_and_are_not_overwritten(booking, pointer):
+    engine, group, intake = booking
+    client = DispatchDatabaseClient()
+    one = client.add_row({"Booking Number": "QA-OTHER-1"}).id
+    two = client.add_row({"Booking Number": "QA-OTHER-2"}).id
+    match = "already linked to load"
+    with engine.begin() as conn:
+        if pointer == "intake_linked":
+            conn.execute(text("update order_intake set linked_load_id=:a where id=:i"), {"a": one, "i": intake})
+        elif pointer == "intake_matched":
+            conn.execute(text("update order_intake set matched_load_id=:a where id=:i"), {"a": one, "i": intake})
+        elif pointer == "intake_both_mismatched":
+            conn.execute(text("update order_intake set linked_load_id=:a, matched_load_id=:b where id=:i"),
+                         {"a": one, "b": two, "i": intake})
+        elif pointer == "draft_created_load":
+            conn.execute(text("update order_intake_drafts set created_load_id=:a where conversation_key=:g"),
+                         {"a": one, "g": group})
+            match = "already references created load"
+        elif pointer == "draft_containers_created":
+            conn.execute(text("update order_intake_drafts set containers_created=2 where conversation_key=:g"),
+                         {"g": group})
+            match = "already references created load"
+        else:
+            conn.execute(text("""
+                insert into load_communications (load_id, intake_id, conversation_key, communication_type, direction)
+                values (:a, :i, :g, 'Booking Update', 'inbound')
+            """), {"a": one, "i": intake, "g": group})
+            match = "already has load communications"
+    _assert_rejected_with_zero_writes(booking, match)
+
+
+@pytest.mark.parametrize("draft_status, intake_status, review_status", [
+    ("Awaiting Document Parse", "Needs Review", "Open"),
+    ("Ready for Order Review", "Ready to Create Load", "Open"),
+    ("Needs Details", "Needs Customer Info", "Waiting on Customer"),
+    ("Pending Review", "Needs Appointment", "Open"),
+    ("Waiting Customer", "Needs Review", "Waiting on Customer"),
+    ("Ready To Create", "Needs Review", "Open"),
+    ("Pending Review", "Synced", "Open"),
+])
+def test_valid_pending_first_approval_creates_children_and_links_representative(
+    booking, draft_status, intake_status, review_status,
+):
+    engine, group, intake = booking
+    with engine.begin() as conn:
+        conn.execute(text("update order_intake_drafts set draft_status=:d, request_stage='Dispatcher Confirmed Draft' "
+                          "where conversation_key=:g"), {"d": draft_status, "g": group})
+        conn.execute(text("update order_intake set intake_status=:s, review_status=:r where id=:i"),
+                     {"s": intake_status, "r": review_status, "i": intake})
+    before = snapshot(booking)
+    result = approve(booking)
+    after = snapshot(booking)
+
+    assert set(result.load_ids_by_slot) == {1, 2, 3, 4}
+    assert sorted(result.created_load_ids) == sorted(result.load_ids_by_slot.values())
+    assert len(after["loads"]) == len(before["loads"]) + 4
+    assert len(after["status_events"]) == len(before["status_events"]) + 4
+    assert len(after["load_communications"]) == len(before["load_communications"]) + 1
+    intake_row = next(r for r in after["order_intake"] if r["id"] == intake)
+    draft_row = next(r for r in after["order_intake_drafts"] if r["conversation_key"] == group)
+    first = result.load_ids_by_slot[1]
+    assert intake_row["linked_load_id"] == intake_row["matched_load_id"] == first
+    assert (intake_row["intake_status"], intake_row["review_status"]) == ("Created Load", "Order Created")
+    assert draft_row["created_load_id"] == first and draft_row["containers_created"] == 4
+    assert draft_row["draft_status"] == "Container Work Orders Created"
+
+
+def _approved(booking):
+    first = approve(booking)
+    assert len(first.created_load_ids) == 4
+    return first
+
+
+def test_exact_retry_returns_existing_ids_with_zero_writes(booking):
+    first = _approved(booking)
+    before = snapshot(booking)
+    retry = approve(booking)
+    assert retry.load_ids_by_slot == first.load_ids_by_slot
+    assert retry.created_load_ids == ()
+    assert snapshot(booking) == before
+
+
+@pytest.mark.parametrize("tamper, match", [
+    ("update order_intake set linked_load_id=:other where id=:intake", "committed approval"),
+    ("update order_intake set matched_load_id=:other where id=:intake", "committed approval"),
+    ("update order_intake set linked_load_id=null where id=:intake", "committed approval"),
+    ("update order_intake set intake_status='Needs Review' where id=:intake", "committed approval"),
+    ("update order_intake set review_status='Closed' where id=:intake", "committed approval"),
+    ("update order_intake set conversation_key='QA-OTHER-GROUP' where id=:intake", "committed approval"),
+    ("update order_intake_drafts set created_load_id=:other where conversation_key=:group", "committed approval"),
+    ("update order_intake_drafts set containers_created=3 where conversation_key=:group", "committed approval"),
+    ("update order_intake_drafts set draft_status='Ready To Create' where conversation_key=:group",
+     "committed approval"),
+    ("update order_intake_drafts set container_qty=3 where conversation_key=:group", "movement quantity"),
+    ("update order_intake_drafts set dispatcher_confirmed_at=null where conversation_key=:group",
+     "movement quantity"),
+    ("delete from loads where id=:slot4", "Incomplete"),
+    ("""insert into loads (booking_number, parent_booking_key, container_sequence, container_total)
+        values ('QA-FOREIGN', :group, 9, 4)""", "different approval"),
+])
+def test_retry_with_conflicting_or_incomplete_mapping_is_rejected_with_zero_writes(booking, tamper, match):
+    engine, group, intake = booking
+    first = _approved(booking)
+    other = DispatchDatabaseClient().add_row({"Booking Number": "QA-OTHER"}).id
+    with engine.begin() as conn:
+        if "delete from loads" in tamper:
+            conn.execute(text("delete from status_events where load_id=:slot4"), {"slot4": first.load_ids_by_slot[4]})
+        conn.execute(text(tamper), {
+            "other": other, "intake": intake, "group": group, "slot4": first.load_ids_by_slot[4],
+        })
+    _assert_rejected_with_zero_writes(booking, match)
+
+
+def test_retry_with_different_expected_quantity_is_rejected_with_zero_writes(booking):
+    _approved(booking)
+    _assert_rejected_with_zero_writes(booking, "movement quantity", quantity=3)

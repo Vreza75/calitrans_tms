@@ -19,12 +19,51 @@ class MovementApproval:
     created_load_ids: tuple[int, ...]
 
 
-# Lifecycle states that make a draft/intake ineligible for approval. Checked
-# before any business write so a cancelled or rejected source can never
-# produce child loads, even if it still carries a confirmed quantity.
-_INELIGIBLE_DRAFT_STATUSES = {"cancelled"}
-_INELIGIBLE_INTAKE_STATUSES = {"rejected", "duplicate"}
-_INELIGIBLE_REVIEW_STATUSES = {"order cancelled"}
+# First-approval eligibility is an explicit allowlist of the pending lifecycle
+# states that the existing Inbox workflow actually persists. Anything else -
+# completed, closed, archived, attached, exported, quote/order created,
+# cancelled, rejected, duplicate, blank or unrecognised - fails closed.
+#
+# order_intake_drafts.draft_status writers: database default
+# 'Awaiting Document Parse'; draft upsert 'Needs Details'/'Ready To Create';
+# dispatcher save 'Ready for Order Review'/'Needs Details'; customer reply
+# 'Pending Review'; outbound reply 'Waiting Customer'. Completed: single-load
+# 'Created' and this command's 'Container Work Orders Created'.
+ELIGIBLE_DRAFT_STATUSES = frozenset({
+    "Awaiting Document Parse", "Needs Details", "Ready To Create",
+    "Ready for Order Review", "Pending Review", "Waiting Customer",
+})
+# request_stage writers: 'New Booking', 'Pending Order Reply', 'Dispatcher
+# Confirmed Draft' (pending); 'Order Created', 'Container Work Orders Created'
+# (completed). A null stage predates request staging and stays eligible.
+ELIGIBLE_DRAFT_STAGES = frozenset({
+    None, "New Booking", "Pending Order Reply", "Dispatcher Confirmed Draft",
+})
+# 'Synced' is what Operations Inbox email sync persists for every message;
+# the rest are services/order_intake.INTAKE_STATUSES minus 'Created Load',
+# 'Duplicate' and 'Rejected' (the three get_intake_queue excludes as done).
+# Outbound sent copies are also 'Synced' but persist review_status 'Closed'.
+ELIGIBLE_INTAKE_STATUSES = frozenset({
+    "Synced", "Needs Review", "Ready to Create Load", "Needs Customer Info", "Needs Appointment",
+})
+# Open review states. INBOX_TERMINAL_REVIEW_STATUSES ('Order Created',
+# 'Attached', 'Quote Created', 'Order Cancelled', 'Closed') and the legacy
+# 'Archived'/'Exported' values are all outside this set.
+ELIGIBLE_REVIEW_STATUSES = frozenset({
+    "Open", "Needs Review", "Waiting on Customer", "Waiting Customer",
+})
+
+APPROVED_DRAFT_STATUS = "Container Work Orders Created"
+APPROVED_INTAKE_STATUS = "Created Load"
+APPROVED_REVIEW_STATUS = "Order Created"
+
+
+def _require_eligible(value, allowed, label):
+    if value is None and None in allowed:
+        return
+    cleaned = safe_str(value).strip()
+    if cleaned not in allowed:
+        raise ConflictError(f"{label} '{cleaned}' is not eligible for approval.")
 
 
 def approve_container_movements(
@@ -40,7 +79,7 @@ def approve_container_movements(
                 raise NotFoundError("Booking draft not found.")
             intake = conn.execute(text("""
                 select id, case_id, source_subject, source_sender, conversation_key, filename, file_path,
-                       parsed_data, intake_status, review_status
+                       parsed_data, intake_status, review_status, linked_load_id, matched_load_id
                 from order_intake where id = :id for update
             """), {"id": intake_id}).mappings().one_or_none()
             if intake is None:
@@ -53,13 +92,6 @@ def approve_container_movements(
 
 
 def _approve_locked(conn, actor, intake, draft, expected_quantity):
-    if safe_str(draft["draft_status"]).strip().casefold() in _INELIGIBLE_DRAFT_STATUSES:
-        raise ConflictError("Booking draft was cancelled and cannot be approved.")
-    if safe_str(intake["intake_status"]).strip().casefold() in _INELIGIBLE_INTAKE_STATUSES:
-        raise ConflictError("Originating intake is rejected or a duplicate and cannot be approved.")
-    if safe_str(intake["review_status"]).strip().casefold() in _INELIGIBLE_REVIEW_STATUSES:
-        raise ConflictError("Originating intake was cancelled and cannot be approved.")
-
     quantity = draft["container_qty"]
     if not draft["dispatcher_confirmed_at"] or quantity is None or quantity != expected_quantity:
         raise ConflictError("Confirm the current movement quantity before approving the booking.")
@@ -69,21 +101,14 @@ def _approve_locked(conn, actor, intake, draft, expected_quantity):
     intake_id = intake["id"]
     group = draft["conversation_key"]
     existing = conn.execute(text("""
-        select id, source_intake_id, source_movement_slot, parent_booking_key, container_total
+        select id, source_intake_id, source_movement_slot, parent_booking_key, container_sequence, container_total
         from loads where source_intake_id = :intake or parent_booking_key = :group
         order by source_movement_slot
     """), {"intake": intake_id, "group": group}).mappings().all()
-    slots = set(range(1, quantity + 1))
-    by_slot = {}
-    for row in existing:
-        if (row["source_intake_id"] != intake_id or row["parent_booking_key"] != group
-                or row["source_movement_slot"] not in slots or row["container_total"] != quantity):
-            raise ConflictError("Booking group or intake already belongs to a different approval.")
-        by_slot[row["source_movement_slot"]] = row["id"]
-    if set(by_slot) == slots:
-        return MovementApproval(by_slot, ())
-    if existing or draft["containers_created"] or draft["created_load_id"]:
-        raise ConflictError("Incomplete or legacy booking approval requires review.")
+    if existing:
+        return _verify_exact_retry(intake, draft, existing, quantity)
+
+    _require_first_approval_eligible(conn, intake, draft)
 
     if intake_id not in (draft["created_from_intake_id"], draft["last_intake_id"]):
         raise ConflictError("Intake does not belong to the booking draft.")
@@ -103,6 +128,7 @@ def _approve_locked(conn, actor, intake, draft, expected_quantity):
     if not flow:
         raise ValidationError("Unsupported service flow.")
 
+    by_slot = {}
     client = DispatchDatabaseClient()
     for slot in range(1, quantity + 1):
         created = client.add_row(
@@ -158,3 +184,67 @@ def _approve_locked(conn, actor, intake, draft, expected_quantity):
         where conversation_key = :group
     """), params)
     return MovementApproval(by_slot, tuple(by_slot.values()))
+
+
+def _verify_exact_retry(intake, draft, existing, quantity):
+    """Return the committed mapping only when every persisted pointer agrees.
+
+    Any foreign, partial, legacy or drifted state is rejected with zero writes:
+    the slot set, immutable movement identity, approved plan size and the
+    singular representative pointers on the intake and draft must all match
+    the original approval exactly."""
+    intake_id = intake["id"]
+    group = draft["conversation_key"]
+    slots = set(range(1, quantity + 1))
+    by_slot = {}
+    for row in existing:
+        slot = row["source_movement_slot"]
+        if (row["source_intake_id"] != intake_id or row["parent_booking_key"] != group
+                or slot not in slots or row["container_sequence"] != slot
+                or row["container_total"] != quantity or slot in by_slot):
+            raise ConflictError("Booking group or intake already belongs to a different approval.")
+        by_slot[slot] = row["id"]
+    if set(by_slot) != slots:
+        raise ConflictError("Incomplete or legacy booking approval requires review.")
+
+    first = by_slot[1]
+    committed = (
+        intake["linked_load_id"] == first
+        and intake["matched_load_id"] == first
+        and safe_str(intake["intake_status"]).strip() == APPROVED_INTAKE_STATUS
+        and safe_str(intake["review_status"]).strip() == APPROVED_REVIEW_STATUS
+        and intake["conversation_key"] == group
+        and draft["created_load_id"] == first
+        and draft["containers_created"] == quantity
+        and safe_str(draft["draft_status"]).strip() == APPROVED_DRAFT_STATUS
+    )
+    if not committed:
+        raise ConflictError(
+            "Saved movements do not match the committed approval state; the booking requires review."
+        )
+    return MovementApproval(dict(sorted(by_slot.items())), ())
+
+
+def _require_first_approval_eligible(conn, intake, draft):
+    """Lifecycle allowlist plus existing-association protection for a first approval."""
+    _require_eligible(draft["draft_status"], ELIGIBLE_DRAFT_STATUSES, "Booking draft status")
+    _require_eligible(draft["request_stage"], ELIGIBLE_DRAFT_STAGES, "Booking draft stage")
+    _require_eligible(intake["intake_status"], ELIGIBLE_INTAKE_STATUSES, "Originating intake status")
+    _require_eligible(intake["review_status"], ELIGIBLE_REVIEW_STATUSES, "Originating intake review status")
+
+    # Never overwrite an existing intake-to-load relationship.
+    for column in ("linked_load_id", "matched_load_id"):
+        if intake[column] is not None:
+            raise ConflictError(
+                f"Originating intake is already linked to load {intake[column]}; the booking requires review."
+            )
+    if draft["created_load_id"] is not None or draft["containers_created"]:
+        raise ConflictError("Booking draft already references created loads; the booking requires review.")
+    attached = conn.execute(text("""
+        select load_id from load_communications
+        where intake_id = :intake and load_id is not null limit 1
+    """), {"intake": intake["id"]}).scalar_one_or_none()
+    if attached is not None:
+        raise ConflictError(
+            f"Originating intake already has load communications for load {attached}; the booking requires review."
+        )

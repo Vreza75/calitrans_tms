@@ -176,3 +176,90 @@ review status, and all three combined) and
 Local implementation PASS (compile + full non-database backend suite).
 Disposable PostgreSQL certification HOLD (environment-blocked, not
 attempted-and-failed). Independent review remains pending.
+
+## PR #28 second remediation: explicit approval eligibility (2026-12-07)
+
+Independent review at `32d32c7abddcf79c0cb3253b3a921f990e842e9e` returned
+HOLD on one remaining P2: the lifecycle denylist added above was incomplete
+(closed, archived, attached, exported, quote/order created, `Created Load`,
+completed drafts and unknown values all still approved) and existing
+intake-to-load links were not protected. Scope: first-approval eligibility
+and existing-link protection only.
+
+**Persisted lifecycle map (from the repository's writers).**
+
+| Meaning | `order_intake_drafts.draft_status` / `request_stage` | `order_intake.intake_status` | `order_intake.review_status` |
+|---|---|---|---|
+| Eligible, pending | `Awaiting Document Parse` (default), `Needs Details`, `Ready To Create`, `Ready for Order Review`, `Pending Review`, `Waiting Customer` / stage null, `New Booking`, `Pending Order Reply`, `Dispatcher Confirmed Draft` | `Synced` (email sync), `Needs Review`, `Ready to Create Load`, `Needs Customer Info`, `Needs Appointment` | `Open`, `Needs Review`, `Waiting on Customer`, `Waiting Customer` |
+| Completed / already created | `Created`, `Container Work Orders Created` / stage `Order Created`, `Container Work Orders Created` | `Created Load` | `Order Created`, `Quote Created`, `Attached` |
+| Closed | - | - | `Closed` (close command, reply-and-close, cleanup, outbound sent copies) |
+| Historical / archived / exported | - | - | legacy `Archived`, `Exported` |
+| Cancelled / rejected / duplicate | `Cancelled` | `Rejected`, `Duplicate` | `Order Cancelled` |
+| Unknown / inconsistent | anything else, including blank | anything else | anything else, including blank |
+
+**First approval** (no load yet carries this intake or booking group) now
+requires every lifecycle value to be in the eligible row - an allowlist, so
+unknown values fail closed - and rejects any preexisting
+`order_intake.linked_load_id`, `order_intake.matched_load_id`,
+`order_intake_drafts.created_load_id`, nonzero `containers_created`, or a
+`load_communications` row tying the intake to a load. None of these pointers
+is ever overwritten. Valid pending drafts still approve as before.
+
+**Exact retry** (loads already exist) is evaluated before the lifecycle gate,
+because a committed approval is by definition no longer pending. It returns
+the saved IDs with zero writes only when: every matching load belongs to this
+intake and group; the slots are exactly 1..N with `container_sequence = slot`
+and `container_total = N`; N equals the draft's confirmed `container_qty`
+and the caller's expected quantity; the intake shows `Created Load` /
+`Order Created`, `linked_load_id = matched_load_id = slot 1` and the same
+conversation key; and the draft shows `created_load_id = slot 1`,
+`containers_created = N` and `Container Work Orders Created`. Anything
+foreign, partial, legacy or drifted is a `ConflictError` with zero writes.
+Draft `created_from_intake_id` / `last_intake_id` are not required to match on
+retry, because the existing contract test lets follow-up mail move them.
+
+All checks run after the existing draft-then-intake `FOR UPDATE` locks and
+before any business write. Movement identity, the database trigger, atomic
+rollback, provenance, retention and the single-load path are unchanged.
+
+**Regressions** (`tests/integration/operations_inbox/test_movement_approval.py`,
+whole-table before/after snapshots of loads, status events, communications,
+documents, intakes and drafts): closed via the canonical `close_work_item`;
+archived/historical; attached/exported; quote/order created; `Created Load`;
+completed and cancelled drafts and stages; unknown and blank values; manual
+attachment via the canonical `link_work_item_to_load`; six mismatched-pointer
+cases; seven valid pending first approvals (including `Synced`); exact retry;
+thirteen tampered-retry cases plus a quantity-mismatch retry.
+
+**Evidence.**
+- Reproduction at `32d32c7` against a disposable database: 44 of the new
+  cases failed (bypass confirmed); the 6 valid-approval cases also failed
+  because of a test selector bug, corrected before implementation.
+- First run after the fix: 79 passed, 3 failed. CASE-006 exposed that email
+  sync persists `intake_status = 'Synced'`, which the first allowlist
+  omitted (fail-closed, zero writes); one assertion regex was case-sensitive.
+  After adding `Synced` and fixing the regex: **84 passed, 3 deselected**.
+- Compile PASS. Full backend `pytest -q`: **1,609 passed, 178 skipped** (the
+  51 extra skips are the new PostgreSQL-gated cases).
+- Disposable PostgreSQL: Docker Hub was unreachable from this environment
+  (network allowlist), so `scripts/certify_ei_prereq01.sh`'s `postgres:17`
+  container could not be pulled. The same test selection ran against a
+  run-owned local PostgreSQL **16** cluster with the wrapper's controls
+  (fresh empty database verified, loopback-only random port, random
+  credentials, fixture identity binding, verified teardown). The PostgreSQL 17
+  wrapper itself has not been executed for this change.
+
+**Remaining findings (not fixed, outside this scope).**
+- The draft upsert in `pages_app/operations_inbox.py` (`on conflict
+  (conversation_key) do update`) overwrites `draft_status`, `request_stage`
+  and `last_intake_id` without a `created_load_id is null` guard. A follow-up
+  email can therefore reset an approved draft to `Ready To Create` /
+  `Needs Details`. First approval stays blocked (`created_load_id` is set),
+  but a later retry then reports a conflict instead of the saved IDs, and the
+  panel shows a misleading status. Recommended P3 follow-up.
+- `order_intake.request_type` (for example `Quote Request`, `Cancellation`)
+  is not part of the eligibility policy; the panel's visibility rules are the
+  only gate there.
+- `operations_cases.linked_load_id` is not checked; a case can group several
+  intakes, so it is not treated as an intake-to-load relationship.
+- Hosted CI still skips every PostgreSQL-gated case.

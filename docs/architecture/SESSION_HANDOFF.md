@@ -34,5 +34,20 @@ pass. Next session: retry `bash scripts/certify_ei_prereq01.sh` once Docker
 Desktop is healthy, and record the real pass/fail counts here before
 calling this remediation closed.
 
+**PR #28 second remediation (2026-12-07).** Review at `32d32c7` returned
+HOLD on the remaining P2 (incomplete lifecycle denylist, unprotected existing
+links). `approve_container_movements` now uses an explicit allowlist of
+persisted pending states for first approval, rejects any existing
+intake/draft load pointer or intake load communication, and verifies the
+complete committed mapping and pointers before returning IDs on retry - see
+"PR #28 second remediation" in
+[EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md).
+Full backend: 1,609 passed, 178 skipped. Disposable PostgreSQL (local
+PostgreSQL 16 cluster, Docker Hub unreachable): 84 passed, 3 deselected -
+this also supersedes the outstanding item above, since the earlier P1/P2
+cases are part of that run. The PostgreSQL 17 Docker wrapper is still
+unexecuted for this change. Next: independent re-review; consider the P3
+draft-upsert status reset noted in that document.
+
 Restrictions unchanged: no merge, no EI-1A start, no production/persistent
 QA access, no PR #19/#27 change, no EI-1B/C/D.
