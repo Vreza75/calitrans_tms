@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from application.auth.models import AuthenticatedActor
 from application.auth.permissions import Permission, require_permission
 from application.exceptions import ConflictError, NotFoundError, ValidationError
+from application.work_items.email_matching import require_email_load_match
 from db_client import DispatchDatabaseClient, transaction
 from services.workflow_constants import normalize_service_flow
 from utils.text_helpers import safe_str
@@ -141,6 +142,16 @@ def _approve_locked(conn, actor, intake, draft, expected_quantity):
     flow = normalize_service_flow(draft["service_flow"], default="")
     if not flow:
         raise ValidationError("Unsupported service flow.")
+
+    # EI-1A: re-evaluate the persisted email evidence for this intake under
+    # the same locks. Creating new movements requires a successful no-match:
+    # conflicting booking labels, an existing/ambiguous/customer-mismatched
+    # load, unresolved customer evidence or an unavailable lookup all stop
+    # here with zero writes. Exact retries return above and never look up.
+    evidence = {"Customer": draft["customer"], "Booking Number": draft["booking_number"]}
+    if safe_str(draft["reference_number"]):
+        evidence["Reference Number"] = draft["reference_number"]
+    require_email_load_match(conn, intake_id, approved_fields=evidence)
 
     by_slot = {}
     client = DispatchDatabaseClient()

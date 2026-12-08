@@ -69,9 +69,11 @@ def _connection(rows):
 
 def test_document_or_inbox_create_cannot_write_during_lookup_outage(monkeypatch):
     def rows(origin):
-        existing = Mock()
+        existing = Mock()  # no slotless single-load row
         existing.scalar_one_or_none.return_value = None
-        return [existing, origin, RuntimeError("synthetic lookup unavailable")]
+        children = Mock()  # no child movements for this intake
+        children.scalar_one_or_none.return_value = None
+        return [existing, children, origin, RuntimeError("synthetic lookup unavailable")]
 
     conn = _connection(rows)
     writer = Mock()

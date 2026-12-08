@@ -201,13 +201,25 @@ def create_load_from_intake_with_status(
         with transaction() as active:
             return create_load_from_intake_with_status(record_id, edited_data, conn=active)
 
-    # Keep successful retries idempotent even after the source starts
-    # matching the load that this very work item previously created.
+    # Keep successful single-load retries idempotent even after the source
+    # starts matching the load this very work item previously created. Only
+    # the slotless single-load row counts: child movements created by
+    # application.work_items.movement_commands carry source_movement_slot and
+    # are a different creation mode for the same intake.
     existing = conn.execute(text(
-        "select id from loads where source_intake_id = :id"
+        "select id from loads where source_intake_id = :id and source_movement_slot is null"
     ), {"id": record_id}).scalar_one_or_none()
     if existing is not None:
         return int(existing), False
+    has_children = conn.execute(text(
+        "select 1 from loads where source_intake_id = :id and source_movement_slot is not null limit 1"
+    ), {"id": record_id}).scalar_one_or_none()
+    if has_children is not None:
+        from application.exceptions import ConflictError
+
+        raise ConflictError(
+            "Work item already has approved container movements; single-load creation is not allowed."
+        )
 
     from application.work_items.email_matching import require_email_load_match
 
