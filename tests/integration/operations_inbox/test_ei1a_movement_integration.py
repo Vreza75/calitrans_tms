@@ -316,3 +316,58 @@ def test_document_attachment_update_guard_rejects_ambiguous_child_target(booking
                                      load_id=first.load_ids_by_slot[1])
 
     booking.rejected(update, "ambiguous")
+
+
+# --- Full pending-draft Streamlit panel on email-sourced bookings ---
+
+def _run_panel(b):
+    from unittest import mock
+
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    script = """
+import streamlit as st
+from pages_app.operations_inbox import _render_active_pending_order_draft_panel
+_render_active_pending_order_draft_panel(
+    selected_id=st.session_state.intake_id,
+    selected_conversation_key=st.session_state.group,
+    matched_load_id=None,
+    final_decision={"queue": "New Orders", "work_type": "New Booking"},
+    subject="New Booking",
+    sender="customer@example.invalid",
+)
+"""
+    app = AppTest.from_string(script, default_timeout=15)
+    app.session_state["intake_id"] = b.intake
+    app.session_state["group"] = b.booking
+    app.session_state["calitrans_authenticated_actor"] = DISPATCHER
+    real_expander = st.expander
+
+    def _open(label, *args, **kwargs):
+        container = real_expander(label, *args, **kwargs)
+        container.open = True
+        return container
+
+    with mock.patch.object(st, "expander", _open):
+        app.run()
+        assert not app.exception
+        app.button(key=f"create_child_container_work_orders_{b.intake}_{b.booking}").click().run()
+        assert not app.exception
+    return app
+
+
+def test_streamlit_panel_blocks_conflicting_label_email_with_zero_writes(engine):
+    booking = f"EI-{uuid4().hex[:8].upper()}"
+    b = _make(engine, booking=booking,
+              body=f"New booking\nBooking Number: {booking}\nBooking Number: EI-5202\nCustomer: {CUSTOMER}\n")
+    before = b.snapshot()
+    app = _run_panel(b)
+    assert any("conflicting_identifiers" in e.value for e in app.error), [e.value for e in app.error]
+    assert b.snapshot() == before
+
+
+def test_streamlit_panel_approves_valid_email_booking_into_four_children(booking):
+    app = _run_panel(booking)
+    assert not app.error
+    assert [r["source_movement_slot"] for r in booking.children()] == [1, 2, 3, 4]
