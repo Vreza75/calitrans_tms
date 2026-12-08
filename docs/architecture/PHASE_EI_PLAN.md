@@ -210,11 +210,9 @@ credentials, verified teardown):
 - Fresh independent review of P1-01/P1-02 is still required.
 
 **Confirmed findings (not fixed here).**
-- *Pre-existing, Web (P2 candidate):* `GET /api/v1/work-items` returns 500
-  (`int(NaN)` in `get_work_item_queue_page`) whenever the page mixes null and
-  non-null `matched_load_id` or `case_id`. Hit live during browser
-  certification; the code is identical to master. This is the technical debt
-  recorded above.
+- *Pre-existing, Web (P2):* the Inbox list endpoint returns 500 on mixed
+  nulls. It is recorded separately under "Known issue: mixed-null Inbox list"
+  below.
 - *UX (P3):* the Web inbox shows every 409 as "This item changed since you
   loaded it", including evidence rejections, so the dispatcher is not told
   the item needs review. The API message carries the reason.
@@ -227,4 +225,130 @@ credentials, verified teardown):
   See "Known issue P3" in
   [EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md). No
   P1/P2 defect required touching it.
+
+## PR #29 review remediation (2026-12-08)
+
+Independent review at `1e128c74ea478881e60c4f2212ddc8ced55d9261` returned
+HOLD on two EI-1A P2 regressions. Only those two were remediated.
+
+**Coverage gap behind both.** The integration's PostgreSQL runs covered only
+CASE-006 from the Inbox case suite. All eleven `test_case_0*` suites now run
+in every disposable-PostgreSQL certification. On the reviewed HEAD,
+CASE-008/009 had 7 failures; on master they had none.
+
+### P2-01: CASE-008/009 existing-load routing
+
+**Customer provenance (traced).**
+- **Sender:** `Elena Martinez <elena.martinez@example.com>`.
+- **Parser:** the email body labels no customer. The parser's last-resort
+  domain fallback sets `Customer = "Example"`, and the shared extractor
+  records no `Customer` candidate.
+- **Draft:** there is none; this is an existing-order update.
+- **Persisted load:** `Gulf Coast Retail Distribution`.
+
+**Defect.** The EI-1A resolver scoped the exact-identifier lookup by
+`"Example"`. It returned `customer_mismatch`, so the email routed as a New
+Booking with no load match. That fails CASE-008's `existing_load_match` and
+`Update Existing Order` expectations, and the CASE-009 equivalents.
+
+**Fix** (`services/load_matching_service.py`,
+`application/work_items/email_matching.py`, classification):
+- **Verified vs weak.** A customer is verified only when a valid, non-quoted
+  `customer_label` or `document_label` candidate carries the same value.
+  Signature, sender-identity and sender-domain values are weak. Candidates
+  come from the shared extractor run on the email text (classification strips
+  underscore keys) plus any persisted `_field_candidates`. With neither text
+  nor candidates, the old strict behaviour applies.
+- **Weak evidence neither scopes nor contradicts a match.** One load matched
+  by at least two independent exact identifiers becomes `unverified_customer`
+  with `corroborated=True`. Classification routes to it for dispatcher review
+  through `routing_load_id`. It is never `unique_match`, so `load_id`, the
+  only value a mutation accepts, stays empty.
+- **Weak abstentions.** A booking-only match does not route. Several loads,
+  or several customers, are `ambiguous`.
+- **Mutations.** A dispatcher-approved customer replaces weak evidence and
+  scopes the guard like verified evidence. If the email labels a customer, it
+  must still equal the approved customer.
+- **Unchanged.** Conflicting-identifier abstention and `lookup_unavailable`.
+  An exact booking number alone never authorizes anything.
+
+**Controls** (`test_ei1a_remediation.py`, real parser and classification):
+- *Positive:* a weak customer routes to a corroborated single load. A labeled
+  customer of the load gives `unique_match`. A dispatcher-confirmed customer
+  updates its own load.
+- *Negative:* a weak customer with booking only does not route. A weak
+  customer across two customers' loads is `ambiguous`. A labeled other
+  customer gives `customer_mismatch`. Conflicting labels and a lookup outage
+  still abstain. A weak or echoed customer cannot authorize an update. A
+  dispatcher-confirmed other customer cannot update the load.
+
+All blocked cases assert an unchanged whole-table snapshot. The checkpoint
+API test's "authorized update" now carries a labeled customer.
+
+### P2-02: overlapping identical creation
+
+**Reproduction.** The first request's transaction is held open just after
+its load insert, so the second request passes the pre-lock retry check.
+It then waited on the intake lock and re-matched the first request's
+committed load as `unique_match`, returning 409.
+
+**Fix** (`services/order_intake.py`). `create_load_from_intake_with_status`
+takes the intake row lock first, with SQLAlchemy `with_for_update()` (the same
+lock the guard, child approval and the movement trigger take). The slot-null
+retry check and the child-mode rejection run after it. A genuine same-intake
+retry returns the original ID with no further writes. Different-intake
+business duplicates (`unique_match`), single-versus-child conflicts,
+authorization and eligibility are unchanged. PR #28's schema and child
+command are untouched.
+
+**Verified.** Both overlapping requests return the same ID. There is exactly
+one slot-null load, one status event and one communication, the intake is
+linked once, and the domain events are identical to a sequential control
+create. A different-intake duplicate gets 409 with zero writes; an
+unauthorized actor gets zero writes. Three repeated runs were stable.
+
+### Evidence
+
+- **First attempts.**
+  - Reproduction at `1e128c7`: 5 of 11 remediation tests failed. These were
+    P2-02, three weak-customer routing cases and the dispatcher-confirmed
+    update.
+  - The first fixed run failed three ways: CASE-008/009 still failed (the
+    classification projection had stripped provenance); the checkpoint API
+    test's unlabeled "authorized update" was blocked; and the P2-02 event
+    comparison collided across aggregate types and stale events.
+  - Each was corrected as described above.
+- **Disposable PostgreSQL 16:** **204 passed, 3 deselected**. This covers all
+  eleven CASE suites, PR #28 movement approval, EI-1A commands, the P1
+  reproductions, the integration tests and the remediation tests.
+- **Live browser to FastAPI:** **4 passed**, with teardown verified.
+- **Backend:** **1,620 passed, 255 skipped**; compile PASS.
+- **Web:** tsc and lint clean; vitest **96 passed**.
+- **Canonical `scripts/certify_ei_prereq01.sh` (PostgreSQL 17):** exit 1. No
+  Docker daemon is available here.
+
+### Remaining findings
+
+- **Weak-customer updates in the Web UI.** The Web inbox sends the parsed
+  (weak) customer back as approved, so a CASE-008-style update from the Web
+  UI is refused until a customer is confirmed. The Web UI has no
+  customer-confirmation control; Streamlit and the API can supply one. This
+  is by design (fail-closed) and needs a product decision.
+- The 409 messaging UX finding, the P3 later-email draft reset and the
+  no-Web-route child approval note above are unchanged.
+
+## Known issue: mixed-null Inbox list (pre-existing, P2)
+
+*Recorded separately; not part of the EI-1A remediation.*
+
+**Symptom.** `GET /api/v1/work-items` returns 500 when one page mixes null and
+non-null `matched_load_id` or `case_id`. Pandas promotes the nulls to `NaN`,
+which is truthy, so `get_work_item_queue_page` reaches `int(NaN)`. The Web
+Inbox list then fails to load.
+
+**Origin.** The code is identical on master `566abb0`. It was hit live during
+browser certification. Detail views opened with `?id=` still work.
+
+**Proposed fix (separate change).** Normalize nullable scalars before model
+construction, with a regression test over a mixed page.
 

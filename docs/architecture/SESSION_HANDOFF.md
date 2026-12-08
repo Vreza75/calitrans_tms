@@ -2,6 +2,30 @@
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**PR #29 review remediation (2026-12-08).** Review at `1e128c7` returned
+HOLD on two EI-1A P2s; both are fixed.
+
+- **P2-01 (CASE-008/009):** customer evidence is now classified by
+  provenance. Weak sender-derived customers route for review only when at
+  least two exact identifiers corroborate one load, and they never authorize
+  a mutation. Labeled or dispatcher-confirmed customers scope matching.
+- **P2-02:** the single-load create locks the intake before its slot-null
+  retry check, so an overlapping identical request returns the original
+  load.
+
+Evidence:
+- Disposable PostgreSQL 16, including all eleven CASE suites: 204 passed.
+- Browser: 4 passed.
+- Backend: 1,620 passed, 255 skipped.
+- Web: tsc and lint clean; vitest 96 passed.
+
+Still open:
+- the PostgreSQL 17 Docker wrapper (no Docker here);
+- a product decision on confirming weak customers in the Web UI;
+- the separately recorded pre-existing mixed-null Inbox list P2.
+
+Details: "PR #29 review remediation" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Draft integration branch `feat/ei1a-movement-integration`, local HOLD.**
 - Base: master `566abb0` (includes PR #28).
 - The EI-1A checkpoint `7463972` was cherry-picked with its history
