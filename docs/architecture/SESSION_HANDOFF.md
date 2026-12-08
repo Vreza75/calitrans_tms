@@ -62,8 +62,20 @@ Full backend: 1,609 passed, 209 skipped. Disposable PostgreSQL 16: 115 passed.
 - `scripts/certify_ei_prereq01.sh` (PostgreSQL 17 Docker) has not run;
   every container registry is blocked here. Run it where Docker Hub is
   reachable.
-- The `Initial Order Request` stage false rejection (see the same document).
 - The separately documented P3 later-email draft reset.
+
+**PR #28 fourth remediation (2026-12-08).** Reproduced with the real
+dispatcher save plus a revisit of the original booking email: the revisit
+persists `request_stage = 'Initial Order Request'` on a confirmed draft, and
+approval was refused. That canonical pending stage is now eligible; no other
+check changed. 15 regressions were added (see "PR #28 fourth remediation" in
+[EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md)).
+Disposable PostgreSQL 16: 130 passed. Full backend: 1,609 passed, 224
+skipped.
+
+**Still open:**
+- the PostgreSQL 17 Docker wrapper run;
+- the separately documented P3 later-email draft reset.
 
 Restrictions unchanged: no merge, no EI-1A start, no production/persistent
 QA access, no PR #19/#27 change, no EI-1B/C/D.

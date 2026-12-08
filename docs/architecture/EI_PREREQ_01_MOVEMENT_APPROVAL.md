@@ -190,7 +190,7 @@ and existing-link protection only.
 
 | Meaning | `order_intake_drafts.draft_status` / `request_stage` | `order_intake.intake_status` | `order_intake.review_status` |
 |---|---|---|---|
-| Eligible, pending | `Awaiting Document Parse` (default), `Needs Details`, `Ready To Create`, `Ready for Order Review`, `Pending Review`, `Waiting Customer` / stage null, `New Booking`, `Pending Order Reply`, `Dispatcher Confirmed Draft` | `Synced` (email sync), `Needs Review`, `Ready to Create Load`, `Needs Customer Info`, `Needs Appointment` | `Open`, `Needs Review`, `Waiting on Customer`, `Waiting Customer` |
+| Eligible, pending | `Awaiting Document Parse` (default), `Needs Details`, `Ready To Create`, `Ready for Order Review`, `Pending Review`, `Waiting Customer` / stage null, `New Booking`, `Initial Order Request`, `Pending Order Reply`, `Dispatcher Confirmed Draft` | `Synced` (email sync), `Needs Review`, `Ready to Create Load`, `Needs Customer Info`, `Needs Appointment` | `Open`, `Needs Review`, `Waiting on Customer`, `Waiting Customer` |
 | Completed / already created | `Created`, `Container Work Orders Created` / stage `Order Created`, `Container Work Orders Created` | `Created Load` | `Order Created`, `Quote Created`, `Attached` |
 | Closed | - | - | `Closed` (close command, reply-and-close, cleanup, outbound sent copies) |
 | Historical / archived / exported | - | - | legacy `Archived`, `Exported` |
@@ -329,7 +329,7 @@ path would.
   come from the same test selection on a run-owned local PostgreSQL 16 cluster
   with the wrapper's controls.
 
-**New finding: approval-stage false rejection (from the second remediation).**
+**New finding: approval-stage false rejection (from the second remediation).** *Resolved below.*
 `update_pending_order_draft_fields` persists `request_stage = 'Initial Order
 Request'` when a non-reply email's fields are merged. Its only guard is
 `created_load_id is null`, so the merge also runs on drafts the dispatcher has
@@ -365,3 +365,50 @@ email.
 - keep `draft_status`, `request_stage` and `last_intake_id` when
   `created_load_id is not null`;
 - add a regression test through the real upsert after approval.
+
+## PR #28 fourth remediation: `Initial Order Request` stage (2026-12-08)
+
+Scope: only the stage false rejection recorded above. This is not the P3
+later-email reset.
+
+**Reproduced with the real workflow at `8b44124`.**
+1. The panel's dispatcher save (`update_pending_order_draft_fields(...,
+   request_stage="Dispatcher Confirmed Draft", dispatcher_confirmed=True)`)
+   confirms the draft with quantity 4.
+2. Revisiting the original booking email runs the page's own
+   `_ops_pending_draft_fields_from_parsed` and stage expression through the
+   same writer. That persists `request_stage = 'Initial Order Request'`,
+   keeps `dispatcher_confirmed_at` and the quantity, and sets
+   `draft_status = 'Ready for Order Review'`.
+3. Approval was then refused with *"Booking draft stage 'Initial Order
+   Request' is not eligible for approval."*
+
+**Fix.** `Initial Order Request` is a canonical pending stage written by the
+canonical draft-merge writer, so it joins `ELIGIBLE_DRAFT_STAGES`. No other
+rule changed. Confirmation (`dispatcher_confirmed_at` plus the expected
+quantity), ownership, authorization, request-type, lifecycle and
+existing-link checks are as before. Stage still never substitutes for
+confirmation.
+
+**Regressions** (15; a `revisited` fixture drives confirm-then-revisit
+through the real writer):
+- the confirmed draft approves after a revisit;
+- an unconfirmed draft that was revisited stays blocked on confirmation;
+- the five ineligible request types stay blocked;
+- cancelled, closed, order-created, `Created Load` and rejected intakes, and
+  a cancelled draft, stay blocked;
+- a linked intake stays blocked;
+- an exact retry after another revisit returns the same IDs with zero writes.
+
+Rejected cases assert unchanged whole-table snapshots.
+
+**Evidence.**
+- Baseline at `8b44124`: 8 of the new cases failed. One was the reproduction
+  itself; the other seven failed because the stage rejection masked the
+  expected reason.
+- After the fix: disposable PostgreSQL 16, **130 passed, 3 deselected**.
+- Compile PASS. Full backend: **1,609 passed, 224 skipped**.
+- `scripts/certify_ei_prereq01.sh` (PostgreSQL 17 in Docker) has still not
+  run: the canonical image is unavailable here, and no alternative downloads
+  were attempted.
+

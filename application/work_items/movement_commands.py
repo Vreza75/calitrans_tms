@@ -34,10 +34,14 @@ ELIGIBLE_DRAFT_STATUSES = frozenset({
     "Ready for Order Review", "Pending Review", "Waiting Customer",
 })
 # request_stage writers: 'New Booking', 'Pending Order Reply', 'Dispatcher
-# Confirmed Draft' (pending); 'Order Created', 'Container Work Orders Created'
-# (completed). A null stage predates request staging and stays eligible.
+# Confirmed Draft', and 'Initial Order Request' - the Inbox email view's
+# draft merge for a non-reply email, which also runs on a dispatcher-confirmed
+# draft when its original email is viewed again (pending); 'Order Created',
+# 'Container Work Orders Created' (completed). A null stage predates request
+# staging and stays eligible. Stage never substitutes for confirmation: the
+# dispatcher_confirmed_at and quantity checks still apply.
 ELIGIBLE_DRAFT_STAGES = frozenset({
-    None, "New Booking", "Pending Order Reply", "Dispatcher Confirmed Draft",
+    None, "New Booking", "Initial Order Request", "Pending Order Reply", "Dispatcher Confirmed Draft",
 })
 # 'Synced' is what Operations Inbox email sync persists for every message;
 # the rest are services/order_intake.INTAKE_STATUSES minus 'Created Load',

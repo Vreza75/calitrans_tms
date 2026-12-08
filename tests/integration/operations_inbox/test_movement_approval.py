@@ -707,3 +707,128 @@ def test_command_accepts_no_caller_supplied_request_type():
     import inspect
 
     assert "request_type" not in inspect.signature(approve_container_movements).parameters
+
+
+# --- PR #28: Initial Order Request stage after revisiting the original email ---
+
+_ORIGINAL_SUBJECT = "New Booking - 4 x 40HC"
+
+
+def _unconfirm(booking):
+    engine, group, _ = booking
+    with engine.begin() as conn:
+        conn.execute(text("""
+            update order_intake_drafts set dispatcher_confirmed_at = null, container_qty = null,
+                request_stage = 'New Booking', draft_status = 'Needs Details'
+            where conversation_key = :g
+        """), {"g": group})
+
+
+def _dispatcher_confirms(booking):
+    """The panel's 'Save Latest Agreed Draft Details' call."""
+    from services.operations_inbox_service import update_pending_order_draft_fields
+
+    _, group, intake = booking
+    assert update_pending_order_draft_fields(
+        conversation_key=group,
+        fields={"customer": "Synthetic Shipper", "booking_number": group, "service_flow": "Export",
+                "container_size": "40HC", "container_qty": 4},
+        last_intake_id=intake, latest_subject=_ORIGINAL_SUBJECT, latest_sender="dispatch@example.invalid",
+        request_stage="Dispatcher Confirmed Draft", dispatcher_confirmed=True,
+    )
+
+
+def _revisit_original_email(booking):
+    """What the Inbox email view runs for the original (non-reply) booking
+    email: the page's own parsed-field mapping and stage expression, then the
+    canonical draft-merge writer."""
+    from pages_app.operations_inbox import _ops_pending_draft_fields_from_parsed
+    from services.operations_inbox_service import update_pending_order_draft_fields
+
+    _, group, intake = booking
+    parsed = {"Customer": "Synthetic Shipper", "Booking Number": group, "TYPE": "Export",
+              "Size": "40HC", "Container Qty": "4"}
+    fields = _ops_pending_draft_fields_from_parsed(parsed)
+    subject = _ORIGINAL_SUBJECT
+    request_stage = (
+        "Pending Order Reply" if subject.lower().startswith(("re:", "fw:", "fwd:")) else "Initial Order Request"
+    )
+    update_pending_order_draft_fields(
+        conversation_key=group, fields=fields, last_intake_id=intake,
+        latest_subject=subject, latest_sender="customer@example.invalid", request_stage=request_stage,
+    )
+
+
+def _draft(booking):
+    engine, group, _ = booking
+    with engine.connect() as conn:
+        return conn.execute(text("""
+            select request_stage, draft_status, dispatcher_confirmed_at, container_qty, created_load_id
+            from order_intake_drafts where conversation_key = :g
+        """), {"g": group}).mappings().one()
+
+
+@pytest.fixture
+def revisited(booking):
+    """Confirmed by the dispatcher, then the original email is viewed again."""
+    _unconfirm(booking)
+    _dispatcher_confirms(booking)
+    assert _draft(booking)["request_stage"] == "Dispatcher Confirmed Draft"
+    _revisit_original_email(booking)
+    draft = _draft(booking)
+    assert draft["request_stage"] == "Initial Order Request"
+    assert draft["dispatcher_confirmed_at"] is not None and draft["container_qty"] == 4
+    return booking
+
+
+def test_confirmed_draft_remains_approvable_after_revisiting_original_email(revisited):
+    result = approve(revisited)
+    assert set(result.load_ids_by_slot) == {1, 2, 3, 4} and len(result.created_load_ids) == 4
+    assert _draft(revisited)["created_load_id"] == result.load_ids_by_slot[1]
+
+
+def test_unconfirmed_draft_with_initial_order_request_stage_remains_blocked(booking):
+    _unconfirm(booking)
+    _revisit_original_email(booking)
+    draft = _draft(booking)
+    assert draft["request_stage"] == "Initial Order Request" and draft["dispatcher_confirmed_at"] is None
+    _assert_rejected_with_zero_writes(booking, "Confirm the current movement quantity")
+
+
+@pytest.mark.parametrize("request_type", [
+    "Quote Request", "Cancellation", "Booking Update", "Billing", "POD Request",
+])
+def test_revisited_draft_with_ineligible_request_type_remains_blocked(revisited, request_type):
+    _, group, intake = revisited
+    _classify(intake, request_type, group)
+    _assert_rejected_with_zero_writes(revisited, f"request type '{request_type}'")
+
+
+@pytest.mark.parametrize("table, column, value, match", [
+    ("order_intake", "review_status", "Order Cancelled", "review status 'Order Cancelled'"),
+    ("order_intake", "review_status", "Closed", "review status 'Closed'"),
+    ("order_intake", "review_status", "Order Created", "review status 'Order Created'"),
+    ("order_intake", "intake_status", "Created Load", "intake status 'Created Load'"),
+    ("order_intake", "intake_status", "Rejected", "intake status 'Rejected'"),
+    ("order_intake_drafts", "draft_status", "Cancelled", "draft status 'Cancelled'"),
+])
+def test_revisited_draft_with_cancelled_or_terminal_state_remains_blocked(revisited, table, column, value, match):
+    _set(revisited, table, column, value)
+    _assert_rejected_with_zero_writes(revisited, match)
+
+
+def test_revisited_draft_with_linked_intake_remains_blocked(revisited):
+    engine, _, intake = revisited
+    manual = DispatchDatabaseClient().add_row({"Booking Number": "QA-MANUAL-REVISIT"}).id
+    with engine.begin() as conn:
+        conn.execute(text("update order_intake set linked_load_id=:m where id=:i"), {"m": manual, "i": intake})
+    _assert_rejected_with_zero_writes(revisited, "already linked to load")
+
+
+def test_exact_retry_after_revisiting_original_email_is_idempotent(revisited):
+    first = approve(revisited)
+    _revisit_original_email(revisited)  # merge skips drafts with a created load
+    before = snapshot(revisited)
+    retry = approve(revisited)
+    assert retry.load_ids_by_slot == first.load_ids_by_slot and retry.created_load_ids == ()
+    assert snapshot(revisited) == before
