@@ -428,8 +428,12 @@ unchanged.
 approval also requires a verified customer label or a current server-side
 customer confirmation (`confirm_work_item_customer`). The draft's
 `dispatcher_confirmed_at` alone no longer authorizes creation on
-sender-derived or absent customer evidence. PR #28's own checks are
-unchanged, including the ownership comparison against the parsed customer.
+sender-derived or absent customer evidence. For email
+intakes, the customer half of the ownership check now uses the same
+authoritative resolution: contradictory labels block, and a verified label
+or a current confirmation must equal the draft customer. Without one, a
+differing weak value is still rejected. Booking ownership and non-email
+sources are unchanged.
 See "PR #29 customer-authorization remediation" in
 [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
 

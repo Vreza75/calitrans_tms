@@ -433,16 +433,88 @@ label or confirm their customer.
   because no Docker daemon is available here.
 
 **Confirmed findings, not fixed here.**
-- *PR #28 ownership check versus weak customers.* `approve_container_movements`
-  compares the parsed customer, even a sender-derived one, with the draft
-  customer before the EI-1A guard runs. A weak-customer booking whose
-  dispatcher corrected the draft customer therefore cannot be approved even
-  with a server-side confirmation (fail-closed). Relaxing it would change a
-  PR #28 safeguard, so it needs a decision.
+- *PR #28 ownership check versus weak customers.* Resolved by the approved
+  reconciliation below.
 - *Web UI.* There is no customer-confirmation control yet; confirmation is
   API-only. See EI-1A-WEB-01, which can now build on this server contract.
 - *Unchanged and separate:* the mixed-null Inbox list (below, and draft PR
   #30), the later-email P3, and the 409 messaging UX.
+
+## Child-approval ownership reconciled with customer confirmation (2026-12-08)
+
+This follows the approved direction at `49b0d781baa16603f03338f79ddefaaa2647ffb0`.
+
+**False rejection, reproduced.**
+- *Setup:* a weak sender-derived customer (`"Example"`), a draft customer
+  correctly set to `Gulf Coast Retail Distribution`, and a valid server-side
+  confirmation of that customer.
+- *Result:* `approve_container_movements` refused with "Intake ownership
+  evidence differs from the confirmed draft".
+- *Cause:* the PR #28 ownership check compared the raw parsed customer with
+  the draft before any authority was considered.
+- *Also affected:* the same check hid the real reasons for contradictory
+  labels and lookup outages. On `49b0d78`, 5 of the 16 new regressions
+  failed.
+
+**Fix.** Ownership is reconciled, not removed.
+- `resolve_customer_authority` in `application/work_items/email_matching.py`
+  is now the single customer resolution shared by `require_email_load_match`
+  and `approve_container_movements`, read under the intake row lock.
+- For email intakes:
+  - contradictory explicit labels block (`conflicting_customer`);
+  - a verified label or a current confirmation must equal the draft
+    customer;
+  - without either, a weak value that differs from the draft is still
+    rejected as an ownership mismatch, and the EI-1A guard rejects the
+    unconfirmed or stale case.
+- Booking-number ownership, and the parsed-customer comparison for non-email
+  sources, are unchanged.
+- So is everything else: request type, lifecycle, link checks, lookup-outage
+  and identifier checks, lookup-free and write-free exact retries, four-child
+  atomicity and stable slots.
+
+**Confirmation storage review.**
+
+| Property | Status |
+|---|---|
+| Actor binding | Records the actor, role and every claim. Reads now also require the recorded role to still carry `WORK_ITEM_MANAGE`, so a row written outside the command with another role is ignored. |
+| Intake binding | Rows are looked up by `intake_id`. The evidence fingerprint now includes the intake ID, so a confirmation never applies to another intake. |
+| Customer validation | Internal whitespace is collapsed and blank values rejected; values over 200 characters are rejected; the value is normalized before binding. |
+| Evidence freshness | The SHA-256 fingerprint covers intake ID, subject, body, status and all customer claims. Any change makes the confirmation stale. |
+| Concurrent confirmations | Serialized on the intake row lock, so IDs follow commit order and the latest committed confirmation wins. Approval reads it under the same lock. |
+
+**Regressions** (`test_ei1a_child_customer_confirmation.py`, actual
+commands, whole-table zero-write snapshots):
+- *Positive:* a weak customer differing from the draft is resolved by a
+  confirmation into four children with stable slots, direct provenance and
+  the draft customer, and the retry is lookup-free and write-free. Missing
+  customer evidence plus a confirmation approves. A whitespace-normalized
+  confirmation approves.
+- *Negative:*
+  - an unconfirmed differing weak customer;
+  - a confirmation that disagrees with the draft;
+  - a verified label that disagrees with the draft (confirming it is also
+    refused);
+  - contradictory labels in both orders (confirmation and approval);
+  - booking ownership with a valid confirmation;
+  - stale confirmations (differing, and same-name);
+  - an unauthorized confirmer;
+  - forged rows (wrong role, other intake);
+  - concurrent confirmations where the latest disagrees;
+  - request type and lifecycle with a valid confirmation;
+  - a lookup outage with a valid confirmation;
+  - invalid customer values.
+
+**Results.**
+- **Reproduction on `49b0d78`:** 5 of 16 failed. **After the fix:** 16 of 16
+  on the first run; 23 with the validation cases.
+- **Disposable PostgreSQL 16:** **236 passed, 3 deselected**; all eleven
+  CASE suites **49 passed**.
+- **Stability:** confirmation, authorization, remediation and movement
+  approval passed **155 of 155** three times.
+- **Live browser:** **5 passed**.
+- **Backend:** **1,620 passed, 287 skipped**; compile PASS.
+- **Canonical PostgreSQL 17 wrapper:** exit 1 (no Docker daemon here).
 
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 

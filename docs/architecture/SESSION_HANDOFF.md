@@ -2,6 +2,25 @@
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Child-approval ownership reconciled (2026-12-08).** A valid server-side
+customer confirmation now resolves weak or missing customer evidence in
+`approve_container_movements`, through the shared
+`resolve_customer_authority`.
+
+- The confirmation must equal the draft customer.
+- Contradictory labels, stale or forged confirmations, and a differing
+  unconfirmed weak value stay blocked.
+- Confirmation storage is hardened: the recorded role is re-checked, the
+  fingerprint binds the intake, and customer values are validated.
+
+Evidence:
+- Disposable PostgreSQL 16: 236 passed (CASE suites 49).
+- Browser: 5 passed.
+- Backend: 1,620 passed, 287 skipped.
+
+Still open: the PostgreSQL 17 wrapper (no Docker here) and the Web
+confirmation control (EI-1A-WEB-01).
+
 **PR #29 customer-authorization remediation (2026-12-08).** Review at
 `1b52036` returned HOLD on three P2s: echoed weak customers authorized
 mutations, conflicting customer labels depended on their order, and
