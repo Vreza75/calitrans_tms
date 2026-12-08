@@ -1,5 +1,21 @@
 # Session Handoff
 
+## WEB-INBOX-01 (2026-12-08)
+
+The draft branch `fix/web-inbox-01-nullable-ids` (from master `566abb0`)
+fixes the pre-existing HTTP 500 in `GET /api/v1/work-items` on pages that mix
+null and populated `matched_load_id`/`case_id` (`int(NaN)`) or received times
+(`NaT`).
+
+- **Change:** response-model construction only; no change to SQL,
+  classification, matching or approval.
+- **Results:** disposable PostgreSQL 194 passed; live browser 1 passed;
+  backend 1,611 passed, 231 skipped.
+- **Still outstanding:** the PostgreSQL 17 wrapper.
+- **Separate from PR #29.**
+
+See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
+
 ## EI-PREREQ-01
 
 The dedicated branch `feat/ei-prereq-01-movement-identity` is based on

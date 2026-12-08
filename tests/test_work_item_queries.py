@@ -196,3 +196,46 @@ def test_attachment_ref_is_stable_and_never_the_raw_path() -> None:
     assert ref_a != ref_c
     assert "storage" not in ref_a
     assert ".pdf" not in ref_a
+
+
+# --- WEB-INBOX-01: mixed nullable identifiers/timestamps on one page ---
+
+def _mixed_page_frame():
+    import pandas as pd
+
+    # Built the way pandas returns a real page: nullable integer columns
+    # holding None and ints become float64 with NaN, timestamps get NaT.
+    return pd.DataFrame([
+        {"id": 1, "created_at": pd.Timestamp("2026-12-01T10:00Z"), "source_received_at": pd.Timestamp("2026-12-01T10:00Z"),
+         "matched_load_id": 7, "case_id": None, "confidence_score": 90, "attachment_count": 0},
+        {"id": 2, "created_at": pd.Timestamp("2026-12-01T11:00Z"), "source_received_at": None,
+         "matched_load_id": None, "case_id": 3, "confidence_score": 0, "attachment_count": 1},
+    ])
+
+
+def test_queue_page_maps_mixed_nan_ids_and_nat_timestamps_to_none(monkeypatch):
+    import math
+
+    frame = _mixed_page_frame()
+    assert math.isnan(frame.loc[1, "matched_load_id"]) and math.isnan(frame.loc[0, "case_id"])
+    monkeypatch.setattr(work_item_repo, "count_work_items", lambda where, params: 2)
+    monkeypatch.setattr(work_item_repo, "list_work_items_page", lambda *a, **k: frame)
+
+    page = wiq.get_work_item_queue_page()
+
+    first, second = page.items
+    assert (first.matched_load_id, first.case_id) == (7, None)
+    assert (second.matched_load_id, second.case_id) == (None, 3)
+    assert isinstance(first.matched_load_id, int) and isinstance(second.case_id, int)
+    assert second.source_received_at is None and first.source_received_at is not None
+
+
+def test_queue_page_mixed_rows_serialize_through_the_api_schema(monkeypatch):
+    from api.schemas.work_items import WorkItemPageOut
+
+    monkeypatch.setattr(work_item_repo, "count_work_items", lambda where, params: 2)
+    monkeypatch.setattr(work_item_repo, "list_work_items_page", lambda *a, **k: _mixed_page_frame())
+
+    body = WorkItemPageOut.from_domain(wiq.get_work_item_queue_page()).model_dump(mode="json")
+    assert [(i["matched_load_id"], i["case_id"]) for i in body["items"]] == [(7, None), (None, 3)]
+    assert body["items"][1]["source_received_at"] is None
