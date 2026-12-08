@@ -1,5 +1,36 @@
 # Session Handoff
 
+## EI-1A + EI-PREREQ-01 integration (2026-12-08)
+
+**Draft integration branch `feat/ei1a-movement-integration`, local HOLD.**
+- Base: master `566abb0` (includes PR #28).
+- The EI-1A checkpoint `7463972` was cherry-picked with its history
+  preserved; the checkpoint branch is untouched.
+- PR #28's child approval and slot-aware schema stay authoritative.
+- Single-load retries are slot-scoped. Mixed child/single modes are rejected
+  without writes.
+- EI-1A matching is enforced inside `approve_container_movements` before
+  first-approval writes. Exact retries do no lookup.
+
+P1-01 and P1-02 reproduce on master and are closed here (API, Streamlit and
+browser for P1-01; API and Streamlit for P1-02).
+
+Evidence:
+- Disposable PostgreSQL 16: 150 passed.
+- Browser to FastAPI: 4 passed.
+- Backend: 1,620 passed, 244 skipped.
+- Web: tsc and lint clean; vitest 96 passed.
+
+Still outstanding:
+- the PostgreSQL 17 Docker wrapper (no Docker here);
+- independent P1 review;
+- the pre-existing Web list `int(NaN)` 500;
+- the 409 messaging UX finding;
+- the separately documented P3.
+
+Details: "Integration with EI-PREREQ-01" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+No merge, deployment, persistent QA, PR #19/#27 change or EI-1B/C/D.
+
 ## EI-PREREQ-01
 
 The dedicated branch `feat/ei-prereq-01-movement-identity` is based on

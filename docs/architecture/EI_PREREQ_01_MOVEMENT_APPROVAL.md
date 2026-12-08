@@ -412,3 +412,15 @@ Rejected cases assert unchanged whole-table snapshots.
   run: the canonical image is unavailable here, and no alternative downloads
   were attempted.
 
+## EI-1A integration (2026-12-08)
+
+On `feat/ei1a-movement-integration`, first approval also runs the EI-1A email
+evidence guard (`require_email_load_match`). It runs under the same locks,
+after every check above and before the first child write, and new movements
+require a successful `no_match`. Exact retries are unchanged and perform no
+lookup. Single-load retries in `services/order_intake.py` are scoped to
+`source_movement_slot IS NULL`, and an intake with child movements rejects
+single-load creation. See "Integration with EI-PREREQ-01" in
+[PHASE_EI_PLAN.md](PHASE_EI_PLAN.md). The P3 later-email draft reset above is
+unchanged.
+
