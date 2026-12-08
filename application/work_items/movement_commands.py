@@ -8,7 +8,12 @@ from sqlalchemy.exc import IntegrityError
 from application.auth.models import AuthenticatedActor
 from application.auth.permissions import Permission, require_permission
 from application.exceptions import ConflictError, NotFoundError, ValidationError
-from application.work_items.email_matching import require_email_load_match
+from application.work_items.email_matching import (
+    EMAIL_INTAKE_SOURCES,
+    require_email_load_match,
+    resolve_customer_authority,
+    review_reason,
+)
 from db_client import DispatchDatabaseClient, transaction
 from services.workflow_constants import normalize_service_flow
 from utils.text_helpers import safe_str
@@ -93,8 +98,9 @@ def approve_container_movements(
             if draft is None:
                 raise NotFoundError("Booking draft not found.")
             intake = conn.execute(text("""
-                select id, case_id, source_subject, source_sender, conversation_key, filename, file_path,
-                       parsed_data, intake_status, review_status, linked_load_id, matched_load_id, request_type
+                select id, case_id, source, source_subject, source_sender, raw_text, conversation_key, filename,
+                       file_path, parsed_data, intake_status, review_status, linked_load_id, matched_load_id,
+                       request_type
                 from order_intake where id = :id for update
             """), {"id": intake_id}).mappings().one_or_none()
             if intake is None:
@@ -131,10 +137,10 @@ def _approve_locked(conn, actor, intake, draft, expected_quantity):
         raise ConflictError("Intake has a different booking group.")
     parsed = intake["parsed_data"]
     if isinstance(parsed, dict):
-        for label, key in (("Customer", "customer"), ("Booking Number", "booking_number")):
-            evidence = safe_str(parsed.get(label))
-            if evidence and evidence.casefold() != safe_str(draft[key]).casefold():
-                raise ConflictError("Intake ownership evidence differs from the confirmed draft.")
+        evidence = safe_str(parsed.get("Booking Number"))
+        if evidence and evidence.casefold() != safe_str(draft["booking_number"]).casefold():
+            raise ConflictError(OWNERSHIP_MISMATCH)
+    _require_customer_ownership(conn, intake, draft)
 
     required = ("customer", "booking_number", "service_flow", "container_size")
     if any(not safe_str(draft[key]) for key in required):
@@ -291,3 +297,36 @@ def _require_first_approval_eligible(conn, intake, draft):
         raise ConflictError(
             f"Originating intake already has load communications for load {attached}; the booking requires review."
         )
+
+
+OWNERSHIP_MISMATCH = "Intake ownership evidence differs from the confirmed draft."
+
+
+def _require_customer_ownership(conn, intake, draft) -> None:
+    """The intake's customer must belong to the confirmed draft.
+
+    Email intakes use the shared authoritative customer resolution (the same
+    one require_email_load_match uses): contradictory explicit labels block;
+    a verified label or a current server-side confirmation must equal the
+    draft customer; without either, a weak sender-derived value that differs
+    from the draft is still rejected, and the EI-1A guard later rejects the
+    unconfirmed or stale case. Other sources keep the parsed comparison.
+    """
+    draft_customer = safe_str(draft["customer"]).strip().upper()
+    if intake["source"] in EMAIL_INTAKE_SOURCES:
+        authority = resolve_customer_authority(conn, intake)
+        if authority.basis == "conflicting_customer":
+            raise ConflictError(review_reason("conflicting_customer"))
+        if authority.customer is not None:
+            if authority.customer != draft_customer:
+                raise ConflictError(OWNERSHIP_MISMATCH)
+            return
+        if authority.evidence.customer and authority.evidence.customer != draft_customer:
+            raise ConflictError(OWNERSHIP_MISMATCH)
+        return
+    parsed = intake["parsed_data"]
+    if isinstance(parsed, dict):
+        evidence = safe_str(parsed.get("Customer"))
+        if evidence and evidence.casefold() != safe_str(draft["customer"]).casefold():
+            raise ConflictError(OWNERSHIP_MISMATCH)
+

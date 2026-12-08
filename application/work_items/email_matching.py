@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import column, select, table
 
+from application.auth.models import Role
+from application.auth.permissions import ROLE_PERMISSIONS, Permission
 from application.exceptions import ConflictError, NotFoundError
 from repositories import customer_confirmation_repo
 from services.load_matching_service import (
@@ -45,8 +48,9 @@ def review_reason(reason: str) -> str:
 
 
 def evidence_fingerprint(row, evidence: CustomerEvidence) -> str:
-    """Bind a confirmation to the exact evidence it was made against."""
+    """Bind a confirmation to the exact intake and evidence it was made against."""
     blob = json.dumps({
+        "intake_id": int(row["id"]),
         "subject": row["source_subject"] or "",
         "raw_text": row["raw_text"] or "",
         "status": evidence.status,
@@ -55,18 +59,49 @@ def evidence_fingerprint(row, evidence: CustomerEvidence) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def _authorizing_customer(conn, work_item_id: int, row, evidence: CustomerEvidence) -> tuple[str | None, str]:
-    """(normalized customer, basis); customer is None when nothing authorizes."""
+@dataclass(frozen=True)
+class CustomerAuthority:
+    """The shared authoritative customer resolution for an email intake.
+
+    customer is the normalized customer that may authorize a mutation, or
+    None; basis is "verified_label", "server_confirmation", or the reason
+    nothing authorizes ("conflicting_customer", "customer_unconfirmed",
+    "customer_confirmation_stale").
+    """
+    customer: str | None
+    basis: str
+    evidence: CustomerEvidence
+
+
+def _confirmation_role_authorized(role: Any) -> bool:
+    try:
+        return Permission.WORK_ITEM_MANAGE in ROLE_PERMISSIONS.get(Role(safe_str(role)), frozenset())
+    except ValueError:
+        return False
+
+
+def resolve_customer_authority(conn, row) -> CustomerAuthority:
+    """Resolve the authorizing customer for a locked order_intake row
+    (needs id, source_subject, raw_text, parsed_data). Call under the intake
+    row lock so the confirmation read is consistent with the evidence."""
+    evidence = email_customer_evidence(
+        dict(row["parsed_data"] or {}), row["source_subject"] or "", row["raw_text"] or "",
+    )
     if evidence.status == "verified":
-        return evidence.customer, "verified_label"
+        return CustomerAuthority(evidence.customer, "verified_label", evidence)
     if evidence.status == "conflicting":
-        return None, "conflicting_customer"
-    confirmation = customer_confirmation_repo.latest_confirmation(conn, work_item_id)
-    if confirmation is None:
-        return None, "customer_unconfirmed"
+        return CustomerAuthority(None, "conflicting_customer", evidence)
+    confirmation = customer_confirmation_repo.latest_confirmation(conn, int(row["id"]))
+    if confirmation is None or not _confirmation_role_authorized(confirmation.get("role")):
+        # Only confirm_work_item_customer writes these rows, and it requires
+        # WORK_ITEM_MANAGE; a row whose recorded role lacks it is ignored.
+        return CustomerAuthority(None, "customer_unconfirmed", evidence)
     if confirmation.get("evidence_fingerprint") != evidence_fingerprint(row, evidence):
-        return None, "customer_confirmation_stale"
-    return safe_str(confirmation.get("normalized_customer")).strip().upper() or None, "server_confirmation"
+        return CustomerAuthority(None, "customer_confirmation_stale", evidence)
+    customer = safe_str(confirmation.get("normalized_customer")).strip().upper()
+    if not customer:
+        return CustomerAuthority(None, "customer_unconfirmed", evidence)
+    return CustomerAuthority(customer, "server_confirmation", evidence)
 
 
 def require_email_load_match(
@@ -84,7 +119,7 @@ def require_email_load_match(
     """
     intake = table("order_intake", column("id"), column("source"), column("source_subject"),
                    column("raw_text"), column("parsed_data"))
-    statement = select(intake.c.source, intake.c.source_subject, intake.c.raw_text,
+    statement = select(intake.c.id, intake.c.source, intake.c.source_subject, intake.c.raw_text,
                        intake.c.parsed_data).where(intake.c.id == work_item_id).with_for_update()
     row = conn.execute(statement).mappings().first()
     if row is None:
@@ -98,8 +133,8 @@ def require_email_load_match(
     tokens = {key.lower().replace(" ", "_"): value for key, value in identifiers.items()}
     subject, body = row["source_subject"] or "", row["raw_text"] or ""
 
-    evidence = email_customer_evidence(parsed, subject, body)
-    authorizing, basis = _authorizing_customer(conn, work_item_id, row, evidence)
+    authority = resolve_customer_authority(conn, row)
+    authorizing, basis = authority.customer, authority.basis
     result = resolve_load_match(tokens, parsed, subject, body, conn=conn, confirmed_customer=authorizing)
 
     if result.outcome in _IDENTITY_BLOCKERS:

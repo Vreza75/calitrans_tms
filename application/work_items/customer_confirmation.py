@@ -28,6 +28,9 @@ from services.load_matching_service import email_customer_evidence
 from utils.text_helpers import safe_str
 
 
+MAX_CUSTOMER_LENGTH = 200
+
+
 @dataclass(frozen=True)
 class CustomerConfirmation:
     ok: bool
@@ -41,15 +44,17 @@ def confirm_work_item_customer(
     work_item_id: int, customer: str, *, actor: AuthenticatedActor,
 ) -> CustomerConfirmation:
     require_permission(actor, Permission.WORK_ITEM_MANAGE)
-    customer = safe_str(customer).strip()
+    customer = " ".join(safe_str(customer).split())
     if not customer:
         raise ValidationError("A customer is required to confirm.")
+    if len(customer) > MAX_CUSTOMER_LENGTH:
+        raise ValidationError(f"Customer must be at most {MAX_CUSTOMER_LENGTH} characters.")
 
     intake = table("order_intake", column("id"), column("source"), column("source_subject"),
                    column("raw_text"), column("parsed_data"))
     with transaction() as conn:
         row = conn.execute(
-            select(intake.c.source, intake.c.source_subject, intake.c.raw_text, intake.c.parsed_data)
+            select(intake.c.id, intake.c.source, intake.c.source_subject, intake.c.raw_text, intake.c.parsed_data)
             .where(intake.c.id == int(work_item_id)).with_for_update()
         ).mappings().first()
         if row is None:
