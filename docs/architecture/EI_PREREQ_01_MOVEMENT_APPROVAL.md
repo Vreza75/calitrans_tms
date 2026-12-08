@@ -424,3 +424,12 @@ single-load creation. See "Integration with EI-PREREQ-01" in
 [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md). The P3 later-email draft reset above is
 unchanged.
 
+**Customer authorization (2026-12-08).** For email-sourced intakes, first
+approval also requires a verified customer label or a current server-side
+customer confirmation (`confirm_work_item_customer`). The draft's
+`dispatcher_confirmed_at` alone no longer authorizes creation on
+sender-derived or absent customer evidence. PR #28's own checks are
+unchanged, including the ownership comparison against the parsed customer.
+See "PR #29 customer-authorization remediation" in
+[PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+

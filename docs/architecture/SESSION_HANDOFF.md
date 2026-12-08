@@ -2,6 +2,28 @@
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**PR #29 customer-authorization remediation (2026-12-08).** Review at
+`1b52036` returned HOLD on three P2s: echoed weak customers authorized
+mutations, conflicting customer labels depended on their order, and
+weak-customer first creation was allowed. All three are fixed.
+
+- Customer evidence keeps every claim with its provenance, and routing is
+  separated from authorization.
+- Mutations require a single verified label, or a server-side confirmation
+  (`POST /api/v1/work-items/{id}/confirm-customer`, `WORK_ITEM_MANAGE`,
+  stored in `dispatcher_actions` and bound to the evidence).
+- `approved_fields.Customer` never authorizes on its own.
+
+Evidence:
+- Disposable PostgreSQL 16: 215 passed (all eleven CASE suites).
+- Browser: 5 passed.
+- Backend: 1,620 passed, 266 skipped.
+
+Still open:
+- the PostgreSQL 17 wrapper (no Docker here);
+- the PR #28 ownership check against weak customers (needs a decision);
+- the Web confirmation control (EI-1A-WEB-01).
+
 **PR #29 review remediation (2026-12-08).** Review at `1e128c7` returned
 HOLD on two EI-1A P2s; both are fixed.
 

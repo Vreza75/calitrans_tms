@@ -337,6 +337,113 @@ unauthorized actor gets zero writes. Three repeated runs were stable.
 - The 409 messaging UX finding, the P3 later-email draft reset and the
   no-Web-route child approval note above are unchanged.
 
+## PR #29 customer-authorization remediation (2026-12-08)
+
+Review at `1b5203610ec06a8b84726e7a591c94b7d480d438` returned HOLD on three
+customer-evidence P2s. Only those three were remediated.
+
+**Findings, all reproduced on `1b52036` (the adversarial tests returned 200
+where they now return 409).**
+1. *Echo authorization.* With weak (sender-derived) evidence, any
+   `approved_fields.Customer`, including the parser echo the Web UI always
+   sends, became the confirmed scope. A load whose customer equals the
+   sender-derived value could be updated; a bare `Customer` field authorized
+   an update.
+2. *Order-dependent conflicting labels.* With `Customer: A` and
+   `Customer: B`, whichever came first counted as verified, so the
+   contradiction was ignored in both orders.
+3. *Weak-customer creation.* A completed empty lookup (`no_match`) let first
+   creation proceed on sender-derived or absent customer evidence, through the
+   API and Streamlit paths.
+
+**Existing mechanisms reviewed.** No existing mechanism gives independently
+verifiable confirmation:
+- the API draft edit lets any authorized dispatcher overwrite `customer`
+  without recording an actor or evidence;
+- the Streamlit draft save stamps only `dispatcher_confirmed_at`;
+- the parser's draft merge also writes `customer`.
+
+**Contract.**
+- **Claims and status.** `CustomerEvidence` keeps every customer claim
+  (value, source, method, verified) and assigns a status: `verified` (exactly
+  one distinct explicit customer or document label), `conflicting` (two or
+  more, in any order), `weak` or `none`.
+- **Routing.** Unchanged for weak evidence: a single load matched by at least
+  two exact identifiers is routed for review (`unverified_customer`), so
+  CASE-008/009 behave as before. `conflicting_customer` never routes.
+- **Authorization.** Create, update, link and child approval are authorized
+  only by a verified label, or by a current server-side confirmation written
+  by `confirm_work_item_customer`.
+  - That command requires `WORK_ITEM_MANAGE` and is exposed as
+    `POST /api/v1/work-items/{id}/confirm-customer`.
+  - It is stored in the existing `dispatcher_actions` table
+    (`work_item_customer_confirmed`); there is no schema change, and no other
+    code writes it.
+  - Each confirmation records the actor, role and every claim, and is bound
+    to a SHA-256 fingerprint of the subject, body and claims. If the evidence
+    changes, the confirmation is rejected as `customer_confirmation_stale`.
+  - Confirming is refused when the labels conflict, or when the value
+    contradicts a verified label (`customer_evidence_mismatch`).
+- **Client input.** `approved_fields.Customer` can only contradict the
+  authorizing customer (`customer_mismatch`), never supply it. Client flags
+  are ignored.
+- **Ordering preserved.** `conflicting_identifiers`, `lookup_unavailable`,
+  `insufficient_evidence` and `ambiguous` are still reported before customer
+  authorization. P1-01 and P1-02 are unchanged.
+
+**Adversarial coverage** (`test_ei1a_customer_authorization.py`, real
+parser, FastAPI and commands; every rejection asserts an unchanged
+whole-table snapshot including `dispatcher_actions`):
+- an echoed customer cannot update a same-named load or link;
+- client confirmation flags are ignored;
+- contradictory labels in both orders block update, link, confirmation and
+  create, and never route;
+- weak no-match creation is blocked on the API and Streamlit paths, and child
+  approval needs a confirmation;
+- a valid confirmation authorizes create, update and link, with audit rows;
+- a confirmed customer cannot reach another customer's load or contradict a
+  label;
+- accounting gets 403 and anonymous gets 401, with zero writes;
+- stale evidence is rejected and re-confirming succeeds;
+- a lookup outage blocks even with a valid confirmation.
+
+Five existing tests that relied on creating from unverified customers now
+label or confirm their customer.
+
+**Results.**
+- **First attempt:** 212 passed, 3 failed. The three were:
+  - two test-setup errors (the contradictory-label create step sent a
+    different booking, so the identifier conflict correctly fired first);
+  - weak child approval, blocked earlier by PR #28's ownership check (see
+    below).
+- **After correcting the tests, disposable PostgreSQL 16:** **215 passed, 3
+  deselected**. This covers all eleven CASE suites (**49 passed**),
+  movement approval, P1 reproductions, integration, remediation and
+  adversarial tests.
+- **Stability:** the adversarial and concurrency files passed **22 of 22**
+  three times.
+- **Live browser to FastAPI:** **5 passed**. New: a weak-customer Create Load
+  is refused, then an authenticated API confirmation lets the same click
+  succeed with one slotless load.
+- **Backend:** **1,620 passed, 266 skipped**; compile PASS; `pip check`
+  clean.
+- **Web:** tsc and lint clean; vitest **96 passed**; `generated.ts`
+  regenerated with the new contract only.
+- **Canonical `scripts/certify_ei_prereq01.sh` (PostgreSQL 17):** exit 1,
+  because no Docker daemon is available here.
+
+**Confirmed findings, not fixed here.**
+- *PR #28 ownership check versus weak customers.* `approve_container_movements`
+  compares the parsed customer, even a sender-derived one, with the draft
+  customer before the EI-1A guard runs. A weak-customer booking whose
+  dispatcher corrected the draft customer therefore cannot be approved even
+  with a server-side confirmation (fail-closed). Relaxing it would change a
+  PR #28 safeguard, so it needs a decision.
+- *Web UI.* There is no customer-confirmation control yet; confirmation is
+  API-only. See EI-1A-WEB-01, which can now build on this server contract.
+- *Unchanged and separate:* the mixed-null Inbox list (below, and draft PR
+  #30), the later-email P3, and the 409 messaging UX.
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 *Recorded separately; not part of the EI-1A remediation.*
