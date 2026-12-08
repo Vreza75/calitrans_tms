@@ -109,3 +109,29 @@ test("Valid new booking creates exactly one slotless load from the browser", asy
   expect(loads).toHaveLength(1);
   expect(loads[0].source_movement_slot).toBeNull();
 });
+
+test("Weak sender customer cannot create until a server-side confirmation is recorded", async ({ page }) => {
+  const { intake } = seed<{ intake: number }>("scenario", "weak_create");
+  await login(page);
+  await openWorkItem(page, intake);
+  // The UI echoes parsed_data (sender-derived customer) - that alone is refused.
+  await expectBlocked(page, `/work-items/${intake}/create-load`,
+    () => page.getByRole("button", { name: "Create Load" }).click(), "customer_unconfirmed");
+
+  // Explicit confirmation through the authenticated API, with this browser session's token.
+  const token = await page.evaluate(() => window.sessionStorage.getItem("calitrans_web_session_token"));
+  const confirmed = await page.request.post(`${API_BASE}/api/v1/work-items/${intake}/confirm-customer`, {
+    headers: { Authorization: `Bearer ${token}` },
+    data: { customer: "Synthetic EI Shipper" },
+  });
+  expect(confirmed.status()).toBe(200);
+  expect((await confirmed.json()).evidence_status).toBe("weak");
+
+  await openWorkItem(page, intake);
+  const response = page.waitForResponse((r) => r.url().endsWith(`/work-items/${intake}/create-load`));
+  await page.getByRole("button", { name: "Create Load" }).click();
+  expect((await response).status()).toBe(200);
+  const { loads } = seed<{ loads: { source_movement_slot: number | null }[] }>("loads-for", String(intake));
+  expect(loads).toHaveLength(1);
+  expect(loads[0].source_movement_slot).toBeNull();
+});

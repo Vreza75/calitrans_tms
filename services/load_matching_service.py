@@ -197,37 +197,69 @@ def _normalized(value: Any) -> str:
 _VERIFIED_CUSTOMER_METHODS = frozenset({"customer_label", "document_label"})
 
 
+@dataclass(frozen=True)
+class CustomerEvidence:
+    """Every customer claim in the email with its provenance, plus a status.
+
+    status:
+      verified     exactly one distinct explicit customer/document label value
+      conflicting  two or more distinct explicit label values (any order)
+      weak         a customer value exists but no explicit label supports it
+                   (sender domain, sender identity, signature, prose)
+      none         no customer claim at all
+    ``customer`` is the normalized verified value, or the weak value for
+    routing; it is empty when conflicting or none. Weak, conflicting and
+    none never authorize a mutation on their own.
+    """
+    status: str
+    customer: str = ""
+    claims: tuple[dict, ...] = ()
+
+
 def customer_evidence(
     parsed: dict | None, evidence: list | None = None, *, has_text: bool = False,
-) -> tuple[str, bool]:
-    """Return (normalized customer, verified) for email evidence.
-
-    ``evidence`` is the field-candidate list from the shared extractor run on
-    the email text, plus any persisted ``_field_candidates`` (classification
-    strips underscore keys, so the resolver re-extracts from the text). The
-    customer is verified only when a valid, non-quoted labeled candidate
-    carries the same value. With neither email text nor candidates (legacy or
-    structured callers) the strict behaviour is kept and it counts as
-    verified.
-    """
+) -> CustomerEvidence:
+    """Classify customer evidence from the shared extractor's candidates for
+    the email text plus any persisted ``_field_candidates`` (classification
+    strips underscore keys, so callers re-extract from the text). With
+    neither email text nor candidates (legacy or structured callers) the
+    parsed customer keeps the strict behaviour and counts as verified."""
     parsed = parsed or {}
-    customer = _normalized(parsed.get("Customer"))
+    parsed_customer = _normalized(parsed.get("Customer"))
     persisted = parsed.get("_field_candidates")
-    candidates = [*(evidence or []), *(persisted if isinstance(persisted, list) else [])]
-    if not customer:
-        return "", False
+    pool = [*(evidence or []), *(persisted if isinstance(persisted, list) else [])]
+    claims: dict[tuple, dict] = {}
+    for c in pool:
+        if not (isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")):
+            continue
+        value = _normalized(c.get("value"))
+        if not value:
+            continue
+        source, method = safe_str(c.get("source")), safe_str(c.get("method"))
+        verified = source != "quoted_history" and method in _VERIFIED_CUSTOMER_METHODS
+        claims.setdefault((value, source, method), {
+            "value": value, "source": source, "method": method, "verified": verified,
+        })
+    verified_values = sorted({c["value"] for c in claims.values() if c["verified"]})
+    if parsed_customer:
+        claims.setdefault((parsed_customer, "parser", "selected_customer"), {
+            "value": parsed_customer, "source": "parser", "method": "selected_customer",
+            "verified": parsed_customer in verified_values,
+        })
+    ordered = tuple(sorted(claims.values(), key=lambda c: (c["value"], c["source"], c["method"])))
+
+    if len(verified_values) > 1:
+        return CustomerEvidence("conflicting", "", ordered)
+    if verified_values:
+        return CustomerEvidence("verified", verified_values[0], ordered)
     if not has_text and not isinstance(persisted, list):
-        return customer, True
-    verified = any(
-        isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")
-        and c.get("source") != "quoted_history" and c.get("method") in _VERIFIED_CUSTOMER_METHODS
-        and _normalized(c.get("value")) == customer
-        for c in candidates
-    )
-    return customer, verified
+        return CustomerEvidence("verified" if parsed_customer else "none", parsed_customer, ordered)
+    if parsed_customer:
+        return CustomerEvidence("weak", parsed_customer, ordered)
+    return CustomerEvidence("none", "", ordered)
 
 
-def email_customer_evidence(parsed: dict | None, subject: str = "", body: str = "") -> tuple[str, bool]:
+def email_customer_evidence(parsed: dict | None, subject: str = "", body: str = "") -> CustomerEvidence:
     """customer_evidence() using the shared extractor on the email text."""
     extracted = extract_operational_fields(
         subject=subject, newest_message=extract_latest_email_body(body, include_signature=False),
@@ -295,15 +327,19 @@ def resolve_load_match(
         return LoadMatch("lookup_unavailable")
 
     if confirmed_customer is not None:
-        customer, verified = _normalized(confirmed_customer), True
+        status, customer = "verified", _normalized(confirmed_customer)
     else:
-        customer, verified = customer_evidence(
-            parsed, extracted["candidates"], has_text=bool(subject or body),
-        )
+        found = customer_evidence(parsed, extracted["candidates"], has_text=bool(subject or body))
+        status, customer = found.status, found.customer
+    if status == "conflicting":
+        # Contradictory explicit customer labels: surface candidates for
+        # review only - no routing, never a mutation.
+        return LoadMatch("conflicting_customer", tuple(_candidates(rows, identifiers, load_id)))
     if not customer:
         return LoadMatch("unresolved_customer")
     if not rows:
         return LoadMatch("no_match")
+    verified = status == "verified"
 
     if not verified:
         # Weak sender-derived customer: it can neither scope nor contradict.

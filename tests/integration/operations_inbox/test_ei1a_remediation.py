@@ -262,15 +262,27 @@ def test_weak_customer_cannot_authorize_an_existing_load_update(engine):
         assert snapshot(engine) == before
 
 
-def test_dispatcher_confirmed_customer_authorizes_only_its_own_load(engine):
+def test_server_confirmed_customer_authorizes_only_its_own_load(engine):
+    """approved_fields["Customer"] alone authorizes nothing; a server-side
+    confirmation scopes the update to the confirmed customer's load."""
+    from application.work_items.customer_confirmation import confirm_work_item_customer
+
     load_id = _load(engine, "GCR-IMP-260801", "MSCU1234567")
     parsed, _ = _classify(CASE_008_SUBJECT, CASE_008_BODY, CASE_008_SENDER)
     intake = _email_intake(engine, CASE_008_SUBJECT, CASE_008_BODY, parsed)
     before = snapshot(engine)
-    with pytest.raises(ConflictError):
-        _update(engine, intake, load_id, {"Customer": "Another Shipper LLC", "Warehouse": "X"})
+    with pytest.raises(ConflictError, match="customer_unconfirmed"):
+        _update(engine, intake, load_id, {"Customer": LOAD_CUSTOMER, "Warehouse": "X"})
     assert snapshot(engine) == before
-    result = _update(engine, intake, load_id, {"Customer": LOAD_CUSTOMER, "Warehouse": "Gulf Coast North DC"})
+
+    confirm_work_item_customer(intake, "Another Shipper LLC", actor=DISPATCHER)
+    before = snapshot(engine)
+    with pytest.raises(ConflictError, match="customer_mismatch"):
+        _update(engine, intake, load_id, {"Warehouse": "X"})
+    assert snapshot(engine) == before
+
+    confirm_work_item_customer(intake, LOAD_CUSTOMER, actor=DISPATCHER)
+    result = _update(engine, intake, load_id, {"Warehouse": "Gulf Coast North DC"})
     assert result.ok
     with engine.connect() as conn:
         assert conn.execute(text("select warehouse from loads where id=:i"), {"i": load_id}).scalar_one() == "Gulf Coast North DC"

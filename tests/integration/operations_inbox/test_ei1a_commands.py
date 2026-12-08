@@ -50,7 +50,8 @@ def test_email_commands_fail_closed_and_authorized_controls_persist(monkeypatch)
                     for table in ("loads", "status_events", "order_intake", "documents", "load_communications", "domain_events")
                 ]
 
-        item = intake("Booking Number: QA-EI1A-123")
+        # First creation needs a verified customer: the email labels it.
+        item = intake("Booking Number: QA-EI1A-123\nCustomer: Synthetic EI Shipper")
         conflict = intake("Booking Number: QA-EI1A-123\nBooking Number: QA-EI1A-456")
         before = snapshot()
         body = {"approved_fields": fields}

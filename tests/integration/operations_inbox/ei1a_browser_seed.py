@@ -28,7 +28,7 @@ from tests.integration.operations_inbox.harness import (
 
 CUSTOMER = "Synthetic EI Shipper"
 TABLES = ("loads", "status_events", "order_intake", "order_intake_drafts",
-          "documents", "load_communications", "domain_events")
+          "documents", "load_communications", "domain_events", "dispatcher_actions")
 
 
 def _intake(conn, *, booking, body, request_type, matched=None, subject="Synthetic EI email"):
@@ -67,12 +67,19 @@ def scenario(engine, name):
                                       request_type="New Booking", subject=f"New Booking {booking}")}
         if name == "valid_create":
             booking = f"EI-NEW-{tag}"
+            return {"intake": _intake(conn, booking=booking,
+                                      body=f"New booking\nBooking Number: {booking}\nCustomer: {CUSTOMER}\n",
+                                      request_type="New Booking", subject=f"New Booking {booking}"),
+                    "booking": booking}
+        if name == "weak_create":
+            booking = f"EI-WEAK-{tag}"
             return {"intake": _intake(conn, booking=booking, body=f"New booking\nBooking Number: {booking}\n",
                                       request_type="New Booking", subject=f"New Booking {booking}"),
                     "booking": booking}
         if name == "child_link":
             booking = f"EI-GRP-{tag}"
-            source = _intake(conn, booking=booking, body=f"New booking\nBooking Number: {booking}\n",
+            source = _intake(conn, booking=booking,
+                             body=f"New booking\nBooking Number: {booking}\nCustomer: {CUSTOMER}\n",
                              request_type="New Booking", subject=f"New Booking {booking}")
             conn.execute(text("""
                 insert into order_intake_drafts (conversation_key, created_from_intake_id, last_intake_id,

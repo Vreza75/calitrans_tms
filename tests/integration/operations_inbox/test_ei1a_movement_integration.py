@@ -187,11 +187,13 @@ def test_child_approval_rejects_when_booking_already_matches_loads(booking, exis
 
 
 def test_child_approval_rejects_unresolved_customer_evidence(booking):
+    """No customer claim anywhere (parsed or labeled) and no server-side
+    confirmation: the draft's customer cannot authorize creation."""
     with booking.engine.begin() as conn:
-        conn.execute(text("update order_intake set parsed_data = parsed_data - 'Customer' where id=:i"),
-                     {"i": booking.intake})
-    # The guard's customer comparison rejects before any lookup.
-    booking.rejected(booking.approve, "customer evidence does not match")
+        conn.execute(text("update order_intake set parsed_data = parsed_data - 'Customer', "
+                          "raw_text = replace(raw_text, :label, '') where id=:i"),
+                     {"i": booking.intake, "label": f"Customer: {CUSTOMER}\n"})
+    booking.rejected(booking.approve, "customer_unconfirmed")
 
 
 def test_pr28_request_type_and_link_safeguards_still_precede_matching(booking):

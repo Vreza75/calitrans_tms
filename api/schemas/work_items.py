@@ -201,6 +201,18 @@ class LinkLoadIn(BaseModel):
     load_id: int
 
 
+class ConfirmCustomerIn(BaseModel):
+    customer: str
+
+
+class ConfirmCustomerOut(BaseModel):
+    ok: bool
+    work_item_id: int
+    customer: str
+    evidence_status: str
+    confirmation_id: int
+
+
 class CommandResultOut(BaseModel):
     ok: bool
     work_item_id: int

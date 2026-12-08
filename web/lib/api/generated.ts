@@ -232,6 +232,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/work-items/{work_item_id}/confirm-customer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Customer
+         * @description Record an explicit, server-side customer confirmation for an email
+         *     work item. The only way a sender-derived or absent customer can
+         *     authorize create/update/link (see application.work_items.email_matching).
+         */
+        post: operations["confirm_customer_api_v1_work_items__work_item_id__confirm_customer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loads": {
         parameters: {
             query?: never;
@@ -785,6 +807,24 @@ export interface components {
             message_count: number;
             /** Last Message At */
             last_message_at: string | null;
+        };
+        /** ConfirmCustomerIn */
+        ConfirmCustomerIn: {
+            /** Customer */
+            customer: string;
+        };
+        /** ConfirmCustomerOut */
+        ConfirmCustomerOut: {
+            /** Ok */
+            ok: boolean;
+            /** Work Item Id */
+            work_item_id: number;
+            /** Customer */
+            customer: string;
+            /** Evidence Status */
+            evidence_status: string;
+            /** Confirmation Id */
+            confirmation_id: number;
         };
         /** ConversationMessageOut */
         ConversationMessageOut: {
@@ -2034,6 +2074,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommandResultOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_customer_api_v1_work_items__work_item_id__confirm_customer_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                work_item_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmCustomerIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfirmCustomerOut"];
                 };
             };
             /** @description Validation Error */
