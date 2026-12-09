@@ -552,6 +552,100 @@ frontend unit tests passed. Rejected confirmation and create tests compared
 whole-table snapshots including the confirmation audit. Scoped local PASS
 for both fixes. Overall EI-1A and Web readiness remain HOLD.
 
+## PR #29 review: customer identity and stale-session remediation (2026-12-09)
+
+Review at `3fc87a48e057f87cdd6955d5c67bcceba7a2ebd1` returned HOLD on two P2s.
+Only those two were remediated.
+
+### P2-01: Unicode customer identity collision
+
+**Defect.**
+- Python `customer_key` used `str.upper()`, which turns `ß` into `SS`.
+- The customer-master query compared that key with PostgreSQL
+  `upper(company_name)`, which leaves `ß` unchanged.
+- So selecting "Straße Logistics" matched only "Strasse Logistics", silently
+  binding the wrong master ID. The resolved name was then persisted on single
+  and child loads.
+
+**Further collisions from the same mix of normalizations.**
+- Straße and Strasse labels collapsed into one "verified" customer instead of
+  conflicting.
+- A Straße confirmation was scoped onto the Strasse customer's load.
+- A Strasse draft passed ownership against a Straße confirmation.
+- Canonically equivalent NFD input was not found.
+- NFC/NFD duplicate master records were not reported as ambiguous.
+- A non-ASCII case variant bound silently.
+
+**Identity contract.**
+- **Authority.** The customer-master ID is the authority. Confirmations store
+  it and are resolved strictly by that ID (`get_customer`), never by
+  re-matching a stored name. The record's current canonical `company_name` is
+  the name that authorizes and is persisted on single and child loads.
+- **Selection.** Selecting a customer happens entirely in PostgreSQL
+  (`find_customer_matches`). One SQL key expression is applied to both the
+  stored name and the raw typed value: `normalize(…, NFC)`, whitespace
+  collapsed and trimmed, and ASCII-only case folding via `translate`.
+  - No Python pre-normalization feeds identity.
+  - Zero matches gives `customer_not_found`; two or more give
+    `customer_ambiguous`.
+- **Comparisons against a confirmed customer** (approved `Customer`, draft
+  customer) also run in PostgreSQL against the record's ID
+  (`customer_matches_record`).
+- **Python-only comparisons.** Names that never leave Python (labels, draft
+  against verified label, load scoping) use the single
+  `customer_identity_key`, with the same rules.
+- **What is preserved and what is excluded.**
+  - ASCII case and whitespace variants still match.
+  - Canonically equivalent Unicode (NFC/NFD) matches.
+  - Compatibility forms (NFKC, such as ligatures) and non-ASCII case variants
+    do not. They fail closed with `customer_not_found` rather than risk a
+    locale-dependent or multi-character case collision.
+- **Unchanged.** Isolation, ownership, idempotency, routing and P1
+  protections are unchanged; earlier confirmations without a `customer_id`
+  are unconfirmed.
+
+### P2-02: stale session creates a new confirmation
+
+**Defect.** Session tokens are signed with the role at issue time and
+checked statelessly for 12 hours. `confirm_work_item_customer` trusted that
+role, so a disabled or demoted dispatcher could still record a new
+authoritative confirmation.
+
+**Fix.**
+- The command share-locks and re-reads the caller's current `app_users` row
+  (`user_repo.lock_current_account`) inside its transaction.
+- It refuses (403, zero writes) unless the account exists, is active and its
+  current role carries `WORK_ITEM_MANAGE`.
+- The audit row records the current database role.
+- A concurrent disable or role change waits on the row lock.
+
+Service tokens and dev-mode actors have no account, so they cannot confirm.
+The durable historical-confirmation policy is unchanged: a confirmation
+recorded while authorized stays valid after a later account change.
+
+### Evidence
+
+- **Reproduction at `3fc87a4`** (18 new tests, UTF-8 PostgreSQL): **12
+  failed**, all attributable to the two P2s. The first attempt also showed
+  test-isolation failures, because `customers` is not in the harness reset
+  set; the new file truncates it.
+- **After the fix:** 18 of 18. The full certification first reported 17
+  failures, all `AuthorizationError` from tests whose synthetic actors had no
+  account. They now provision real active accounts through the harness's
+  `ensure_app_user`.
+- **Disposable PostgreSQL 16 (UTF-8, C.UTF-8):** **259 passed, 3
+  deselected**. All eleven CASE suites gave **49 passed**.
+- **Stability:** the identity, confirmation, authorization and remediation
+  files passed **66 of 66** three times.
+- **Authentication, session and permission tests:** **236 passed**.
+- **Live browser:** **5 passed**.
+- **Backend:** **1,620 passed, 310 skipped**; compile PASS.
+- **Canonical PostgreSQL 17 wrapper:** exit 1. Docker Hub is blocked by the
+  network allowlist (rechecked this session).
+- **Correction to earlier evidence:** the authoring environment's earlier
+  disposable clusters defaulted to `SQL_ASCII`. From this round on they are
+  UTF-8, matching the `postgres:17` image, and the identity tests assert UTF-8.
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 *Recorded separately; not part of the EI-1A remediation.*

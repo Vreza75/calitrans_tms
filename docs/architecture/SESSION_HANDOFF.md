@@ -2,6 +2,25 @@
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Customer identity and stale-session remediation (2026-12-09).** Review at
+`3fc87a4` returned HOLD on two P2s; both are fixed.
+
+- **P2-01:** the customer-master ID is the authority. Selection and
+  confirmed-customer comparisons run in PostgreSQL with one NFC, whitespace
+  and ASCII-case key, so Straße no longer binds Strasse. Ambiguity is
+  rejected, and loads persist the canonical name.
+- **P2-02:** a new confirmation requires the caller's current active,
+  authorized `app_users` account; historical confirmations are unchanged.
+
+Evidence:
+- Disposable PostgreSQL 16 (UTF-8): 259 passed (CASE suites 49).
+- Browser: 5 passed.
+- Authentication tests: 236 passed.
+- Backend: 1,620 passed, 310 skipped.
+
+Still open: the PostgreSQL 17 wrapper (Docker Hub blocked here) and the Web
+confirmation UI (EI-1A-WEB-01).
+
 
 **Customer master and load persistence (2026-12-09).** Dispatcher
 confirmation now requires a unique customer-master match and records its

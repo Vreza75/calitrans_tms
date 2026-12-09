@@ -441,3 +441,10 @@ A customer confirmation resolves to a unique master record and binds its
 customer ID and canonical name. First email-originated child approval
 persists the customer returned by the authority guard. The confirmed draft
 must still agree with that customer and retain the same booking ownership.
+
+**Customer identity (2026-12-09).** Child approval compares the draft
+customer with a confirmed customer by the customer-master ID, in
+PostgreSQL. Children persist that record's canonical name. Straße and
+Strasse are distinct customers. See "PR #29 review: customer identity and
+stale-session remediation" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
