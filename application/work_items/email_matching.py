@@ -89,7 +89,46 @@ def authority_matches(conn, authority: CustomerAuthority, name: Any) -> bool:
         return False
     if authority.customer_id is not None:
         return customer_confirmation_repo.customer_matches_record(conn, authority.customer_id, safe_str(name))
-    return customer_key(name) == customer_key(authority.customer)
+    return customer_confirmation_repo.same_customer_identity(conn, authority.customer, safe_str(name))
+
+
+def labels_conflict(conn, evidence: CustomerEvidence) -> bool:
+    """Contradictory explicit customer labels, decided in PostgreSQL. The
+    Python evidence key can merge labels that are distinct identities in the
+    database (e.g. NBSP vs space), so the mutation boundary re-decides."""
+    if evidence.status == "conflicting":
+        return True
+    return (evidence.status == "verified"
+            and customer_confirmation_repo.distinct_identity_count(conn, evidence.verified_raw_names) > 1)
+
+
+def require_load_ownership(conn, authority: CustomerAuthority, load_id: int) -> None:
+    """The target load must belong to the authorizing customer.
+
+    Loads store only a customer name, so its owner is resolved uniquely
+    against the customer master in PostgreSQL and compared by ID with a
+    confirmed customer's master ID (or with a verified label's unique master
+    record). A label with no master record is compared by the PostgreSQL
+    identity key. Ambiguous or unresolved ownership is rejected.
+    """
+    status, owner_id, stored = customer_confirmation_repo.load_customer_ownership(conn, load_id)
+    expected = authority.customer_id
+    if expected is None:
+        label_status, expected = customer_confirmation_repo.resolve_customer_id(conn, authority.customer)
+        if label_status == "ambiguous":
+            raise ConflictError(review_reason("customer_ambiguous"))
+        if label_status == "unresolved":
+            if status != "resolved" and stored.strip() and customer_confirmation_repo.same_customer_identity(
+                conn, authority.customer, stored,
+            ):
+                return
+            raise ConflictError(review_reason("customer_mismatch"))
+    if status == "ambiguous":
+        raise ConflictError(review_reason("load_customer_ambiguous"))
+    if status == "unresolved":
+        raise ConflictError(review_reason("load_customer_unresolved"))
+    if owner_id != expected:
+        raise ConflictError(review_reason("customer_mismatch"))
 
 
 def _confirmation_role_authorized(role: Any) -> bool:
@@ -106,10 +145,10 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
     evidence = email_customer_evidence(
         dict(row["parsed_data"] or {}), row["source_subject"] or "", row["raw_text"] or "",
     )
+    if labels_conflict(conn, evidence):
+        return CustomerAuthority(None, "conflicting_customer", evidence)
     if evidence.status == "verified":
         return CustomerAuthority(evidence.verified_name, "verified_label", evidence)
-    if evidence.status == "conflicting":
-        return CustomerAuthority(None, "conflicting_customer", evidence)
     confirmation = customer_confirmation_repo.latest_confirmation(conn, int(row["id"]))
     if confirmation is None or not _confirmation_role_authorized(confirmation.get("role")):
         # Only confirm_work_item_customer writes these rows, and it requires
@@ -171,6 +210,10 @@ def require_email_load_match(
     if approved_customer.strip() and not authority_matches(conn, authority, approved_customer):
         raise ConflictError(review_reason("customer_mismatch"))
 
+    if load_id is not None:
+        # Customer ownership of the target load is decided by customer-master
+        # identity in PostgreSQL, never by the Python scoping key.
+        require_load_ownership(conn, authority, load_id)
     if load_id is None and result.outcome == "no_match":
         return authorizing
     if load_id is not None and result.load_id == load_id:

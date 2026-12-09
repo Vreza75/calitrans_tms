@@ -56,6 +56,49 @@ def customer_matches_record(conn, customer_id: int, name: str) -> bool:
     """), {"id": int(customer_id), "name": name}).scalar_one()
 
 
+def resolve_customer_id(conn, name: str | None) -> tuple[str, int | None]:
+    """Resolve a stored customer name to exactly one customer-master ID, in
+    PostgreSQL: ("resolved", id), ("unresolved", None) or ("ambiguous", None)."""
+    if not (name or "").strip():
+        return "unresolved", None
+    matches = find_customer_matches(conn, name)
+    if not matches:
+        return "unresolved", None
+    if len(matches) > 1:
+        return "ambiguous", None
+    return "resolved", int(matches[0]["id"])
+
+
+def load_customer_ownership(conn, load_id: int) -> tuple[str, int | None, str]:
+    """(status, customer-master ID, stored name) for a load's customer.
+    Loads store only a customer name, so ownership is resolved uniquely
+    against the customer master; the load row is share-locked."""
+    stored = conn.execute(text("select customer from loads where id = :id for share"),
+                          {"id": int(load_id)}).scalar_one_or_none()
+    status, customer_id = resolve_customer_id(conn, stored)
+    return status, customer_id, stored or ""
+
+
+def same_customer_identity(conn, first: str, second: str) -> bool:
+    """Whether two names are the same customer identity under the single
+    PostgreSQL identity key (used where neither side is a master record)."""
+    return conn.execute(text(
+        f"select {_identity_key_sql('cast(:a as text)')} = {_identity_key_sql('cast(:b as text)')}"
+    ), {"a": first or "", "b": second or ""}).scalar_one()
+
+
+def distinct_identity_count(conn, names) -> int:
+    """How many distinct customer identities a set of names denotes, decided
+    by the PostgreSQL identity key."""
+    names = [n for n in (names or []) if (n or "").strip()]
+    if not names:
+        return 0
+    return conn.execute(text(f"""
+        select count(distinct {_identity_key_sql('name')})
+        from unnest(cast(:names as text[])) as name
+    """), {"names": names}).scalar_one()
+
+
 def insert_confirmation(
     conn, *, intake_id: int, actor: str, role: str, customer: str, normalized_customer: str,
     evidence_fingerprint: str, evidence_status: str, claims: list[dict[str, Any]], customer_id: int,

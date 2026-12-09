@@ -84,7 +84,17 @@ def test_document_or_inbox_create_cannot_write_during_lookup_outage(monkeypatch)
     writer.assert_not_called()
 
 
-def test_update_requires_exact_persisted_match():
+def test_update_requires_exact_persisted_match(monkeypatch):
+    # Load ownership is resolved against the customer master in PostgreSQL
+    # (covered by tests/integration/.../test_ei1a_customer_ownership.py);
+    # here both sides resolve to the same master record so this test stays
+    # focused on the exact persisted target match.
+    from repositories import customer_confirmation_repo
+
+    monkeypatch.setattr(customer_confirmation_repo, "load_customer_ownership",
+                        lambda conn, load_id: ("resolved", 1, CUSTOMER))
+    monkeypatch.setattr(customer_confirmation_repo, "resolve_customer_id", lambda conn, name: ("resolved", 1))
+
     def rows(origin):
         lookup = Mock()
         lookup.mappings.return_value.all.return_value = [

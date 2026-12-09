@@ -235,6 +235,10 @@ class CustomerEvidence:
     customer: str = ""
     claims: tuple[dict, ...] = ()
     verified_name: str = ""
+    # Every distinct raw explicit-label value, so the mutation boundary can
+    # re-decide distinctness in PostgreSQL (the Python key may merge values
+    # that are distinct customer identities there, e.g. NBSP vs space).
+    verified_raw_names: tuple[str, ...] = ()
 
 
 def customer_evidence(
@@ -251,6 +255,7 @@ def customer_evidence(
     pool = [*(evidence or []), *(persisted if isinstance(persisted, list) else [])]
     claims: dict[tuple, dict] = {}
     verified_names: dict[str, str] = {}
+    verified_raw: list[str] = []
     for c in pool:
         if not (isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")):
             continue
@@ -261,6 +266,8 @@ def customer_evidence(
         verified = source != "quoted_history" and method in _VERIFIED_CUSTOMER_METHODS
         if verified:
             verified_names.setdefault(value, safe_str(c["value"]).strip())
+            if safe_str(c["value"]).strip() not in verified_raw:
+                verified_raw.append(safe_str(c["value"]).strip())
         claims.setdefault((value, source, method), {
             "value": value, "source": source, "method": method, "verified": verified,
         })
@@ -272,10 +279,10 @@ def customer_evidence(
     ordered = tuple(sorted(claims.values(), key=lambda c: (c["value"], c["source"], c["method"])))
 
     if len(verified_names) > 1:
-        return CustomerEvidence("conflicting", "", ordered)
+        return CustomerEvidence("conflicting", "", ordered, "", tuple(verified_raw))
     if verified_names:
         value, name = next(iter(verified_names.items()))
-        return CustomerEvidence("verified", value, ordered, name)
+        return CustomerEvidence("verified", value, ordered, name, tuple(verified_raw))
     if not has_text and not isinstance(persisted, list):
         return CustomerEvidence(
             "verified" if parsed_customer else "none", parsed_customer, ordered, safe_str(parsed.get("Customer")).strip(),

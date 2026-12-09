@@ -22,6 +22,7 @@ from application.exceptions import AuthorizationError, ConflictError, NotFoundEr
 from application.work_items.email_matching import (
     EMAIL_INTAKE_SOURCES,
     evidence_fingerprint,
+    labels_conflict,
     customer_key,
     review_reason,
 )
@@ -82,7 +83,7 @@ def confirm_work_item_customer(
         evidence = email_customer_evidence(
             dict(row["parsed_data"] or {}), row["source_subject"] or "", row["raw_text"] or "",
         )
-        if evidence.status == "conflicting":
+        if labels_conflict(conn, evidence):
             raise ConflictError(review_reason("conflicting_customer"))
 
         # P2-01: customer-master identity is decided in PostgreSQL only; the
