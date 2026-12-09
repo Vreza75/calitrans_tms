@@ -448,3 +448,9 @@ PostgreSQL. Children persist that record's canonical name. Straße and
 Strasse are distinct customers. See "PR #29 review: customer identity and
 stale-session remediation" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
 
+**Load ownership (2026-12-09).** Load-targeting mutations (update, link,
+document attachment) resolve the target load's customer uniquely against the
+customer master in PostgreSQL and compare master IDs. Child approval already
+compared confirmed customers by ID and is unchanged. See "PR #29 review: load
+customer-ownership identity" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+

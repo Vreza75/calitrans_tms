@@ -2,6 +2,24 @@
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Load customer-ownership remediation (2026-12-09).** Review at `299f6db`
+returned HOLD on one P2: confirming the NBSP customer authorized updating the
+regular-space customer's load. The Python scoping key treated U+00A0 as
+whitespace.
+
+- The target load's customer now resolves uniquely to a customer-master ID
+  in PostgreSQL and is compared by ID.
+- Ambiguous and unresolved ownership are rejected.
+- Label comparisons and label conflicts are decided in PostgreSQL.
+
+Evidence:
+- Disposable PostgreSQL 16, en_US.UTF-8: 282 passed (CASE suites 49).
+- Browser: 5 passed.
+- Backend: 1,620 passed, 333 skipped.
+
+Still open: the PostgreSQL 17 wrapper (Docker Hub blocked here) and the Web
+confirmation UI.
+
 **Customer identity and stale-session remediation (2026-12-09).** Review at
 `3fc87a4` returned HOLD on two P2s; both are fixed.
 

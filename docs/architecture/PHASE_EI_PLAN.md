@@ -646,6 +646,100 @@ recorded while authorized stays valid after a later account change.
   disposable clusters defaulted to `SQL_ASCII`. From this round on they are
   UTF-8, matching the `postgres:17` image, and the identity tests assert UTF-8.
 
+## PR #29 review: load customer-ownership identity (2026-12-09)
+
+Review at `299f6db9fc7cd5094598a08b3f7a247edea21be3` returned HOLD on one P2.
+
+**Reproduction** (disposable PostgreSQL, UTF-8, `en_US.UTF-8`, matching the
+`postgres:17` image's locale):
+- *Setup:* customer A is `Harbor\u00a0Logistics` (nonbreaking space) and
+  customer B is `Harbor Logistics`. Customer A is confirmed through
+  `confirm_work_item_customer`, then B's load is updated without a client
+  `Customer` field.
+- *Result:* the update was **allowed (200)**, in both directions.
+- *Same substitution elsewhere:* through link-load, the document-attachment
+  guard, and three concurrent cross-customer updates (all 200). Contradictory
+  A/B labels merged into one customer, and ambiguous legacy ownership was not
+  detected.
+- *Already safe:* child approval, whose confirmed-customer comparison already
+  ran by ID in PostgreSQL.
+- *Count:* 7 of the 21 new tests failed.
+
+**Cause.** Target-load ownership was decided by `resolve_load_match`'s
+scoping, which compares `loads.customer` with the authority using the Python
+key. `str.split()` treats U+00A0 as whitespace, but PostgreSQL's
+`[[:space:]]` (glibc) does not, so two distinct customer-master records became
+interchangeable.
+
+**Fix.** Ownership is decided at the command boundary, by customer-master
+identity in PostgreSQL.
+- **Ownership check.** `require_load_ownership` runs for every
+  load-targeting mutation (update, link, document attachment). It runs after
+  identifier, outage and ambiguity blockers and after customer authorization.
+  - Loads store only a customer name, so the load's owner is resolved
+    uniquely against the customer master (`load_customer_ownership`, row
+    share-locked).
+  - It is then compared by ID with the confirmed customer's master ID, or
+    with a verified label's unique master record.
+  - Ambiguous ownership gives `load_customer_ambiguous`; missing or
+    unresolved ownership gives `load_customer_unresolved`; a different ID
+    gives `customer_mismatch`. All are rejected with zero writes.
+  - A label with no master record is compared by the PostgreSQL identity key.
+- **Labels in PostgreSQL.** Comparisons between a label and another name
+  (`authority_matches`) now use the PostgreSQL identity key
+  (`same_customer_identity`). Contradictory labels are re-decided in
+  PostgreSQL (`labels_conflict` over the raw label values now kept in
+  `CustomerEvidence.verified_raw_names`), both at the guard and in the
+  confirmation command.
+- **No new rule.** No new normalization rule was introduced. The single SQL
+  identity key decides every authoritative comparison. The Python key remains
+  only for non-authoritative routing and pre-filtering, where it is a
+  superset, so it can only add false rejections, never permit.
+- **Unchanged:** child approval, canonical-name persistence, confirmations,
+  matching, authorization and lifecycle.
+
+**Documented behaviour.** The canonical email-body extractor deliberately
+maps U+00A0 to a space (`services/operations_field_service.py`; HTML
+`&nbsp;`). A customer label typed with NBSP in an email body therefore
+denotes the regular-space name and is checked as that identity. Document
+candidates keep their raw value. This is pre-existing parser behaviour and
+was not changed here.
+
+**Regressions** (`test_ei1a_customer_ownership.py`, 23, real FastAPI and
+commands, whole-table zero-write snapshots):
+- *Distinct master IDs:* NBSP vs space (both directions), Straße vs Strasse,
+  and similar names with distinct IDs. Each covers the client `Customer`
+  omitted, a contradictory client `Customer`, and link-load.
+- *Same ID:* same-ID updates keeping the canonical name; canonically
+  equivalent accents; an unaccented look-alike rejected.
+- *Legacy ownership:* ambiguous (a later duplicate identity), and
+  missing/blank/unresolved.
+- *Labels:* a verified label against another customer's load and against its
+  own; NBSP and space labels conflicting; email NBSP canonicalization.
+- *Confirmation and outage:* stale confirmation then re-confirmation; lookup
+  outage.
+- *Other paths:* document-attachment guard; child approval (other space
+  variant rejected, same ID approves; exact retry lookup-free and
+  write-free).
+- *Concurrency:* concurrent cross-customer updates all rejected; concurrent
+  same-customer updates converge.
+
+**Results.**
+- **First attempt at `299f6db`:** 7 failed, as above.
+- **After the fix:** 21 of 21, then 23 of 23 with the document-label cases.
+  The email-NBSP cases were rewritten to persisted document labels after
+  confirming that the extractor canonicalizes NBSP.
+- **Disposable PostgreSQL 16, en_US.UTF-8:** **282 passed, 3 deselected**;
+  all eleven CASE suites **49 passed**.
+- **Stability:** the ownership, identity, confirmation, authorization and
+  remediation files passed **89 of 89** three times.
+- **Authentication, session and permission tests:** **236 passed**.
+- **Live browser:** **5 passed**.
+- **Backend:** **1,620 passed, 333 skipped**. One mocked unit test now stubs
+  the two ownership repository reads.
+- **Canonical PostgreSQL 17 wrapper:** exit 1 (Docker Hub is blocked by the
+  network allowlist).
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 *Recorded separately; not part of the EI-1A remediation.*
