@@ -14,11 +14,23 @@ ACTION_TYPE = "work_item_customer_confirmed"
 ACTION_STATUS = "Confirmed"
 
 
+def find_customer_matches(conn, customer: str) -> list:
+    """Find exact customer-master matches, ignoring case and whitespace."""
+    return conn.execute(text("""
+        select id, company_name from customers
+        where upper(btrim(regexp_replace(company_name, '[[:space:]]+', ' ', 'g'))) = :name
+        order by id
+        limit 2
+        for share
+    """), {"name": " ".join(customer.split()).upper()}).mappings().all()
+
+
 def insert_confirmation(
     conn, *, intake_id: int, actor: str, role: str, customer: str, normalized_customer: str,
-    evidence_fingerprint: str, evidence_status: str, claims: list[dict[str, Any]],
+    evidence_fingerprint: str, evidence_status: str, claims: list[dict[str, Any]], customer_id: int,
 ) -> int:
     metadata = {
+        "customer_id": customer_id,
         "customer": customer,
         "normalized_customer": normalized_customer,
         "evidence_fingerprint": evidence_fingerprint,

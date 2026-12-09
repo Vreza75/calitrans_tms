@@ -516,6 +516,42 @@ commands, whole-table zero-write snapshots):
 - **Backend:** **1,620 passed, 287 skipped**; compile PASS.
 - **Canonical PostgreSQL 17 wrapper:** exit 1 (no Docker daemon here).
 
+## PR #29 customer master and load persistence remediation (2026-12-09)
+
+The review of `bfae717` reproduced two failures on disposable PostgreSQL 17.
+A customer absent from the master received an authoritative confirmation.
+First creation after a valid confirmation could persist a null customer when
+the request omitted its Customer field.
+
+- Confirmation resolves the selection to exactly one `customers.company_name`
+  row, ignoring case and whitespace. Missing and ambiguous names are rejected
+  before the confirmation audit insert. The audit records the customer ID and
+  canonical name. Reuse requires a unique current master match and, for new
+  confirmations, the same customer ID. Legacy confirmations remain eligible
+  when their names still resolve uniquely.
+- The `customer_alias` type in company memory supplies AI context. It has no
+  authoritative link to a customer record, so it grants no confirmation
+  authority.
+- The match guard returns the authorized customer under the intake lock.
+  First email-originated single-load and child creation persist that value:
+  the master spelling for a server-side confirmation or the verified claim
+  for explicit evidence. A supplied Customer can contradict the authority
+  but cannot replace it. Child draft ownership, booking identity, exact
+  retries and the existing transaction boundaries still apply.
+- Current-account revalidation for session tokens and confirmation authors
+  remains a separate authorization finding. Web confirmation controls,
+  the mixed-null queue in PR #30 and the later-email P3 remain separate.
+
+**Local verification.** Both original probes failed on the reviewed HEAD.
+First remediation runs on disposable PostgreSQL 17 passed: canonical
+prerequisite 130 passed (3 deselected), all eleven CASE suites 49 passed,
+broader certification 266 passed (3 deselected), focused customer and
+concurrency tests 48 passed, and live browser 5 passed. Backend regression
+passed with 1,620 passed and 292 skipped. TypeScript, ESLint and all 96
+frontend unit tests passed. Rejected confirmation and create tests compared
+whole-table snapshots including the confirmation audit. Scoped local PASS
+for both fixes. Overall EI-1A and Web readiness remain HOLD.
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 *Recorded separately; not part of the EI-1A remediation.*

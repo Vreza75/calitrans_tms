@@ -72,6 +72,8 @@ def scenario(engine, name):
                                       request_type="New Booking", subject=f"New Booking {booking}"),
                     "booking": booking}
         if name == "weak_create":
+            conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
+                         {"name": CUSTOMER})
             booking = f"EI-WEAK-{tag}"
             return {"intake": _intake(conn, booking=booking, body=f"New booking\nBooking Number: {booking}\n",
                                       request_type="New Booking", subject=f"New Booking {booking}"),
@@ -111,7 +113,7 @@ def snapshot(engine):
 def loads_for(engine, intake):
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            select id, source_movement_slot, warehouse from loads where source_intake_id = :i order by id
+            select id, source_movement_slot, warehouse, customer from loads where source_intake_id = :i order by id
         """), {"i": int(intake)}).mappings().all()
     return {"loads": [dict(r) for r in rows]}
 

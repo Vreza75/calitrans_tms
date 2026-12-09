@@ -37,7 +37,11 @@ def engine():
     reset_scratch_schema(url)
     reset_scratch_data(url)  # each test owns its synthetic rows
     with scratch_database(url):
-        yield get_engine(url)
+        engine = get_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
+                         [{"name": name} for name in (LOAD_CUSTOMER, "Another Shipper LLC")])
+        yield engine
 
 
 def snapshot(engine):

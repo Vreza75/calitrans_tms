@@ -49,7 +49,11 @@ def engine():
     reset_scratch_schema(url)
     reset_scratch_data(url)
     with scratch_database(url):
-        yield get_engine(url)
+        engine = get_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
+                         [{"name": name} for name in (DRAFT_CUSTOMER, "Another Shipper LLC", "Example")])
+        yield engine
 
 
 def snapshot(engine):
@@ -121,7 +125,7 @@ def _lookups(engine):
 
 def test_confirmation_resolves_weak_customer_that_differs_from_the_draft(engine):
     """The documented false rejection: weak "Example" vs confirmed draft."""
-    b = Booking(engine)
+    b = Booking(engine, draft_customer=DRAFT_CUSTOMER.lower())
     assert b.parsed["Customer"] == "Example"
     b.confirm()
     result = b.approve()
@@ -233,6 +237,8 @@ def test_forged_confirmation_rows_are_ignored(engine):
         evidence = email_customer_evidence(dict(row["parsed_data"]), row["source_subject"], row["raw_text"])
         customer_confirmation_repo.insert_confirmation(
             conn, intake_id=b.intake, actor="acct@example.invalid", role="accounting", customer=DRAFT_CUSTOMER,
+            customer_id=conn.execute(text("select id from customers where company_name=:name"),
+                                     {"name": DRAFT_CUSTOMER}).scalar_one(),
             normalized_customer=DRAFT_CUSTOMER.upper(), evidence_fingerprint=evidence_fingerprint(row, evidence),
             evidence_status=evidence.status, claims=list(evidence.claims),
         )

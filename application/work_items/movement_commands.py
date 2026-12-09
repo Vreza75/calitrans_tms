@@ -10,6 +10,7 @@ from application.auth.permissions import Permission, require_permission
 from application.exceptions import ConflictError, NotFoundError, ValidationError
 from application.work_items.email_matching import (
     EMAIL_INTAKE_SOURCES,
+    customer_key,
     require_email_load_match,
     resolve_customer_authority,
     review_reason,
@@ -157,7 +158,7 @@ def _approve_locked(conn, actor, intake, draft, expected_quantity):
     evidence = {"Customer": draft["customer"], "Booking Number": draft["booking_number"]}
     if safe_str(draft["reference_number"]):
         evidence["Reference Number"] = draft["reference_number"]
-    require_email_load_match(conn, intake_id, approved_fields=evidence)
+    authorized_customer = require_email_load_match(conn, intake_id, approved_fields=evidence)
 
     by_slot = {}
     client = DispatchDatabaseClient()
@@ -167,7 +168,7 @@ def _approve_locked(conn, actor, intake, draft, expected_quantity):
                 "TYPE": flow,
                 "Booking Number": draft["booking_number"],
                 "Reference Number": draft["reference_number"],
-                "Customer": draft["customer"],
+                "Customer": authorized_customer if authorized_customer is not None else draft["customer"],
                 "Port": draft["full_return_terminal"] or draft["port_of_loading"],
                 "Warehouse": draft["destination_warehouse"] or draft["empty_pickup_location"],
                 "Address": draft["delivery_address"],
@@ -312,16 +313,16 @@ def _require_customer_ownership(conn, intake, draft) -> None:
     from the draft is still rejected, and the EI-1A guard later rejects the
     unconfirmed or stale case. Other sources keep the parsed comparison.
     """
-    draft_customer = safe_str(draft["customer"]).strip().upper()
+    draft_customer = customer_key(draft["customer"])
     if intake["source"] in EMAIL_INTAKE_SOURCES:
         authority = resolve_customer_authority(conn, intake)
         if authority.basis == "conflicting_customer":
             raise ConflictError(review_reason("conflicting_customer"))
         if authority.customer is not None:
-            if authority.customer != draft_customer:
+            if customer_key(authority.customer) != draft_customer:
                 raise ConflictError(OWNERSHIP_MISMATCH)
             return
-        if authority.evidence.customer and authority.evidence.customer != draft_customer:
+        if authority.evidence.customer and customer_key(authority.evidence.customer) != draft_customer:
             raise ConflictError(OWNERSHIP_MISMATCH)
         return
     parsed = intake["parsed_data"]

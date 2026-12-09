@@ -59,11 +59,15 @@ def evidence_fingerprint(row, evidence: CustomerEvidence) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
+def customer_key(value: Any) -> str:
+    return " ".join(safe_str(value).split()).upper()
+
+
 @dataclass(frozen=True)
 class CustomerAuthority:
     """The shared authoritative customer resolution for an email intake.
 
-    customer is the normalized customer that may authorize a mutation, or
+    customer is the authoritative name that may authorize a mutation, or
     None; basis is "verified_label", "server_confirmation", or the reason
     nothing authorizes ("conflicting_customer", "customer_unconfirmed",
     "customer_confirmation_stale").
@@ -88,7 +92,7 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
         dict(row["parsed_data"] or {}), row["source_subject"] or "", row["raw_text"] or "",
     )
     if evidence.status == "verified":
-        return CustomerAuthority(evidence.customer, "verified_label", evidence)
+        return CustomerAuthority(evidence.verified_name, "verified_label", evidence)
     if evidence.status == "conflicting":
         return CustomerAuthority(None, "conflicting_customer", evidence)
     confirmation = customer_confirmation_repo.latest_confirmation(conn, int(row["id"]))
@@ -98,10 +102,14 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
         return CustomerAuthority(None, "customer_unconfirmed", evidence)
     if confirmation.get("evidence_fingerprint") != evidence_fingerprint(row, evidence):
         return CustomerAuthority(None, "customer_confirmation_stale", evidence)
-    customer = safe_str(confirmation.get("normalized_customer")).strip().upper()
+    customer = safe_str(confirmation.get("normalized_customer"))
     if not customer:
         return CustomerAuthority(None, "customer_unconfirmed", evidence)
-    return CustomerAuthority(customer, "server_confirmation", evidence)
+    matches = customer_confirmation_repo.find_customer_matches(conn, customer)
+    customer_id = confirmation.get("customer_id")
+    if len(matches) != 1 or (customer_id is not None and matches[0]["id"] != customer_id):
+        return CustomerAuthority(None, "customer_confirmation_stale", evidence)
+    return CustomerAuthority(matches[0]["company_name"], "server_confirmation", evidence)
 
 
 def require_email_load_match(
@@ -110,12 +118,13 @@ def require_email_load_match(
     *,
     approved_fields: dict[str, Any] | None = None,
     load_id: int | None = None,
-) -> None:
+) -> str | None:
     """Re-evaluate persisted intake evidence before an email-originated write.
 
     Caller-supplied identifiers or customers cannot replace persisted
     evidence, authorize an unverified customer, or turn a different load
-    into an eligible update target.
+    into an eligible update target. Return the authorized email customer for
+    persistence, or None for non-email intakes.
     """
     intake = table("order_intake", column("id"), column("source"), column("source_subject"),
                    column("raw_text"), column("parsed_data"))
@@ -125,7 +134,7 @@ def require_email_load_match(
     if row is None:
         raise NotFoundError(f"Work item {work_item_id} not found.")
     if row["source"] not in EMAIL_INTAKE_SOURCES:
-        return
+        return None
 
     parsed = dict(row["parsed_data"] or {})
     supplied = approved_fields or {}
@@ -141,12 +150,12 @@ def require_email_load_match(
         raise ConflictError(review_reason(result.outcome))
     if authorizing is None:
         raise ConflictError(review_reason(basis))
-    approved_customer = safe_str(supplied.get("Customer")).strip()
-    if approved_customer and approved_customer.upper() != authorizing:
+    approved_customer = customer_key(supplied.get("Customer"))
+    if approved_customer and approved_customer != customer_key(authorizing):
         raise ConflictError(review_reason("customer_mismatch"))
 
     if load_id is None and result.outcome == "no_match":
-        return
+        return authorizing
     if load_id is not None and result.load_id == load_id:
-        return
+        return authorizing
     raise ConflictError(review_reason(result.outcome))

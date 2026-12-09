@@ -437,3 +437,7 @@ sources are unchanged.
 See "PR #29 customer-authorization remediation" in
 [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
 
+A customer confirmation resolves to a unique master record and binds its
+customer ID and canonical name. First email-originated child approval
+persists the customer returned by the authority guard. The confirmed draft
+must still agree with that customer and retain the same booking ownership.

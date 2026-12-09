@@ -214,6 +214,7 @@ class CustomerEvidence:
     status: str
     customer: str = ""
     claims: tuple[dict, ...] = ()
+    verified_name: str = ""
 
 
 def customer_evidence(
@@ -229,6 +230,7 @@ def customer_evidence(
     persisted = parsed.get("_field_candidates")
     pool = [*(evidence or []), *(persisted if isinstance(persisted, list) else [])]
     claims: dict[tuple, dict] = {}
+    verified_names: dict[str, str] = {}
     for c in pool:
         if not (isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")):
             continue
@@ -237,23 +239,27 @@ def customer_evidence(
             continue
         source, method = safe_str(c.get("source")), safe_str(c.get("method"))
         verified = source != "quoted_history" and method in _VERIFIED_CUSTOMER_METHODS
+        if verified:
+            verified_names.setdefault(value, safe_str(c["value"]).strip())
         claims.setdefault((value, source, method), {
             "value": value, "source": source, "method": method, "verified": verified,
         })
-    verified_values = sorted({c["value"] for c in claims.values() if c["verified"]})
     if parsed_customer:
         claims.setdefault((parsed_customer, "parser", "selected_customer"), {
             "value": parsed_customer, "source": "parser", "method": "selected_customer",
-            "verified": parsed_customer in verified_values,
+            "verified": parsed_customer in verified_names,
         })
     ordered = tuple(sorted(claims.values(), key=lambda c: (c["value"], c["source"], c["method"])))
 
-    if len(verified_values) > 1:
+    if len(verified_names) > 1:
         return CustomerEvidence("conflicting", "", ordered)
-    if verified_values:
-        return CustomerEvidence("verified", verified_values[0], ordered)
+    if verified_names:
+        value, name = next(iter(verified_names.items()))
+        return CustomerEvidence("verified", value, ordered, name)
     if not has_text and not isinstance(persisted, list):
-        return CustomerEvidence("verified" if parsed_customer else "none", parsed_customer, ordered)
+        return CustomerEvidence(
+            "verified" if parsed_customer else "none", parsed_customer, ordered, safe_str(parsed.get("Customer")).strip(),
+        )
     if parsed_customer:
         return CustomerEvidence("weak", parsed_customer, ordered)
     return CustomerEvidence("none", "", ordered)

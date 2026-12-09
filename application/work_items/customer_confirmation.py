@@ -20,6 +20,7 @@ from application.exceptions import ConflictError, NotFoundError, ValidationError
 from application.work_items.email_matching import (
     EMAIL_INTAKE_SOURCES,
     evidence_fingerprint,
+    customer_key,
     review_reason,
 )
 from db_client import transaction
@@ -65,15 +66,22 @@ def confirm_work_item_customer(
         evidence = email_customer_evidence(
             dict(row["parsed_data"] or {}), row["source_subject"] or "", row["raw_text"] or "",
         )
-        normalized = customer.upper()
+        normalized = customer_key(customer)
         if evidence.status == "conflicting":
             raise ConflictError(review_reason("conflicting_customer"))
-        if evidence.status == "verified" and normalized != evidence.customer:
+        if evidence.status == "verified" and normalized != customer_key(evidence.customer):
             raise ConflictError(review_reason("customer_evidence_mismatch"))
+
+        matches = customer_confirmation_repo.find_customer_matches(conn, customer)
+        if len(matches) != 1:
+            reason = "customer_not_found" if not matches else "customer_ambiguous"
+            raise ConflictError(review_reason(reason))
+        record = matches[0]
+        customer = record["company_name"]
 
         confirmation_id = customer_confirmation_repo.insert_confirmation(
             conn, intake_id=int(work_item_id), actor=actor.actor, role=str(actor.role.value),
-            customer=customer, normalized_customer=normalized,
+            customer=customer, normalized_customer=normalized, customer_id=record["id"],
             evidence_fingerprint=evidence_fingerprint(row, evidence),
             evidence_status=evidence.status, claims=list(evidence.claims),
         )

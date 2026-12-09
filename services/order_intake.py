@@ -231,7 +231,7 @@ def create_load_from_intake_with_status(
 
     from application.work_items.email_matching import require_email_load_match
 
-    require_email_load_match(conn, record_id, approved_fields=edited_data)
+    authorized_customer = require_email_load_match(conn, record_id, approved_fields=edited_data)
     booking_value = edited_data.get("Booking Number", "") or edited_data.get("Reference Number", "")
     client = DispatchDatabaseClient()
     created = client.add_row(
@@ -239,7 +239,7 @@ def create_load_from_intake_with_status(
             "TYPE": normalize_service_flow(edited_data.get("TYPE", "Import"), default="Import"),
             "Booking Number": booking_value,
             "Reference Number": edited_data.get("Reference Number", ""),
-            "Customer": edited_data.get("Customer", ""),
+            "Customer": authorized_customer if authorized_customer is not None else edited_data.get("Customer", ""),
             "Container Number": edited_data.get("Container Number", ""),
             "Port": edited_data.get("Port", ""),
             "Warehouse": edited_data.get("Warehouse", ""),

@@ -131,7 +131,8 @@ test("Weak sender customer cannot create until a server-side confirmation is rec
   const response = page.waitForResponse((r) => r.url().endsWith(`/work-items/${intake}/create-load`));
   await page.getByRole("button", { name: "Create Load" }).click();
   expect((await response).status()).toBe(200);
-  const { loads } = seed<{ loads: { source_movement_slot: number | null }[] }>("loads-for", String(intake));
+  const { loads } = seed<{ loads: { source_movement_slot: number | null; customer: string }[] }>("loads-for", String(intake));
   expect(loads).toHaveLength(1);
   expect(loads[0].source_movement_slot).toBeNull();
+  expect(loads[0].customer).toBe("Synthetic EI Shipper");
 });

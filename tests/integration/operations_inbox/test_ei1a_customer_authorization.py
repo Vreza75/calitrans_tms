@@ -54,6 +54,9 @@ def env(monkeypatch):
     monkeypatch.setenv("API_AUTH_DEV_MODE", "false")
     with scratch_database(url):
         engine = get_engine(url)
+        with engine.begin() as conn:
+            conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
+                         [{"name": name} for name in ("Example", LOAD_CUSTOMER, "Another Shipper LLC")])
         client = TestClient(app)
         headers = {}
         for role in ("dispatcher", "accounting"):
@@ -321,3 +324,60 @@ def test_lookup_outage_blocks_even_with_a_valid_confirmation(env):
                                        {"load_id": load, "approved_fields": {"Warehouse": "X"}}), "lookup_unavailable")
     finally:
         event.remove(engine, "before_cursor_execute", fail)
+
+
+@pytest.mark.parametrize(
+    ("customer", "master_names", "reason"),
+    [
+        ("Unregistered Shipper", (), "customer_not_found"),
+        ("Duplicate Shipper", ("Duplicate Shipper", "duplicate  shipper"), "customer_ambiguous"),
+    ],
+)
+def test_confirmation_requires_one_customer_master_record(env, customer, master_names, reason):
+    engine, client, h = env
+    if master_names:
+        with engine.begin() as conn:
+            conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
+                         [{"name": name} for name in master_names])
+    intake, _ = _intake(engine, _update_body(_booking()))
+    _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "confirm-customer", {"customer": customer}), reason)
+
+
+@pytest.mark.parametrize("include_customer", [False, True])
+def test_first_create_persists_canonical_confirmation(env, include_customer):
+    engine, client, h = env
+    booking = _booking()
+    intake, _ = _intake(engine, f"Booking Number: {booking}\n", request_type="New Booking")
+    confirmed = _post(client, h["dispatcher"], intake, "confirm-customer",
+                      {"customer": f"  {LOAD_CUSTOMER.lower().replace(' ', '  ')}  "})
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["customer"] == LOAD_CUSTOMER
+    fields = {"Booking Number": booking, "TYPE": "Import"}
+    for contradiction in ("Example", "Another Shipper LLC"):
+        _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "create-load",
+                 {"approved_fields": {**fields, "Customer": contradiction}}), "customer_mismatch")
+    if include_customer:
+        fields["Customer"] = LOAD_CUSTOMER.lower()
+    created = _post(client, h["dispatcher"], intake, "create-load", {"approved_fields": fields})
+    assert created.status_code == 200, created.text
+    with engine.connect() as conn:
+        load = conn.execute(text("select customer, source_movement_slot from loads where source_intake_id=:id"),
+                            {"id": intake}).one()
+        assert load == (LOAD_CUSTOMER, None)
+        bound_id = conn.execute(text("""
+            select (metadata->>'customer_id')::int from dispatcher_actions where id=:id
+        """), {"id": confirmed.json()["confirmation_id"]}).scalar_one()
+        assert bound_id == conn.execute(text("select id from customers where company_name=:name"),
+                                        {"name": LOAD_CUSTOMER}).scalar_one()
+
+
+def test_replaced_customer_master_record_invalidates_confirmation(env):
+    engine, client, h = env
+    booking = _booking()
+    intake, _ = _intake(engine, f"Booking Number: {booking}\n", request_type="New Booking")
+    assert _post(client, h["dispatcher"], intake, "confirm-customer", {"customer": LOAD_CUSTOMER}).status_code == 200
+    with engine.begin() as conn:
+        conn.execute(text("delete from customers where company_name=:name"), {"name": LOAD_CUSTOMER})
+        conn.execute(text("insert into customers (company_name) values (:name)"), {"name": LOAD_CUSTOMER})
+    _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "create-load",
+             {"approved_fields": {"Booking Number": booking, "TYPE": "Import"}}), "customer_confirmation_stale")

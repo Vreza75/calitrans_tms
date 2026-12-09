@@ -2,6 +2,14 @@
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+
+**Customer master and load persistence (2026-12-09).** Dispatcher
+confirmation now requires a unique customer-master match and records its
+ID and canonical name. First email-originated single and child creation
+persist the customer returned by the shared authority guard. See the
+remediation entry in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md). Current-account
+authorization and Web readiness remain open.
+
 **Child-approval ownership reconciled (2026-12-08).** A valid server-side
 customer confirmation now resolves weak or missing customer evidence in
 `approve_container_movements`, through the shared
