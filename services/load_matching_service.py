@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import string
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -191,6 +193,24 @@ def _normalized(value: Any) -> str:
     return safe_str(value).strip().upper()
 
 
+_ASCII_UPPER = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)
+
+
+def customer_identity_key(value: Any) -> str:
+    """Deterministic, collision-free comparison key for customer names.
+
+    NFC (canonical equivalence only - never NFKC compatibility folding),
+    whitespace collapsed, and ASCII-only case folding. Non-ASCII letters are
+    compared exactly, so no locale or multi-character case mapping (for
+    example "ß" -> "SS") can make two different names equal. Customer-master
+    identity itself is resolved in PostgreSQL by
+    repositories.customer_confirmation_repo with the same rules; this
+    function only compares names that never leave Python.
+    """
+    normalized = unicodedata.normalize("NFC", safe_str(value))
+    return " ".join(normalized.split()).translate(_ASCII_UPPER)
+
+
 # Customer candidates that come from an explicit customer label in the email
 # body or a document. Signature, sender-identity and sender-domain values are
 # weak evidence: anyone can write them, so they never verify identity.
@@ -226,7 +246,7 @@ def customer_evidence(
     neither email text nor candidates (legacy or structured callers) the
     parsed customer keeps the strict behaviour and counts as verified."""
     parsed = parsed or {}
-    parsed_customer = _normalized(parsed.get("Customer"))
+    parsed_customer = customer_identity_key(parsed.get("Customer"))
     persisted = parsed.get("_field_candidates")
     pool = [*(evidence or []), *(persisted if isinstance(persisted, list) else [])]
     claims: dict[tuple, dict] = {}
@@ -234,7 +254,7 @@ def customer_evidence(
     for c in pool:
         if not (isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")):
             continue
-        value = _normalized(c.get("value"))
+        value = customer_identity_key(c.get("value"))
         if not value:
             continue
         source, method = safe_str(c.get("source")), safe_str(c.get("method"))
@@ -333,7 +353,7 @@ def resolve_load_match(
         return LoadMatch("lookup_unavailable")
 
     if confirmed_customer is not None:
-        status, customer = "verified", _normalized(confirmed_customer)
+        status, customer = "verified", customer_identity_key(confirmed_customer)
     else:
         found = customer_evidence(parsed, extracted["candidates"], has_text=bool(subject or body))
         status, customer = found.status, found.customer
@@ -358,9 +378,9 @@ def resolve_load_match(
             return LoadMatch("ambiguous", tuple(candidates))
         return LoadMatch("unverified_customer", tuple(candidates), corroborated=len(identifiers) >= 2)
 
-    scoped = [row for row in rows if _normalized(row.get("customer")) == customer]
+    scoped = [row for row in rows if customer_identity_key(row.get("customer")) == customer]
     if not scoped:
-        if any(not _normalized(row.get("customer")) for row in rows):
+        if any(not customer_identity_key(row.get("customer")) for row in rows):
             return LoadMatch("unresolved_customer")
         return LoadMatch("customer_mismatch")
 

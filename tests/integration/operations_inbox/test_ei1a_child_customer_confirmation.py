@@ -23,6 +23,7 @@ from application.work_items.customer_confirmation import confirm_work_item_custo
 from application.work_items.movement_commands import approve_container_movements
 from db_client import get_engine
 from tests.integration.operations_inbox.harness import (
+    ensure_app_user,
     require_scratch_database_url,
     reset_scratch_data,
     reset_scratch_schema,
@@ -50,6 +51,7 @@ def engine():
     reset_scratch_data(url)
     with scratch_database(url):
         engine = get_engine(url)
+        ensure_app_user(engine, DISPATCHER.actor, "dispatcher")
         with engine.begin() as conn:
             conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
                          [{"name": name} for name in (DRAFT_CUSTOMER, "Another Shipper LLC", "Example")])

@@ -10,6 +10,7 @@ from application.auth.permissions import Permission, require_permission
 from application.exceptions import ConflictError, NotFoundError, ValidationError
 from application.work_items.email_matching import (
     EMAIL_INTAKE_SOURCES,
+    authority_matches,
     customer_key,
     require_email_load_match,
     resolve_customer_authority,
@@ -319,7 +320,9 @@ def _require_customer_ownership(conn, intake, draft) -> None:
         if authority.basis == "conflicting_customer":
             raise ConflictError(review_reason("conflicting_customer"))
         if authority.customer is not None:
-            if customer_key(authority.customer) != draft_customer:
+            # A confirmed customer is compared with its master record by ID,
+            # in PostgreSQL; a verified label with the Python identity key.
+            if not authority_matches(conn, authority, draft["customer"]):
                 raise ConflictError(OWNERSHIP_MISMATCH)
             return
         if authority.evidence.customer and customer_key(authority.evidence.customer) != draft_customer:

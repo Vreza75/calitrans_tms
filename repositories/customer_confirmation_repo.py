@@ -14,15 +14,46 @@ ACTION_TYPE = "work_item_customer_confirmed"
 ACTION_STATUS = "Confirmed"
 
 
+def _identity_key_sql(expression: str) -> str:
+    """Customer identity key computed in PostgreSQL: NFC normalization
+    (canonical equivalence only), whitespace collapsed and trimmed,
+    ASCII-only case folding. Mirrors services.load_matching_service.
+    customer_identity_key, but customer-master identity is decided here,
+    with both sides of every comparison normalized by the same engine."""
+    return (
+        "translate(btrim(regexp_replace(normalize(" + expression + ", NFC), '[[:space:]]+', ' ', 'g')), "
+        "'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+    )
+
+
 def find_customer_matches(conn, customer: str) -> list:
-    """Find exact customer-master matches, ignoring case and whitespace."""
-    return conn.execute(text("""
+    """Customer-master records whose identity key equals the typed name's.
+    Returns at most two rows so callers can reject ambiguity."""
+    return conn.execute(text(f"""
         select id, company_name from customers
-        where upper(btrim(regexp_replace(company_name, '[[:space:]]+', ' ', 'g'))) = :name
+        where {_identity_key_sql('company_name')} = {_identity_key_sql('cast(:name as text)')}
         order by id
         limit 2
         for share
-    """), {"name": " ".join(customer.split()).upper()}).mappings().all()
+    """), {"name": customer}).mappings().all()
+
+
+def get_customer(conn, customer_id: int):
+    """The customer-master record (stable ID and canonical name), locked."""
+    return conn.execute(text("""
+        select id, company_name from customers where id = :id for share
+    """), {"id": int(customer_id)}).mappings().first()
+
+
+def customer_matches_record(conn, customer_id: int, name: str) -> bool:
+    """Whether ``name`` denotes exactly this customer-master record, decided
+    in PostgreSQL by the same identity key."""
+    return conn.execute(text(f"""
+        select exists (
+            select 1 from customers
+            where id = :id and {_identity_key_sql('company_name')} = {_identity_key_sql('cast(:name as text)')}
+        )
+    """), {"id": int(customer_id), "name": name}).scalar_one()
 
 
 def insert_confirmation(

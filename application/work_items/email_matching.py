@@ -28,6 +28,7 @@ from application.exceptions import ConflictError, NotFoundError
 from repositories import customer_confirmation_repo
 from services.load_matching_service import (
     CustomerEvidence,
+    customer_identity_key,
     email_customer_evidence,
     resolve_load_match,
 )
@@ -60,7 +61,8 @@ def evidence_fingerprint(row, evidence: CustomerEvidence) -> str:
 
 
 def customer_key(value: Any) -> str:
-    return " ".join(safe_str(value).split()).upper()
+    """The single Python customer identity key (see customer_identity_key)."""
+    return customer_identity_key(value)
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,19 @@ class CustomerAuthority:
     customer: str | None
     basis: str
     evidence: CustomerEvidence
+    customer_id: int | None = None  # customer-master ID when confirmed
+
+
+def authority_matches(conn, authority: CustomerAuthority, name: Any) -> bool:
+    """Whether ``name`` denotes the authorizing customer. A confirmed
+    customer is a customer-master record, so the comparison runs in
+    PostgreSQL against that record's ID; a verified label is compared with
+    the single Python identity key."""
+    if authority.customer is None:
+        return False
+    if authority.customer_id is not None:
+        return customer_confirmation_repo.customer_matches_record(conn, authority.customer_id, safe_str(name))
+    return customer_key(name) == customer_key(authority.customer)
 
 
 def _confirmation_role_authorized(role: Any) -> bool:
@@ -102,14 +117,16 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
         return CustomerAuthority(None, "customer_unconfirmed", evidence)
     if confirmation.get("evidence_fingerprint") != evidence_fingerprint(row, evidence):
         return CustomerAuthority(None, "customer_confirmation_stale", evidence)
-    customer = safe_str(confirmation.get("normalized_customer"))
-    if not customer:
+    # The stable customer-master ID is the authority: resolve by ID only,
+    # never by re-matching a stored name.
+    try:
+        customer_id = int(confirmation.get("customer_id"))
+    except (TypeError, ValueError):
         return CustomerAuthority(None, "customer_unconfirmed", evidence)
-    matches = customer_confirmation_repo.find_customer_matches(conn, customer)
-    customer_id = confirmation.get("customer_id")
-    if len(matches) != 1 or (customer_id is not None and matches[0]["id"] != customer_id):
+    record = customer_confirmation_repo.get_customer(conn, customer_id)
+    if record is None:
         return CustomerAuthority(None, "customer_confirmation_stale", evidence)
-    return CustomerAuthority(matches[0]["company_name"], "server_confirmation", evidence)
+    return CustomerAuthority(record["company_name"], "server_confirmation", evidence, int(record["id"]))
 
 
 def require_email_load_match(
@@ -150,8 +167,8 @@ def require_email_load_match(
         raise ConflictError(review_reason(result.outcome))
     if authorizing is None:
         raise ConflictError(review_reason(basis))
-    approved_customer = customer_key(supplied.get("Customer"))
-    if approved_customer and approved_customer != customer_key(authorizing):
+    approved_customer = safe_str(supplied.get("Customer"))
+    if approved_customer.strip() and not authority_matches(conn, authority, approved_customer):
         raise ConflictError(review_reason("customer_mismatch"))
 
     if load_id is None and result.outcome == "no_match":

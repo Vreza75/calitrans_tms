@@ -25,6 +25,7 @@ from application.exceptions import AuthorizationError, ConflictError
 from db_client import get_engine
 from repositories.user_repo import create_user
 from tests.integration.operations_inbox.harness import (
+    ensure_app_user,
     require_scratch_database_url,
     reset_scratch_data,
     reset_scratch_schema,
@@ -54,6 +55,7 @@ def env(monkeypatch):
     monkeypatch.setenv("API_AUTH_DEV_MODE", "false")
     with scratch_database(url):
         engine = get_engine(url)
+        ensure_app_user(engine, DISPATCHER.actor, "dispatcher")
         with engine.begin() as conn:
             conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
                          [{"name": name} for name in ("Example", LOAD_CUSTOMER, "Another Shipper LLC")])

@@ -16,7 +16,9 @@ from sqlalchemy import column, select, table
 
 from application.auth.models import AuthenticatedActor
 from application.auth.permissions import Permission, require_permission
-from application.exceptions import ConflictError, NotFoundError, ValidationError
+from application.auth.models import Role
+from application.auth.permissions import ROLE_PERMISSIONS
+from application.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from application.work_items.email_matching import (
     EMAIL_INTAKE_SOURCES,
     evidence_fingerprint,
@@ -24,12 +26,19 @@ from application.work_items.email_matching import (
     review_reason,
 )
 from db_client import transaction
-from repositories import customer_confirmation_repo
+from repositories import customer_confirmation_repo, user_repo
 from services.load_matching_service import email_customer_evidence
 from utils.text_helpers import safe_str
 
 
 MAX_CUSTOMER_LENGTH = 200
+
+
+def _role_can_confirm(role) -> bool:
+    try:
+        return Permission.WORK_ITEM_MANAGE in ROLE_PERMISSIONS.get(Role(str(role)), frozenset())
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -45,10 +54,10 @@ def confirm_work_item_customer(
     work_item_id: int, customer: str, *, actor: AuthenticatedActor,
 ) -> CustomerConfirmation:
     require_permission(actor, Permission.WORK_ITEM_MANAGE)
-    customer = " ".join(safe_str(customer).split())
-    if not customer:
+    typed = safe_str(customer)  # passed raw to PostgreSQL, which alone decides identity
+    if not typed.strip():
         raise ValidationError("A customer is required to confirm.")
-    if len(customer) > MAX_CUSTOMER_LENGTH:
+    if len(" ".join(typed.split())) > MAX_CUSTOMER_LENGTH:
         raise ValidationError(f"Customer must be at most {MAX_CUSTOMER_LENGTH} characters.")
 
     intake = table("order_intake", column("id"), column("source"), column("source_subject"),
@@ -63,24 +72,34 @@ def confirm_work_item_customer(
         if row["source"] not in EMAIL_INTAKE_SOURCES:
             raise ValidationError("Customer confirmation applies to email work items only.")
 
+        # P2-02: the session's role is historical. Require the account's
+        # current status and permission, read and share-locked here, before
+        # recording a new authoritative confirmation.
+        account = user_repo.lock_current_account(conn, actor.actor)
+        if not account or not account["is_active"] or not _role_can_confirm(account["role"]):
+            raise AuthorizationError("Your account is not currently authorized to confirm customers.")
+
         evidence = email_customer_evidence(
             dict(row["parsed_data"] or {}), row["source_subject"] or "", row["raw_text"] or "",
         )
-        normalized = customer_key(customer)
         if evidence.status == "conflicting":
             raise ConflictError(review_reason("conflicting_customer"))
-        if evidence.status == "verified" and normalized != customer_key(evidence.customer):
-            raise ConflictError(review_reason("customer_evidence_mismatch"))
 
-        matches = customer_confirmation_repo.find_customer_matches(conn, customer)
+        # P2-01: customer-master identity is decided in PostgreSQL only; the
+        # stable ID is the authority and its canonical name is persisted.
+        matches = customer_confirmation_repo.find_customer_matches(conn, typed)
         if len(matches) != 1:
-            reason = "customer_not_found" if not matches else "customer_ambiguous"
-            raise ConflictError(review_reason(reason))
+            raise ConflictError(review_reason("customer_not_found" if not matches else "customer_ambiguous"))
         record = matches[0]
+        if evidence.status == "verified" and not customer_confirmation_repo.customer_matches_record(
+            conn, record["id"], evidence.verified_name,
+        ):
+            raise ConflictError(review_reason("customer_evidence_mismatch"))
         customer = record["company_name"]
+        normalized = customer_key(customer)
 
         confirmation_id = customer_confirmation_repo.insert_confirmation(
-            conn, intake_id=int(work_item_id), actor=actor.actor, role=str(actor.role.value),
+            conn, intake_id=int(work_item_id), actor=actor.actor, role=str(account["role"]),
             customer=customer, normalized_customer=normalized, customer_id=record["id"],
             evidence_fingerprint=evidence_fingerprint(row, evidence),
             evidence_status=evidence.status, claims=list(evidence.claims),
