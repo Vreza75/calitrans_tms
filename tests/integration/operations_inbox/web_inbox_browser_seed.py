@@ -124,6 +124,18 @@ def bigint_link(engine) -> dict:
     return {"tag": tag, "intake": str(intake), "target": str(target), "neighbour": str(neighbour)}
 
 
+def zero(engine) -> dict:
+    """A work item whose id is 0, for "-0" navigation canonicalization."""
+    tag = f"WEBZERO-{uuid4().hex[:8].upper()}"
+    with engine.begin() as conn:
+        conn.execute(text("""
+            insert into order_intake (id, source, source_subject, intake_status, review_status, request_type,
+                                      work_queue, source_received_at, conversation_key)
+            values (0, 'operations_email', :subject, 'Synced', 'Open', 'New Booking', 'New Orders', now(), :tag)
+        """), {"subject": f"{tag} zero", "tag": tag})
+    return {"tag": tag, "intake": "0"}
+
+
 def state(engine, intake: str, *loads: str) -> dict:
     """What each load received, read straight from PostgreSQL."""
     with engine.connect() as conn:
@@ -161,6 +173,8 @@ def main(argv: list[str]) -> None:
             out = bigint_update(engine)
         elif command == "bigint_link":
             out = bigint_link(engine)
+        elif command == "zero":
+            out = zero(engine)
         elif command == "state":
             out = state(engine, *args)
         else:

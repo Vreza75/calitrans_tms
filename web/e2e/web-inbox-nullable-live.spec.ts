@@ -244,3 +244,38 @@ test("Link sends the typed BIGINT load ID exactly and links only that load", asy
   expect(after.intake_matched_load_id).toBe(data.target);
   await expect(page.getByText(`Matched to Load #${data.target}.`)).toBeVisible();
 });
+
+test("URL id -0 navigates to the canonical work item 0; non-canonical ids request nothing", async ({ page }) => {
+  const zeroEmail = `web-inbox-zero-${randomBytes(4).toString("hex")}@example.invalid`;
+  seed("user", zeroEmail, password);
+  const data = seed<{ tag: string; intake: string }>("zero");
+
+  const detailPaths: string[] = [];
+  page.on("request", (r) => {
+    const url = new URL(r.url());
+    if (r.url().startsWith(API_BASE) && /^\/api\/v1\/work-items\/[^/]+$/.test(url.pathname) && url.pathname !== "/api/v1/work-items/counts") {
+      detailPaths.push(url.pathname);
+    }
+  });
+
+  await page.goto("/login");
+  await page.getByLabel("Email").fill(zeroEmail);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Sign In" }).click();
+  await expect(page).not.toHaveURL(/\/login/);
+
+  const detail = page.waitForResponse((r) => isDetailResponse(r, "0"));
+  await page.goto("/app/inbox?id=-0");
+  const response = await detail;
+  expect(response.status()).toBe(200);
+  expect(hasField(await response.text(), "id", "0")).toBe(true);
+  await expect(page.getByRole("heading", { name: `${data.tag} zero` })).toBeVisible();
+
+  // A non-canonical id selects nothing and sends no detail request.
+  for (const raw of ["%2B7", "007", "1e3", "99999999999999999999"]) {
+    await page.goto(`/app/inbox?id=${raw}`);
+    await expect(page.getByRole("heading", { name: "Operations Inbox" })).toBeVisible();
+  }
+  expect(detailPaths.every((path) => path === "/api/v1/work-items/0")).toBe(true);
+  expect(detailPaths.length).toBeGreaterThan(0);
+});

@@ -30,9 +30,10 @@ BIGINT_MIN = -(2**63)
 BIGINT_MAX = 2**63 - 1
 JS_MAX_SAFE_INTEGER = 2**53 - 1
 
-# Canonical decimal: optional minus, no leading zeros, no sign "+", no
+# Canonical decimal - exactly one spelling per identifier: optional minus
+# on a nonzero value only (no "-0"), no leading zeros, no "+", no
 # whitespace, at most 19 digits (range is checked after parsing).
-DECIMAL_ID_PATTERN = r"^-?(0|[1-9][0-9]{0,18})$"
+DECIMAL_ID_PATTERN = r"^(0|-?[1-9][0-9]{0,18})$"
 _DECIMAL_ID = re.compile(DECIMAL_ID_PATTERN)
 
 _ID_JSON_SCHEMA = {
