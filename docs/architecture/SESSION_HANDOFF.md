@@ -30,11 +30,31 @@ Evidence:
 - Backend: 1,616 passed, 238 skipped.
 - Web: vitest 96 passed.
 
+**Web Inbox identifier contract (2026-12-10).** Reproduced in Chromium at
+`50f6581`: Update Load sent `9007199254740996` for matched load
+`9007199254740995`. The neighbouring load was written and the work item
+re-linked to it. Four service `int_or_none` helpers also rounded through
+`float`.
+
+- Web Inbox BIGINT IDs now cross the API as decimal strings and stay exact
+  ints internally.
+- Invalid or out-of-range IDs return 422 before any command.
+- The service helpers convert exactly.
+- The client never applies `Number()` to an identifier.
+- **Compatibility:** Web Inbox response IDs are now JSON strings. Request
+  JSON integers up to 2^53 − 1 are still accepted.
+
+Evidence:
+- Browser: 4 passed.
+- Disposable PostgreSQL 16: 211 passed (CASE suites 49).
+- Backend: 1,723 passed.
+- Web: vitest 116 passed.
+
 Still open:
 - the PostgreSQL 17 wrapper;
-- JavaScript number precision in the Web client (needs a separate
-  identifier-contract decision);
-- the same float64 pattern in the Streamlit Inbox record set.
+- integer IDs in the Loads, Dispatch and realtime APIs;
+- the remaining repository float helpers;
+- the Streamlit record set.
 
 See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 

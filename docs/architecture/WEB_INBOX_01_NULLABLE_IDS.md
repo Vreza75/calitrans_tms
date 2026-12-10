@@ -107,20 +107,167 @@ code.
   `container_total` are small counts, not identifiers.
 
 **Remaining findings (not changed here).**
-- *Web client precision.* The browser parses JSON numbers into JavaScript
-  numbers, which hold integers exactly only up to 2^53.
-  - `9007199254740993` is exact on the wire but renders as
-    `9007199254740992`.
-  - `WorkItemDetail.tsx` sends `load_id: Number(... matched_load_id)` in
-    update-load, so it would target a rounded ID.
-  - Fixing this needs the separate compatibility decision on the
-    identifier contract (for example string IDs).
+- *Web client precision.* **Resolved** in *Web Inbox identifier contract*
+  below. The rounded ID could update the wrong load.
 - *Streamlit Inbox.* `inbox_repo.load_operations_inbox_record_set` reads
   `matched_load_id` and `case_id` for many rows through `read_df`, the same
   float64 pattern. It is shared Streamlit code, outside this Web API fix.
 - *Shared `int_or_none`* (`application/loads/queries.py`) still casts
   floats. It is no longer used for identifiers in the work-item queries.
 - *PostgreSQL 17 wrapper.* Unavailable here (no Docker daemon).
+
+## Web Inbox identifier contract (2026-12-10)
+
+Approved direction: PostgreSQL identifiers stay exact Python integers inside
+the server and cross the Web Inbox API as decimal strings. Starting point
+`50f65814ebabba5bd13d5a94b16bf6844cde9da8`.
+
+### Reproduction: a rounded ID updated the wrong load
+
+Genuine Chromium, Next.js, FastAPI and disposable PostgreSQL, synthetic
+records. A work item was matched to load `9007199254740995`, beside load
+`9007199254740996`. In JavaScript, `Number("9007199254740995")` is
+`9007199254740996`.
+
+| | Observed at `50f6581` |
+|---|---|
+| Update Load request | `{"load_id":9007199254740996,...}` |
+| Response | 200, `"load_id":9007199254740996` |
+| Load `…996` (neighbour) | warehouse written, 1 communication row |
+| Load `…995` (intended) | unchanged |
+| Work item `matched_load_id` | re-linked to `…996` |
+
+The write succeeds because this branch's base lacks PR #29's ownership
+checks: `update_load_from_inbox_item` updates any `load_id` it receives,
+then re-links the work item to it. **Confirmed: a silent write to the wrong
+record.**
+
+**A second, server-side cause.** Four duplicated `int_or_none` helpers
+convert with `int(float(value_text))`:
+- `services/operations_inbox_service.py`
+- `services/load_matching_service.py`
+- `services/operations_case_service.py`
+- `services/operations_attachment_service.py`
+
+So the server rounded `9007199254740995` to `…996` even when the request
+was exact. The first database run of the new update test showed exactly
+this. A client-only fix would not have prevented the wrong-target write.
+
+### Identifier surface mapped
+
+| Layer | Identifiers |
+|---|---|
+| Response models | `WorkItemSummaryOut.id/matched_load_id/case_id`, `WorkItemDetailOut.id/matched_load_id`, `AttachmentMetaOut.source_work_item_id`, `ConversationMessageOut.id`, `CommandResultOut.work_item_id`, `CreateLoadOut.load_id`, `UpdateLoadOut.load_id` |
+| Request bodies | `UpdateLoadIn.load_id`, `LinkLoadIn.load_id` |
+| Path and query | `/api/v1/work-items/{work_item_id}` and all its sub-routes; `/api/v1/attachments/{ref}/content?work_item_id=` |
+| Generated types | the same fields become `string` in `web/lib/api/generated.ts` (regenerated) |
+| Client | `?id=` URL selection (`page.tsx`), `useInbox.ts` hooks and mutation URLs, query keys (already `String(id)`), `WorkItemDetail.tsx` update/link payloads and inputs, `openAttachment` |
+
+Every response and request model listed is used only by the work-items
+and attachments routers.
+
+### Correction
+
+- **Server boundary** (`api/schemas/identifiers.py`).
+  - `BigIntIdOut` is an exact `int` inside the server, serialized as a
+    decimal string. A float is refused rather than serialized.
+  - `BigIntIdIn` (bodies, path and query) accepts a canonical decimal
+    string (`^-?(0|[1-9][0-9]{0,18})$`), or a JSON integer only within
+    ±(2^53 − 1).
+  - Anything outside signed BIGINT, non-canonical (`"+7"`, `"007"`, `"1e3"`,
+    `" 7"`), a bool, a float, or a JSON integer beyond 2^53 − 1 (possibly
+    already rounded by its sender) fails validation: **422
+    `VALIDATION_ERROR`**, before any query or command.
+  - Errors use `PydanticCustomError`, so the 422 envelope stays
+    JSON-serializable.
+- **Server internals.** The four service `int_or_none` helpers convert
+  exact integers and integer text exactly. Other inputs keep the legacy
+  float path (`"7.0"` → 7, NaN → None).
+- **Client.**
+  - `web/lib/api/identifiers.ts` (`EntityId`, `parseEntityId`) validates
+    the decimal form without numeric conversion. No `Number()`,
+    `parseInt()` or unary `+` touches an Inbox identifier.
+  - Load-ID inputs are `type="text" inputMode="numeric"`. The buttons stay
+    disabled until the value is canonical.
+  - URL path segments are `encodeURIComponent`-encoded.
+
+Authorization, matching, approval, SQL filters, sorting, pagination and
+nullable handling are unchanged.
+
+### Compatibility implications
+
+- **Breaking for JSON consumers of the Web Inbox API.** Identifier fields
+  in the listed responses are now strings (`"42"`, not `42`). The only
+  in-repo consumer, the Next.js client, is updated. Any external script
+  reading these fields must accept strings.
+- **Requests stay compatible for ordinary IDs.** JSON integers up to
+  2^53 − 1 are still accepted for `load_id`. Path and query values were
+  always text. Larger values must be sent as strings.
+- **Unchanged:** the Loads, Dispatch, Drivers, Jobs and Auth APIs still
+  return JSON integer IDs. Realtime `aggregate_id` was already a string.
+
+### Regressions
+
+- `tests/test_api_identifiers.py` (mocked, 47):
+  - parsing accepts and rejects the listed forms, including the limits;
+  - update-load passes the exact int to the command;
+  - invalid body, path and query IDs return 422 with no command call;
+  - responses refuse a float.
+- `test_work_item_bigint_ids.py` (17, real PostgreSQL), in addition to the
+  earlier list/detail/pagination/limits/timestamp cases (now asserting
+  decimal strings):
+  - update-load changes only load `9007199254740995`, not `…996`;
+  - a rounded JSON number, a float, exponent text or 2^63 is refused by
+    update-load and link-load with a whole-table zero-write snapshot;
+  - link-load binds the exact large ID;
+  - out-of-range path IDs are refused before PostgreSQL.
+- `test_work_item_list_nullable_ids.py`: asserts the decimal-string form.
+- `tests/test_service_int_or_none_exact.py` (60): the four service helpers
+  are exact for large integers, integer text and NumPy integers. Legacy
+  inputs are unchanged. Without the fix, 20 fail (the large-integer cases).
+- Live browser (`web-inbox-nullable-live.spec.ts`, 4 tests):
+  - mixed-null navigation;
+  - exact list and detail digits, rendered exactly (including 2^53 + 1);
+  - Update Load sends `"9007199254740995"` and only that load changes;
+  - Link with a typed large ID sends it exactly, and non-canonical input
+    keeps the button disabled.
+- Web unit tests: `entity-id.test.ts` (adjacent IDs stay distinct in
+  query keys); `open-attachment.test.ts` (an exact BIGINT `work_item_id`
+  in the URL).
+
+### Results
+
+| Check | Result |
+|---|---|
+| Update Load in Chromium at `50f6581` | wrong load `…996` written, work item re-linked (above) |
+| New database update test with only the API contract changed | returned `…996` (server `int_or_none`) |
+| BIGINT and nullable-ID files (24) | **24 passed**, three runs |
+| Live browser | **4 passed** |
+| All disposable-PostgreSQL suites on this branch | **211 passed, 3 deselected** |
+| Eleven Inbox CASE suites | **49 passed** |
+| Authentication, session and permission tests | **256 passed, 1 skipped** |
+| Full backend | **1,723 passed, 248 skipped** (includes `test_service_int_or_none_exact.py`, 60) |
+| Web | tsc and eslint clean; vitest **116 passed**; `api:generate` stable |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon (runs used PostgreSQL 16, `en_US.UTF-8`) |
+
+### Remaining application-wide identifier risks (not changed here)
+
+- **Other Web APIs.** Loads, Dispatch and their client code still send JSON
+  integer IDs (`LoadSummaryOut.id`, `LoadCommandResultOut.load_id`,
+  `DocumentUploadOut.document_id`, Loads routes). They are exact up to
+  2^53 − 1 only. Migrating them needs its own compatibility decision.
+- **Realtime `event_id`** ordering in `web/lib/realtime` is numeric.
+- **Server-side float helpers** that remain:
+  - `repositories/load_repo.int_or_none`, `case_repo.int_or_none` and
+    `task_repo._int_or_none`;
+  - `dispatch_workflow_service._int_or_none`;
+  - the case key in `operations_inbox_service` (`int(float(case_id))`).
+  None is on the Web Inbox update or link path; each rounds above 2^53.
+- **Streamlit Inbox** record set (`read_df` float64), as noted above.
+- **Unguarded load target.** `update_load_from_inbox_item` still accepts
+  any `load_id`. PR #29's ownership checks are the authorization
+  safeguard for that; this fix only guarantees the ID is the one the
+  dispatcher saw.
 
 ## Evidence
 
