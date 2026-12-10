@@ -1,5 +1,8 @@
 """WEB-INBOX-01: nullable BIGINT identifiers keep their exact values.
 
+Identifiers cross the Web Inbox API as canonical decimal strings (see
+api/schemas/identifiers.py); _id() checks that form and compares exactly.
+
 Real FastAPI responses against a disposable PostgreSQL database.
 `matched_load_id` and `case_id` are nullable `bigint` columns. On a page
 that mixes NULL and populated values, a pandas `read_sql` frame holds them
@@ -74,17 +77,17 @@ def _case(engine, case_id, tag):
     return case_id
 
 
-def _intake(engine, tag, *, load=None, case=None, received=True, intake_id=None, queue=None):
+def _intake(engine, tag, *, load=None, case=None, received=True, intake_id=None, queue=None, parsed=None):
     columns = "source, source_subject, intake_status, review_status, request_type, matched_load_id, " \
-              "case_id, confidence_score, source_received_at, conversation_key, work_queue"
+              "case_id, confidence_score, source_received_at, conversation_key, work_queue, parsed_data"
     values = "'operations_email', :subject, 'Synced', 'Open', 'Booking Update', :load, :case, 50, " \
-             "case when :received then now() else null end, :tag, :queue"
+             "case when :received then now() else null end, :tag, :queue, cast(:parsed as jsonb)"
     if intake_id is not None:
         columns, values = "id, " + columns, ":id, " + values
     with engine.begin() as conn:
         return conn.execute(text(f"insert into order_intake ({columns}) values ({values}) returning id"), {
             "id": intake_id, "subject": f"{tag} subject", "load": load, "case": case,
-            "received": received, "tag": tag, "queue": queue,
+            "received": received, "tag": tag, "queue": queue, "parsed": json.dumps(parsed or {}),
         }).scalar_one()
 
 
@@ -94,15 +97,30 @@ def _list(client, headers, **params):
     return response
 
 
+ID_FIELDS = ("id", "matched_load_id", "case_id", "work_item_id", "load_id", "source_work_item_id")
+
+
+def _id(value):
+    """Web Inbox contract: a BIGINT identifier is a canonical decimal string
+    (or null). Returns the exact int for comparison."""
+    if value is None:
+        return None
+    assert isinstance(value, str) and re.fullmatch(r"-?(0|[1-9][0-9]*)", value), repr(value)
+    return int(value)
+
+
+def _exact(item):
+    return {key: (_id(value) if key in ID_FIELDS else value) for key, value in item.items()}
+
+
 def _items(response):
-    # json.loads keeps integers exact (arbitrary precision), so any rounding
-    # seen here happened on the server.
-    return {item["id"]: item for item in json.loads(response.text)["items"]}
+    return {_id(item["id"]): _exact(item) for item in json.loads(response.text)["items"]}
 
 
 def _json_has(response, field, value):
-    """The literal digits in the response body - not a parsed float."""
-    return re.search(rf'"{field}":\s*{value}(?=[,}}])', response.text) is not None
+    """The literal decimal string in the response body (or a bare null)."""
+    literal = "null" if value == "null" else f'"{value}"'
+    return re.search(rf'"{field}":\s*{literal}(?=[,}}])', response.text) is not None
 
 
 def test_mixed_matched_load_ids_keep_exact_bigint_values(api):
@@ -155,8 +173,8 @@ def test_signed_bigint_limits_round_trip(api):
     for intake, value in ((top, BIGINT_MAX), (bottom, BIGINT_MIN)):
         detail = client.get(f"/api/v1/work-items/{intake}", headers=headers)
         assert detail.status_code == 200, detail.text
-        assert json.loads(detail.text)["id"] == value
-        assert json.loads(detail.text)["matched_load_id"] == value
+        assert _exact(json.loads(detail.text))["id"] == value
+        assert _exact(json.loads(detail.text))["matched_load_id"] == value
 
 
 def test_pagination_filters_and_sort_keep_exact_values(api):
@@ -197,7 +215,7 @@ def test_pagination_filters_and_sort_keep_exact_values(api):
         for page in (1, 2):
             body = json.loads(_list(client, headers, search=tag, sort_by="id", sort_direction=direction,
                                     page=page, page_size=10).text)
-            ordered += [item["id"] for item in body["items"]]
+            ordered += [_id(item["id"]) for item in body["items"]]
         assert ordered == sorted(expected, reverse=direction == "desc")
 
 
@@ -211,9 +229,11 @@ def test_detail_and_list_agree_on_bigint_load_ids(api):
     for intake in (a, b, null):
         detail = client.get(f"/api/v1/work-items/{intake}", headers=headers)
         assert detail.status_code == 200, detail.text
-        body = json.loads(detail.text)
+        body = _exact(json.loads(detail.text))
+        assert body["id"] == intake
         assert body["matched_load_id"] == listed[intake]["matched_load_id"]
-    assert json.loads(client.get(f"/api/v1/work-items/{b}", headers=headers).text)["matched_load_id"] == TWO_53_PLUS_1
+    raw = json.loads(client.get(f"/api/v1/work-items/{b}", headers=headers).text)
+    assert raw["matched_load_id"] == str(TWO_53_PLUS_1)
 
 
 def test_nullable_timestamps_beside_bigint_ids(api):
@@ -227,7 +247,7 @@ def test_nullable_timestamps_beside_bigint_ids(api):
     assert items[stamped]["matched_load_id"] == TWO_53_PLUS_1 and items[stamped]["case_id"] == TWO_53_PLUS_1
     conversation = client.get(f"/api/v1/work-items/{stamped}/conversation", headers=headers)
     assert conversation.status_code == 200, conversation.text
-    stamps = {m["id"]: m["source_received_at"] for m in json.loads(conversation.text)["messages"]}
+    stamps = {_id(m["id"]): m["source_received_at"] for m in json.loads(conversation.text)["messages"]}
     assert stamps[missing] is None and stamps[stamped] is not None
 
 
@@ -244,4 +264,80 @@ def test_ordinary_ids_are_unchanged(api):
     assert items[matched]["matched_load_id"] == load and isinstance(items[matched]["matched_load_id"], int)
     assert items[null]["matched_load_id"] is None
     assert _json_has(response, "matched_load_id", load)
-    assert not re.search(r'"matched_load_id":\s*\d+\.\d', response.text)  # never a float literal
+    # Never a JSON number (integer or float) for an identifier.
+    assert not re.search(r'"(id|matched_load_id|case_id)":\s*-?\d', response.text)
+
+
+# --- Mutations: the exact identifier, and only that record -------------
+
+TARGET = TWO_53 + 3      # Number("9007199254740995") === 9007199254740996 in JavaScript
+NEIGHBOUR = TWO_53 + 4
+
+
+def _load_state(engine, *loads):
+    with engine.connect() as conn:
+        return {load: conn.execute(text(
+            "select warehouse, (select count(*) from load_communications c where c.load_id = l.id) "
+            "from loads l where l.id = :i"), {"i": load}).one()._tuple() for load in loads}
+
+
+def _snapshot(engine):
+    with engine.connect() as conn:
+        return tuple(conn.execute(text(sql)).all() for sql in (
+            "select id, warehouse, updated_at from loads order by id",
+            "select id, load_id from load_communications order by id",
+            "select id, matched_load_id, review_status from order_intake order by id",
+        ))
+
+
+def test_update_load_changes_only_the_exact_large_target(api):
+    engine, client, headers = api
+    tag = f"BI-U-{uuid4().hex[:6]}"
+    _load(engine, TARGET), _load(engine, NEIGHBOUR)
+    intake = _intake(engine, tag, load=TARGET, parsed={"Warehouse": f"{tag}-WH"})
+
+    response = client.post(f"/api/v1/work-items/{intake}/update-load", headers=headers,
+                           json={"load_id": str(TARGET), "approved_fields": {"Warehouse": f"{tag}-WH"}})
+    assert response.status_code == 200, response.text
+    assert _id(json.loads(response.text)["load_id"]) == TARGET
+    assert _load_state(engine, TARGET, NEIGHBOUR) == {TARGET: (f"{tag}-WH", 1), NEIGHBOUR: (None, 0)}
+    detail = _exact(json.loads(client.get(f"/api/v1/work-items/{intake}", headers=headers).text))
+    assert detail["matched_load_id"] == TARGET
+
+
+@pytest.mark.parametrize("load_id", [NEIGHBOUR, float(TARGET), "9.007199254740995e15", str(2**63)])
+def test_rounded_or_invalid_load_id_is_refused_with_zero_writes(api, load_id):
+    """A JSON number this large may already be rounded (the browser sent
+    9007199254740996 for 9007199254740995): refuse it rather than write."""
+    engine, client, headers = api
+    tag = f"BI-R-{uuid4().hex[:6]}"
+    _load(engine, TARGET), _load(engine, NEIGHBOUR)
+    intake = _intake(engine, tag, load=TARGET, parsed={"Warehouse": f"{tag}-WH"})
+    before = _snapshot(engine)
+    for path, body in (("update-load", {"load_id": load_id, "approved_fields": {"Warehouse": "X"}}),
+                       ("link-load", {"load_id": load_id})):
+        response = client.post(f"/api/v1/work-items/{intake}/{path}", headers=headers, json=body)
+        assert response.status_code == 422, (path, response.text)
+        assert json.loads(response.text)["error"]["code"] == "VALIDATION_ERROR"
+    assert _snapshot(engine) == before
+
+
+def test_link_load_binds_the_exact_large_id(api):
+    engine, client, headers = api
+    tag = f"BI-K-{uuid4().hex[:6]}"
+    _load(engine, TARGET), _load(engine, NEIGHBOUR)
+    intake = _intake(engine, tag)
+    response = client.post(f"/api/v1/work-items/{intake}/link-load", headers=headers, json={"load_id": str(TARGET)})
+    assert response.status_code == 200, response.text
+    assert _id(json.loads(response.text)["work_item_id"]) == intake
+    with engine.connect() as conn:
+        assert conn.execute(text("select matched_load_id from order_intake where id = :i"),
+                            {"i": intake}).scalar_one() == TARGET
+
+
+@pytest.mark.parametrize("raw", [str(2**63), "-9223372036854775809", "abc", "1.5"])
+def test_out_of_range_path_ids_are_refused_before_postgresql(api, raw):
+    engine, client, headers = api
+    for path in (f"/api/v1/work-items/{raw}", f"/api/v1/work-items/{raw}/conversation"):
+        response = client.get(path, headers=headers)
+        assert response.status_code == 422, (path, response.text)

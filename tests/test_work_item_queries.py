@@ -237,10 +237,10 @@ def test_queue_page_mixed_rows_serialize_through_the_api_schema(monkeypatch):
     page = WorkItemPageOut.from_domain(wiq.get_work_item_queue_page())
     body = page.model_dump(mode="json")
     assert [(i["matched_load_id"], i["case_id"]) for i in body["items"]] == [
-        (9007199254740993, None), (None, 9007199254740992), (7, 3),
+        ("9007199254740993", None), (None, "9007199254740992"), ("7", "3"),
     ]
     assert body["items"][1]["source_received_at"] is None
-    assert '"matched_load_id":9007199254740993' in page.model_dump_json()
+    assert '"matched_load_id":"9007199254740993"' in page.model_dump_json()
 
 
 @pytest.mark.parametrize("value", [9007199254740992.0, float("nan"), 7.0, True])

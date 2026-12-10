@@ -5,6 +5,7 @@ import { useState } from "react";
 
 import { ConnectionIndicator } from "@/components/ConnectionIndicator";
 import { WorkItemDetail } from "@/components/inbox/WorkItemDetail";
+import { type EntityId, parseEntityId } from "@/lib/api/identifiers";
 import { useInboxCounts, useInboxList } from "@/lib/api/useInbox";
 import { useRealtimeChannels } from "@/lib/realtime/useRealtimeChannels";
 
@@ -43,7 +44,8 @@ function formatReceived(value: string | null | undefined): string {
 export default function InboxPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const selectedId = searchParams.get("id") ? Number(searchParams.get("id")) : null;
+  // Exact decimal string - never Number(): BIGINT ids exceed 2^53.
+  const selectedId = parseEntityId(searchParams.get("id"));
   const queue = searchParams.get("queue");
 
   const [search, setSearch] = useState(searchParams.get("search") ?? "");
@@ -54,9 +56,9 @@ export default function InboxPage() {
   const { data, isLoading, isError, error, isFetching } = useInboxList(filters);
   const { data: counts } = useInboxCounts({ search: search || undefined });
 
-  function selectWorkItem(id: number) {
+  function selectWorkItem(id: EntityId) {
     const params = new URLSearchParams(searchParams.toString());
-    params.set("id", String(id));
+    params.set("id", id);
     router.push(`/app/inbox?${params.toString()}`);
   }
 

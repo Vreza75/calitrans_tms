@@ -71,8 +71,20 @@ def _list(client, headers, **params):
     return client.get("/api/v1/work-items", params={"page_size": 25, **params}, headers=headers)
 
 
+def _id(value):
+    """Web Inbox contract: BIGINT ids are canonical decimal strings (or null)."""
+    if value is None:
+        return None
+    assert isinstance(value, str) and value.lstrip("-").isdigit(), repr(value)
+    return int(value)
+
+
+def _exact(item):
+    return {k: (_id(v) if k in ("id", "matched_load_id", "case_id") else v) for k, v in item.items()}
+
+
 def _by_id(body):
-    return {item["id"]: item for item in body["items"]}
+    return {_id(item["id"]): _exact(item) for item in body["items"]}
 
 
 def test_matched_only_page(api):
@@ -160,7 +172,7 @@ def test_detail_and_conversation_with_null_received_at(api):
     assert detail.json()["source_received_at"] is None and detail.json()["matched_load_id"] is None
     conversation = client.get(f"/api/v1/work-items/{received[0]}/conversation", headers=headers)
     assert conversation.status_code == 200, conversation.text
-    stamps = {m["id"]: m["source_received_at"] for m in conversation.json()["messages"]}
+    stamps = {_id(m["id"]): m["source_received_at"] for m in conversation.json()["messages"]}
     assert stamps[missing[0]] is None and stamps[received[0]] is not None
 
 

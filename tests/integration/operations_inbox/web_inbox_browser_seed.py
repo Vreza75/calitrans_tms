@@ -79,6 +79,66 @@ def bigint(engine) -> dict:
     return {"tag": tag, "rows": rows}
 
 
+def bigint_update(engine) -> dict:
+    """A work item matched to load 2**53 + 3 beside load 2**53 + 4, the value
+    a JavaScript number rounds 2**53 + 3 to. (2**53 and 2**53 + 1 are taken
+    by the bigint() rows.) Both loads start with no warehouse; the work item
+    proposes one. IDs are printed as strings."""
+    tag = f"WEBMUT-{uuid4().hex[:8].upper()}"
+    target, neighbour = 2**53 + 3, 2**53 + 4
+    with engine.begin() as conn:
+        for load_id, suffix in ((target, "A"), (neighbour, "B")):
+            conn.execute(text("insert into loads (id, booking_number, customer, status) "
+                              "values (:i, :b, 'Synthetic', 'New')"), {"i": load_id, "b": f"{tag}-{suffix}"})
+        intake = conn.execute(text("""
+            insert into order_intake (source, source_subject, intake_status, review_status, request_type,
+                                      work_queue, matched_load_id, parsed_data, source_received_at,
+                                      conversation_key)
+            values ('operations_email', :subject, 'Synced', 'Open', 'Booking Update', 'Existing Load Updates',
+                    :load, cast(:parsed as jsonb), now(), :tag)
+            returning id
+        """), {"subject": f"{tag} update", "load": target, "tag": tag,
+               "parsed": json.dumps({"Warehouse": f"{tag}-WH"})}).scalar_one()
+    return {"tag": tag, "intake": str(intake), "target": str(target), "neighbour": str(neighbour),
+            "warehouse": f"{tag}-WH"}
+
+
+def bigint_link(engine) -> dict:
+    """An unmatched work item plus load 2**53 + 7 and the load a JavaScript
+    number rounds it to (float64 rounding, same as Python's float()). IDs are
+    printed as strings."""
+    tag = f"WEBLINK-{uuid4().hex[:8].upper()}"
+    target = 2**53 + 7
+    neighbour = int(float(target))
+    assert neighbour != target
+    with engine.begin() as conn:
+        for load_id, suffix in ((target, "A"), (neighbour, "B")):
+            conn.execute(text("insert into loads (id, booking_number, customer, status) "
+                              "values (:i, :b, 'Synthetic', 'New')"), {"i": load_id, "b": f"{tag}-{suffix}"})
+        intake = conn.execute(text("""
+            insert into order_intake (source, source_subject, intake_status, review_status, request_type,
+                                      work_queue, source_received_at, conversation_key)
+            values ('operations_email', :subject, 'Synced', 'Open', 'New Booking', 'New Orders', now(), :tag)
+            returning id
+        """), {"subject": f"{tag} link", "tag": tag}).scalar_one()
+    return {"tag": tag, "intake": str(intake), "target": str(target), "neighbour": str(neighbour)}
+
+
+def state(engine, intake: str, *loads: str) -> dict:
+    """What each load received, read straight from PostgreSQL."""
+    with engine.connect() as conn:
+        matched = conn.execute(text("select matched_load_id from order_intake where id = :i"),
+                               {"i": int(intake)}).scalar_one()
+        out = {}
+        for load in loads:
+            warehouse = conn.execute(text("select warehouse from loads where id = :i"),
+                                     {"i": int(load)}).scalar_one()
+            communications = conn.execute(text("select count(*) from load_communications where load_id = :i"),
+                                          {"i": int(load)}).scalar_one()
+            out[load] = {"warehouse": warehouse, "communications": int(communications)}
+    return {"intake_matched_load_id": None if matched is None else str(matched), "loads": out}
+
+
 def main(argv: list[str]) -> None:
     url = require_scratch_database_url()
     command, *args = argv
@@ -97,6 +157,12 @@ def main(argv: list[str]) -> None:
             out = mixed(engine, int(args[0]))
         elif command == "bigint":
             out = bigint(engine)
+        elif command == "bigint_update":
+            out = bigint_update(engine)
+        elif command == "bigint_link":
+            out = bigint_link(engine)
+        elif command == "state":
+            out = state(engine, *args)
         else:
             raise SystemExit(f"unknown command {command}")
     print(json.dumps(out))
