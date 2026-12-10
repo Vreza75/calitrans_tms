@@ -2,6 +2,36 @@
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Raw customer-label evidence (2026-12-10).** Investigated from `8f8cc42`
+through real email ingestion. Demonstrated: ingestion and extraction turn
+U+00A0, U+2007 and U+202F into a space, but PostgreSQL keeps them distinct.
+An email labelled with customer A (`Harbor<NBSP>Logistics`) therefore updated
+customer B's load (`Harbor Logistics`, 200), created loads owned by B, and
+merged contradictory A/B labels.
+
+- Ingestion stores each customer label's raw spelling in
+  `parsed_data._customer_raw_evidence`. `raw_text` stays the normalized
+  classification text, and the parser is unchanged.
+- `resolve_label_identity` resolves labels in PostgreSQL, raw spelling
+  first. The normalized spelling is a fallback only when the raw one names
+  no record. Authority carries the master `customer_id`.
+- A customer-master lookup outage fails closed (`lookup_unavailable`).
+- The permanent customer-identity invariants are in
+  [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md), *PR #29: raw customer-label evidence*.
+
+Evidence:
+- First attempt at `8f8cc42`: 8 failed.
+- After the fix: 19 of 19, three runs.
+- Disposable PostgreSQL 16, en_US.UTF-8: 301 passed, twice (CASE suites 49).
+- Authentication tests: 256 passed.
+- Browser: 5 passed.
+- Backend: 1,620 passed, 352 skipped.
+
+Still open: the PostgreSQL 17 wrapper (no Docker daemon here) and the Web
+confirmation UI (EI-1A-WEB-01). Confirmations recorded before this change
+read as stale, because the fingerprint now includes the label spellings
+(QA data only).
+
 **Load customer-ownership remediation (2026-12-09).** Review at `299f6db`
 returned HOLD on one P2: confirming the NBSP customer authorized updating the
 regular-space customer's load. The Python scoping key treated U+00A0 as

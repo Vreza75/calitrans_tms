@@ -698,12 +698,11 @@ identity in PostgreSQL.
 - **Unchanged:** child approval, canonical-name persistence, confirmations,
   matching, authorization and lifecycle.
 
-**Documented behaviour.** The canonical email-body extractor deliberately
-maps U+00A0 to a space (`services/operations_field_service.py`; HTML
-`&nbsp;`). A customer label typed with NBSP in an email body therefore
-denotes the regular-space name and is checked as that identity. Document
-candidates keep their raw value. This is pre-existing parser behaviour and
-was not changed here.
+**Documented behaviour (superseded 2026-12-10).** This round recorded that
+the email-body extractor maps U+00A0 to a space, so an email NBSP label
+"denotes the regular-space name". That was unsafe: when both spellings are
+distinct customer-master records, the label named customer A but authorized
+customer B. See *PR #29: raw customer-label evidence (2026-12-10)* below.
 
 **Regressions** (`test_ei1a_customer_ownership.py`, 23, real FastAPI and
 commands, whole-table zero-write snapshots):
@@ -739,6 +738,145 @@ commands, whole-table zero-write snapshots):
   the two ownership repository reads.
 - **Canonical PostgreSQL 17 wrapper:** exit 1 (Docker Hub is blocked by the
   network allowlist).
+
+## PR #29: raw customer-label evidence (2026-12-10)
+
+Investigation from `8f8cc42ec9848804e80156498a73a678bdd28406` of the
+email-body NBSP normalization recorded above, through the real path: an
+RFC 822 message decoded by the harness, `sync_operations_email_engine`,
+extraction, classification, then the FastAPI commands.
+
+**Normalization points.** Three layers change customer-label characters
+before any identity decision:
+- `email_parser._normalize_text` maps U+00A0 to a space, and dashes to `-`,
+  so `order_intake.raw_text` is stored already normalized.
+- `operations_field_service._clean` maps U+00A0 to a space and collapses
+  Python `\s`, which includes U+2007 (FIGURE SPACE) and U+202F (NARROW NBSP).
+- PostgreSQL `[[:space:]]` (glibc `en_US.UTF-8`) collapses U+2003 (EM SPACE)
+  but **not** U+00A0, U+2007 or U+202F.
+
+So `Harbor Logistics`, `Harbor Logistics` and
+`Harbor Logistics` are distinct customer-master identities, but an email
+label in any of them reached the authority decision as `Harbor Logistics`.
+
+**Reproduction** (disposable PostgreSQL 16, `en_US.UTF-8`; the new tests run
+against an unmodified `8f8cc42` worktree; 8 failed, 10 passed):
+- *Cross-customer update:* customers A (`Harbor<NBSP|U+2007|U+202F>Logistics`)
+  and B (`Harbor Logistics`). An email labelled `Customer: <A>` updated B's
+  load: **200**, warehouse written. Reproduced for all three characters.
+- *Wrong owner on create:* creating from an A-labelled email persisted
+  `loads.customer = 'Harbor Logistics'` (B) for all three characters.
+- *Contradictory labels merged:* `Customer: <A>` plus `Customer: <B>` in one
+  email was not treated as conflicting.
+- *Child approval:* approving A-labelled child movements against B's draft
+  did not raise.
+
+Normalization could therefore authorize, and persist, a different
+customer-master identity. **The defect is demonstrated.**
+
+**Fix.** Raw evidence is kept alongside the normalized text, and identity is
+decided from it. The parser and the classification text are unchanged.
+- **Raw evidence preserved.** `email_parser.latest_message_raw_text` returns
+  the latest message with only structural normalization (ZWSP removal and
+  `<br>` to newline). It is line-aligned with the normalized text, and
+  returns `None` when alignment fails.
+  - `load_matching_service.raw_customer_label_evidence` runs the unchanged
+    extractor on that text.
+  - `FieldCandidate.raw_value` keeps the pre-`_clean` spelling beside the
+    normalized `value`.
+  - Ingestion stores the result as `parsed_data._customer_raw_evidence`,
+    unless segmentation collapsed. `raw_text` stays the normalized
+    classification text.
+- **Labels carry both spellings.** `CustomerEvidence.verified_labels` holds
+  (raw, normalized) pairs. Raw pairs replace normalized ones only when the
+  normalized pool also has verified names, so routing is unchanged.
+- **Authoritative resolution.** `resolve_label_identity` (in
+  `application/work_items/email_matching.py`) resolves each label in
+  PostgreSQL:
+  - The raw spelling is tried first. The normalized spelling is tried only
+    when the raw spelling names no master record.
+  - A resolved label becomes the stable `customer_id` and its canonical name.
+  - An unmastered label is identified by the SQL identity key.
+  - Two identities give `conflicting`; an ambiguous match gives `ambiguous`.
+  - A lookup failure gives `unavailable`.
+- **Consumers.** Every authority path uses that result:
+  - `resolve_customer_authority` carries `customer_id`, so ownership and
+    `authority_matches` compare by master ID.
+  - `labels_conflict` and `confirm_work_item_customer`: a confirmation must
+    be the label's own master record, otherwise `customer_evidence_mismatch`.
+  - Child movement approval also refuses on `customer_ambiguous` and
+    `lookup_unavailable`.
+- **Outage fails closed.** A customer-master lookup failure returns
+  `lookup_unavailable` (409, zero writes) before any further query. Before
+  this fix it would have escaped as a 500.
+- **Fingerprint.** `evidence_fingerprint` now includes the label pairs.
+  Confirmations recorded before this change read as stale and must be made
+  again. This applies to QA data only; nothing is deployed.
+
+**Permanent customer-identity invariants.**
+1. **The customer-master ID is the identity.** Every authorization,
+   ownership, confirmation and persistence decision compares
+   `customers.id`, resolved in PostgreSQL. Names are compared only through
+   the single SQL identity key (NFC, `[[:space:]]+` collapse, `btrim`,
+   ASCII-only upper).
+2. **Raw evidence decides; normalized text classifies.** Normalized text
+   (`raw_text`, `FieldCandidate.value`, the Python `customer_identity_key`)
+   may drive classification, routing and pre-filtering only. It must never
+   be the sole input to an identity decision when the raw spelling exists.
+3. **Normalization may only fall back, never move.** A normalized spelling
+   is consulted only when the raw spelling names no master record. It can
+   never replace a raw spelling that resolves.
+4. **Distinct IDs never become interchangeable.** No transformation may
+   cause two records with different `customers.id` to satisfy one
+   authorization. Any new normalization layer needs a regression test with
+   both spellings mastered as distinct records.
+5. **Contradiction and ambiguity block.** Labels resolving to two
+   identities are `conflicting_customer`. A spelling matching two master
+   records is `customer_ambiguous`. Neither routes or writes.
+6. **Outages fail closed.** A failed customer-master or load lookup is
+   `lookup_unavailable`, never "no record".
+7. **The Python key is a superset only.** `customer_identity_key` may
+   merge identities PostgreSQL keeps distinct (it may add false rejections,
+   never permissions). It must not be used to authorize.
+
+**Regressions** (`test_ei1a_raw_customer_evidence.py`, 19 tests, real email
+ingestion through `sync_operations_email_engine` and the FastAPI commands,
+whole-table zero-write snapshots):
+- *Unicode whitespace:* NBSP, FIGURE SPACE and NARROW NBSP. For each, an
+  A label cannot update B's load, A's own load updates, and creation
+  persists A.
+- *Typographic NBSP:* still matches when only the regular-space record
+  exists. EM SPACE is one identity (PostgreSQL collapses it).
+- *Case and accents:* ASCII case matches; a non-ASCII case difference
+  (`Ölwerk`/`ölwerk`) is distinct; NFD equals NFC; an unaccented look-alike
+  is distinct.
+- *Compatibility characters:* a ligature is distinct (no NFKC).
+- *Contradictory labels:* NBSP and space conflict when both are mastered,
+  and agree when only one record exists.
+- *Child approval:* uses the raw-label identity.
+- *Outage:* a customer-master lookup outage blocks update and create with
+  `lookup_unavailable`.
+
+The ingestion helper asserts that each label's raw spelling is stored in
+`_customer_raw_evidence`. Fixture subjects use a letters-only token,
+because a mixed hex token can be extracted as a reference number. That
+existing behaviour made early runs intermittently `conflicting_identifiers`.
+
+**Results.**
+- **First attempt at `8f8cc42` (new tests):** 8 failed, as above.
+- **After the fix:** 19 of 19, three consecutive runs (18 of 18 six times
+  before the outage test was added).
+- **Disposable PostgreSQL 16, `en_US.UTF-8`:** **301 passed, 3 deselected**,
+  twice. All eleven CASE suites: **49 passed**.
+- **Customer-identity family** (raw evidence, ownership, identity, child
+  confirmation, authorization, remediation): **108 passed**.
+- **Authentication, session and permission tests:** **256 passed, 27
+  skipped**.
+- **Live browser:** **5 passed**.
+- **Backend:** **1,620 passed, 352 skipped**. One mocked unit test now also
+  stubs `get_customer`.
+- **Canonical PostgreSQL 17 wrapper:** exit 1 (no Docker daemon; Docker Hub
+  is blocked by the network allowlist).
 
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 

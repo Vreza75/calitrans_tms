@@ -454,3 +454,10 @@ customer master in PostgreSQL and compare master IDs. Child approval already
 compared confirmed customers by ID and is unchanged. See "PR #29 review: load
 customer-ownership identity" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
 
+**Raw customer labels (2026-12-10).** Email customer labels are resolved to
+a customer-master ID in PostgreSQL from their raw spelling, stored at
+ingestion, not from normalized text. Child approval therefore compares the
+draft customer with the label's own master record. It also refuses on
+`customer_ambiguous` and `lookup_unavailable`. See "PR #29: raw
+customer-label evidence" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
