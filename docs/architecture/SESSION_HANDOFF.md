@@ -14,6 +14,28 @@ null and populated `matched_load_id`/`case_id` (`int(NaN)`) or received times
 - **Still outstanding:** the PostgreSQL 17 wrapper.
 - **Separate from PR #29.**
 
+**BIGINT precision (2026-12-10).** Review at `024b512` returned HOLD on one
+P2. On a mixed page, `pandas.read_sql` held the nullable BIGINT columns as
+float64, so `9007199254740993` was returned as `9007199254740992`.
+
+- The two Web list queries now return exact SQLAlchemy rows
+  (`db_client.read_records`).
+- Identifier builders accept only integers or `None`, and refuse floats.
+- The JSON integer contract is unchanged.
+
+Evidence:
+- First attempt at `024b512`: 6 failed.
+- After the fix: disposable PostgreSQL 16, 201 passed (CASE suites 49).
+- Browser: 2 passed.
+- Backend: 1,616 passed, 238 skipped.
+- Web: vitest 96 passed.
+
+Still open:
+- the PostgreSQL 17 wrapper;
+- JavaScript number precision in the Web client (needs a separate
+  identifier-contract decision);
+- the same float64 pattern in the Streamlit Inbox record set.
+
 See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-PREREQ-01
