@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numbers
 import re
 from typing import Any
 
@@ -75,6 +76,9 @@ AI_LOAD_CONTEXT_LABELS = {
 
 
 
+_INTEGER_TEXT = re.compile(r"[+-]?[0-9]+")
+
+
 def int_or_none(value: Any) -> int | None:
     if value is None:
         return None
@@ -85,9 +89,19 @@ def int_or_none(value: Any) -> int | None:
     except Exception:
         pass
 
+    # Identifiers are PostgreSQL BIGINT: an exact integer or integer text is
+    # converted exactly - never through float, which rounds above 2**53
+    # (9007199254740995 would become load 9007199254740996). Other inputs
+    # keep the legacy float path ("7.0" -> 7).
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return int(value)
+
     value_text = safe_str(value)
     if not value_text:
         return None
+
+    if _INTEGER_TEXT.fullmatch(value_text):
+        return int(value_text)
 
     try:
         return int(float(value_text))
