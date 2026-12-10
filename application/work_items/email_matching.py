@@ -56,6 +56,7 @@ def evidence_fingerprint(row, evidence: CustomerEvidence) -> str:
         "raw_text": row["raw_text"] or "",
         "status": evidence.status,
         "claims": list(evidence.claims),
+        "labels": [list(label) for label in evidence.verified_labels],
     }, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -92,14 +93,69 @@ def authority_matches(conn, authority: CustomerAuthority, name: Any) -> bool:
     return customer_confirmation_repo.same_customer_identity(conn, authority.customer, safe_str(name))
 
 
-def labels_conflict(conn, evidence: CustomerEvidence) -> bool:
-    """Contradictory explicit customer labels, decided in PostgreSQL. The
-    Python evidence key can merge labels that are distinct identities in the
-    database (e.g. NBSP vs space), so the mutation boundary re-decides."""
+@dataclass(frozen=True)
+class LabelIdentity:
+    """The single customer identity named by an email's explicit labels.
+
+    status: "none" (no verified label), "resolved" (customer_id and its
+    canonical name), "unmastered" (a label naming no customer-master record;
+    name is the normalized spelling), "conflicting", "ambiguous" or
+    "unavailable" (the customer-master lookup failed; callers fail closed).
+    """
+    status: str
+    customer_id: int | None = None
+    name: str | None = None
+
+
+def resolve_label_identity(conn, evidence: CustomerEvidence) -> LabelIdentity:
+    """Resolve verified customer labels to customer-master identity in
+    PostgreSQL, preferring the email's raw spelling.
+
+    For each label: the raw spelling (original characters, captured at
+    ingestion) decides when it names a master record; the normalized
+    spelling is used only when the raw spelling names none, so normalization
+    can never move a label onto a different master record. A label naming no
+    record is identified by the PostgreSQL identity key of its normalized
+    spelling. Two or more distinct identities conflict; any ambiguous match
+    is rejected.
+    """
     if evidence.status == "conflicting":
-        return True
-    return (evidence.status == "verified"
-            and customer_confirmation_repo.distinct_identity_count(conn, evidence.verified_raw_names) > 1)
+        return LabelIdentity("conflicting")
+    if evidence.status != "verified" or not evidence.verified_labels:
+        return LabelIdentity("none")
+    try:
+        return _resolve_labels(conn, evidence.verified_labels)
+    except Exception:
+        # Same fail-closed rule as the exact-identifier lookup: an outage is
+        # never read as "no master record".
+        return LabelIdentity("unavailable")
+
+
+def _resolve_labels(conn, labels) -> LabelIdentity:
+    identities: dict[tuple, LabelIdentity] = {}
+    for raw, normalized in labels:
+        status, customer_id = customer_confirmation_repo.resolve_customer_id(conn, raw)
+        if status == "unresolved" and normalized and normalized != raw:
+            status, customer_id = customer_confirmation_repo.resolve_customer_id(conn, normalized)
+        if status == "ambiguous":
+            return LabelIdentity("ambiguous")
+        if status == "resolved":
+            record = customer_confirmation_repo.get_customer(conn, customer_id)
+            identities.setdefault(("id", customer_id),
+                                  LabelIdentity("resolved", customer_id, record["company_name"]))
+        else:
+            key = customer_confirmation_repo.identity_key(conn, normalized or raw)
+            identities.setdefault(("key", key), LabelIdentity("unmastered", None, normalized or raw))
+    if len(identities) > 1:
+        return LabelIdentity("conflicting")
+    return next(iter(identities.values()))
+
+
+def labels_conflict(conn, evidence: CustomerEvidence) -> bool:
+    """Contradictory explicit customer labels, decided by customer-master
+    identity in PostgreSQL (the Python evidence key can merge distinct
+    identities, e.g. NBSP vs space)."""
+    return resolve_label_identity(conn, evidence).status == "conflicting"
 
 
 def require_load_ownership(conn, authority: CustomerAuthority, load_id: int) -> None:
@@ -145,10 +201,17 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
     evidence = email_customer_evidence(
         dict(row["parsed_data"] or {}), row["source_subject"] or "", row["raw_text"] or "",
     )
-    if labels_conflict(conn, evidence):
+    label = resolve_label_identity(conn, evidence)
+    if label.status == "conflicting":
         return CustomerAuthority(None, "conflicting_customer", evidence)
-    if evidence.status == "verified":
-        return CustomerAuthority(evidence.verified_name, "verified_label", evidence)
+    if label.status == "ambiguous":
+        return CustomerAuthority(None, "customer_ambiguous", evidence)
+    if label.status == "unavailable":
+        return CustomerAuthority(None, "lookup_unavailable", evidence)
+    if label.status == "resolved":
+        return CustomerAuthority(label.name, "verified_label", evidence, label.customer_id)
+    if label.status == "unmastered":
+        return CustomerAuthority(label.name, "verified_label", evidence)
     confirmation = customer_confirmation_repo.latest_confirmation(conn, int(row["id"]))
     if confirmation is None or not _confirmation_role_authorized(confirmation.get("role")):
         # Only confirm_work_item_customer writes these rows, and it requires
@@ -200,6 +263,8 @@ def require_email_load_match(
 
     authority = resolve_customer_authority(conn, row)
     authorizing, basis = authority.customer, authority.basis
+    if basis == "lookup_unavailable":
+        raise ConflictError(review_reason(basis))
     result = resolve_load_match(tokens, parsed, subject, body, conn=conn, confirmed_customer=authorizing)
 
     if result.outcome in _IDENTITY_BLOCKERS:

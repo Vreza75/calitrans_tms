@@ -139,9 +139,17 @@ class FieldCandidate:
     valid: bool = False
     validation_status: str = "unvalidated"
     rejection_reason: str = ""
+    # The captured text before _clean (edge-trimmed only). Customer identity
+    # must be decided on what the email actually says: _clean maps U+00A0 to
+    # a space and collapses every Unicode whitespace, which can merge two
+    # distinct customer-master names. Omitted from to_dict when identical.
+    raw_value: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if not data.get("raw_value") or data["raw_value"] == data.get("value"):
+            data.pop("raw_value", None)
+        return data
 
 
 def _clean(value: Any) -> str:
@@ -164,6 +172,7 @@ def _candidate(
     start: int,
     end: int,
 ) -> FieldCandidate:
+    raw_value = value.strip(" \t\r\n:;,-") if isinstance(value, str) else ""
     value = _clean(value) if not isinstance(value, list) else value
     valid, reason = validate_field_value(
         field,
@@ -182,6 +191,7 @@ def _candidate(
         valid=valid,
         validation_status="valid" if valid else "rejected",
         rejection_reason=reason,
+        raw_value=raw_value,
     )
 
 

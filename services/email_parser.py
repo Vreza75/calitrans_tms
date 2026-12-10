@@ -140,6 +140,32 @@ def _normalize_text(text: str) -> str:
     return normalized
 
 
+def _normalize_structure_only(text: str) -> str:
+    """_normalize_text without its 1:1 character maps (U+00A0 -> space,
+    en/em dash -> "-"): the same line structure, the original characters.
+    Keep in step with _normalize_text."""
+    normalized = str(text or "").replace("\u200b", "")
+    normalized = re.sub(r"<br\s*/?>", "\n", normalized, flags=re.I)
+    return normalized
+
+
+def latest_message_raw_text(body: str | None) -> str | None:
+    """The latest message (as extract_latest_email_body(..., include_signature
+    =False) selects it) with the email's original characters preserved, or
+    None when it cannot be aligned. Used only to keep raw customer evidence;
+    classification keeps using the normalized text."""
+    normalized_lines = _normalize_text(body or "").splitlines()
+    raw_lines = _normalize_structure_only(body or "").splitlines()
+    latest = extract_latest_email_body(body, include_signature=False)
+    if not latest or len(raw_lines) != len(normalized_lines):
+        return None
+    target = [line.strip() for line in latest.splitlines()]
+    for start in range(len(normalized_lines) - len(target) + 1):
+        if [line.strip() for line in normalized_lines[start:start + len(target)]] == target:
+            return "\n".join(raw_lines[start:start + len(target)])
+    return None
+
+
 def _drop_security_banners(text: str) -> str:
     lines = []
     for line in str(text or "").splitlines():

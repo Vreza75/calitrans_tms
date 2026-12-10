@@ -87,6 +87,11 @@ def same_customer_identity(conn, first: str, second: str) -> bool:
     ), {"a": first or "", "b": second or ""}).scalar_one()
 
 
+def identity_key(conn, name: str) -> str:
+    """The PostgreSQL customer identity key of a name (single rule)."""
+    return conn.execute(text(f"select {_identity_key_sql('cast(:n as text)')}"), {"n": name or ""}).scalar_one()
+
+
 def distinct_identity_count(conn, names) -> int:
     """How many distinct customer identities a set of names denotes, decided
     by the PostgreSQL identity key."""

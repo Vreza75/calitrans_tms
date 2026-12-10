@@ -4374,6 +4374,19 @@ def _prepare_operations_email_record(message: dict, *, pre_saved_attachments: li
         processing_errors.append(f"triage failed: {exc}")
 
     parsed["_fast_triage"] = triage
+    # Raw customer-label evidence from the email's original characters,
+    # kept separate from the normalized classification text (raw_text and
+    # parsed fields are normalized; e.g. U+00A0 -> space). Classification
+    # strips underscore keys; only the authoritative customer-identity path
+    # reads this.
+    try:
+        from services.load_matching_service import raw_customer_label_evidence
+
+        raw_customer = raw_customer_label_evidence(subject, raw_body)
+        if raw_customer is not None and not segmentation_collapsed:
+            parsed["_customer_raw_evidence"] = raw_customer
+    except Exception as exc:
+        processing_errors.append(f"raw customer evidence failed: {exc}")
     if processing_errors:
         parsed["_email_sync_errors"] = processing_errors
 

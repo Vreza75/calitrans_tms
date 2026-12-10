@@ -83,12 +83,12 @@ class Env:
             """), {"sender": SENDER, "b": body, "p": json.dumps(parsed, default=str), "t": request_type,
                    "k": booking}).scalar_one()
 
-    def load(self, booking, customer):
+    def load(self, booking, customer, container="MSCU1234567"):
         with self.engine.begin() as conn:
             return conn.execute(text("""
                 insert into loads (booking_number, container_number, customer, status)
-                values (:b, 'MSCU1234567', :c, 'Booking Verified') returning id
-            """), {"b": booking, "c": customer}).scalar_one()
+                values (:b, :n, :c, 'Booking Verified') returning id
+            """), {"b": booking, "n": container, "c": customer}).scalar_one()
 
     def post(self, intake, route, payload, role="dispatcher"):
         return self.client.post(f"/api/v1/work-items/{intake}/{route}", json=payload,

@@ -317,11 +317,11 @@ def _require_customer_ownership(conn, intake, draft) -> None:
     draft_customer = customer_key(draft["customer"])
     if intake["source"] in EMAIL_INTAKE_SOURCES:
         authority = resolve_customer_authority(conn, intake)
-        if authority.basis == "conflicting_customer":
-            raise ConflictError(review_reason("conflicting_customer"))
+        if authority.basis in {"conflicting_customer", "customer_ambiguous", "lookup_unavailable"}:
+            raise ConflictError(review_reason(authority.basis))
         if authority.customer is not None:
             # A confirmed customer is compared with its master record by ID,
-            # in PostgreSQL; a verified label with the Python identity key.
+            # in PostgreSQL; so is a verified label (resolved from its raw spelling).
             if not authority_matches(conn, authority, draft["customer"]):
                 raise ConflictError(OWNERSHIP_MISMATCH)
             return

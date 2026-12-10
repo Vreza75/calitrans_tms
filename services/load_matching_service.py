@@ -239,6 +239,11 @@ class CustomerEvidence:
     # re-decide distinctness in PostgreSQL (the Python key may merge values
     # that are distinct customer identities there, e.g. NBSP vs space).
     verified_raw_names: tuple[str, ...] = ()
+    # (raw spelling, normalized spelling) of each distinct verified label.
+    # The raw spelling comes from parsed_data["_customer_raw_evidence"]
+    # (captured at ingestion from the email's original characters) when
+    # present, otherwise from the candidate's raw_value/value.
+    verified_labels: tuple[tuple[str, str], ...] = ()
 
 
 def customer_evidence(
@@ -255,7 +260,7 @@ def customer_evidence(
     pool = [*(evidence or []), *(persisted if isinstance(persisted, list) else [])]
     claims: dict[tuple, dict] = {}
     verified_names: dict[str, str] = {}
-    verified_raw: list[str] = []
+    verified_raw: list[tuple[str, str]] = []
     for c in pool:
         if not (isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")):
             continue
@@ -266,8 +271,9 @@ def customer_evidence(
         verified = source != "quoted_history" and method in _VERIFIED_CUSTOMER_METHODS
         if verified:
             verified_names.setdefault(value, safe_str(c["value"]).strip())
-            if safe_str(c["value"]).strip() not in verified_raw:
-                verified_raw.append(safe_str(c["value"]).strip())
+            label = (safe_str(c.get("raw_value") or c["value"]).strip(), safe_str(c["value"]).strip())
+            if label not in verified_raw:
+                verified_raw.append(label)
         claims.setdefault((value, source, method), {
             "value": value, "source": source, "method": method, "verified": verified,
         })
@@ -278,18 +284,52 @@ def customer_evidence(
         })
     ordered = tuple(sorted(claims.values(), key=lambda c: (c["value"], c["source"], c["method"])))
 
+    raw_evidence = [
+        (safe_str(c.get("raw_value") or c.get("value")).strip(), safe_str(c.get("value")).strip())
+        for c in (parsed.get("_customer_raw_evidence") or [])
+        if isinstance(c, dict) and c.get("valid") and c.get("source") != "quoted_history"
+        and c.get("method") in _VERIFIED_CUSTOMER_METHODS and safe_str(c.get("value")).strip()
+    ] if isinstance(parsed.get("_customer_raw_evidence"), list) else []
+    if raw_evidence and verified_names:
+        # The ingestion-time raw spellings replace the spellings recovered
+        # from the normalized text, which may have lost characters.
+        verified_raw = list(dict.fromkeys(raw_evidence))
+    labels = tuple(verified_raw)
+    raw_names = tuple(dict.fromkeys(raw for raw, _ in labels))
+
     if len(verified_names) > 1:
-        return CustomerEvidence("conflicting", "", ordered, "", tuple(verified_raw))
+        return CustomerEvidence("conflicting", "", ordered, "", raw_names, labels)
     if verified_names:
         value, name = next(iter(verified_names.items()))
-        return CustomerEvidence("verified", value, ordered, name, tuple(verified_raw))
+        return CustomerEvidence("verified", value, ordered, name, raw_names, labels)
     if not has_text and not isinstance(persisted, list):
+        name = safe_str(parsed.get("Customer")).strip()
         return CustomerEvidence(
-            "verified" if parsed_customer else "none", parsed_customer, ordered, safe_str(parsed.get("Customer")).strip(),
+            "verified" if parsed_customer else "none", parsed_customer, ordered, name,
+            (name,) if name else (), ((name, name),) if name else (),
         )
     if parsed_customer:
         return CustomerEvidence("weak", parsed_customer, ordered)
     return CustomerEvidence("none", "", ordered)
+
+
+def raw_customer_label_evidence(subject: str, raw_body: str) -> list[dict] | None:
+    """Customer-label candidates captured from the email's original
+    characters (latest message only), for persistence at ingestion as
+    parsed_data["_customer_raw_evidence"]. Classification never reads it
+    (underscore keys are stripped); the authoritative identity path does.
+    None when the raw latest message cannot be aligned."""
+    from services.email_parser import latest_message_raw_text
+
+    raw_latest = latest_message_raw_text(raw_body)
+    if raw_latest is None:
+        return None
+    extracted = extract_operational_fields(subject=subject or "", newest_message=raw_latest)
+    return [
+        {"field": "Customer", "value": c.get("value"), "raw_value": c.get("raw_value") or c.get("value"),
+         "source": c.get("source"), "method": c.get("method"), "valid": bool(c.get("valid"))}
+        for c in extracted["candidates"] if c.get("field") == "Customer"
+    ]
 
 
 def email_customer_evidence(parsed: dict | None, subject: str = "", body: str = "") -> CustomerEvidence:

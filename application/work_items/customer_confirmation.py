@@ -22,7 +22,7 @@ from application.exceptions import AuthorizationError, ConflictError, NotFoundEr
 from application.work_items.email_matching import (
     EMAIL_INTAKE_SOURCES,
     evidence_fingerprint,
-    labels_conflict,
+    resolve_label_identity,
     customer_key,
     review_reason,
 )
@@ -83,8 +83,12 @@ def confirm_work_item_customer(
         evidence = email_customer_evidence(
             dict(row["parsed_data"] or {}), row["source_subject"] or "", row["raw_text"] or "",
         )
-        if labels_conflict(conn, evidence):
+        label = resolve_label_identity(conn, evidence)
+        if label.status == "conflicting":
             raise ConflictError(review_reason("conflicting_customer"))
+        if label.status in {"ambiguous", "unavailable"}:
+            raise ConflictError(review_reason(
+                "customer_ambiguous" if label.status == "ambiguous" else "lookup_unavailable"))
 
         # P2-01: customer-master identity is decided in PostgreSQL only; the
         # stable ID is the authority and its canonical name is persisted.
@@ -92,9 +96,9 @@ def confirm_work_item_customer(
         if len(matches) != 1:
             raise ConflictError(review_reason("customer_not_found" if not matches else "customer_ambiguous"))
         record = matches[0]
-        if evidence.status == "verified" and not customer_confirmation_repo.customer_matches_record(
-            conn, record["id"], evidence.verified_name,
-        ):
+        # An explicit label already names an identity: the confirmation must
+        # be that same customer-master record (decided from the raw label).
+        if label.status in {"resolved", "unmastered"} and label.customer_id != int(record["id"]):
             raise ConflictError(review_reason("customer_evidence_mismatch"))
         customer = record["company_name"]
         normalized = customer_key(customer)
