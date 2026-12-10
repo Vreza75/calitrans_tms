@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import math
+import numbers
 from typing import Any
 
 from application.exceptions import NotFoundError
-from application.loads.queries import int_or_none
 from application.work_items.models import (
     AttachmentMeta,
     AttachmentSummary,
@@ -20,6 +20,27 @@ from application.work_items.models import (
 )
 from repositories import inbox_repo, work_item_repo
 from services import operations_attachment_core as attachment_core
+
+
+def _exact_id(value: Any) -> int | None:
+    """A nullable BIGINT identifier, exactly as PostgreSQL returned it.
+
+    Accepts only an integer (Python or NumPy) or None. A float means the
+    value already passed through a lossy representation (pandas float64
+    rounds integers above 2**53), so it is rejected rather than cast: an
+    error is safer than another record's ID."""
+    if value is None:
+        return None
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return int(value)
+    raise TypeError(f"identifier must be an exact integer or None, not {type(value).__name__}")
+
+
+def _required_id(value: Any) -> int:
+    exact = _exact_id(value)
+    if exact is None:
+        raise TypeError("identifier is required")
+    return exact
 
 
 def _timestamp_or_none(value: Any):
@@ -90,7 +111,7 @@ def get_work_item_queue_page(
     total_pages = max(math.ceil(total_items / resolved_page_size), 1) if total_items else 1
     resolved_page = min(resolved_page, total_pages)
 
-    df = work_item_repo.list_work_items_page(
+    rows = work_item_repo.list_work_items_page(
         where_sql,
         params,
         sort_by=resolved_sort_by,
@@ -101,7 +122,7 @@ def get_work_item_queue_page(
 
     items = [
         WorkItemSummary(
-            id=int(row["id"]),
+            id=_required_id(row["id"]),
             created_at=_timestamp_or_none(row.get("created_at")),
             source_received_at=_timestamp_or_none(row.get("source_received_at")),
             source_subject=str(row.get("source_subject") or ""),
@@ -112,12 +133,11 @@ def get_work_item_queue_page(
             department_lane=str(row.get("department_lane") or ""),
             review_status=str(row.get("review_status") or "Open"),
             confidence_score=int(row.get("confidence_score") or 0),
-            # A page mixing null and populated nullable integer columns makes
-            # pandas promote them to float NaN, which is truthy - int_or_none
-            # maps NaN/None to None and 7.0 back to 7.
-            matched_load_id=int_or_none(row.get("matched_load_id")),
+            # Exact rows from the repository (no pandas): nullable BIGINT
+            # identifiers arrive as int or None and are never rounded.
+            matched_load_id=_exact_id(row.get("matched_load_id")),
             conversation_key=str(row.get("conversation_key") or ""),
-            case_id=int_or_none(row.get("case_id")),
+            case_id=_exact_id(row.get("case_id")),
             customer=str(row.get("customer") or ""),
             booking_number=str(row.get("booking_number") or ""),
             container_number=str(row.get("container_number") or ""),
@@ -125,7 +145,7 @@ def get_work_item_queue_page(
             service_flow=str(row.get("service_flow") or ""),
             attachment_count=int(row.get("attachment_count") or 0),
         )
-        for _, row in df.iterrows()
+        for row in rows
     ]
 
     return WorkItemPage(
@@ -220,10 +240,12 @@ def get_work_item_detail(work_item_id: int) -> WorkItemDetail:
     )
 
     request_type = str(record.get("request_type") or "Needs Classification")
-    matched_load_id = int_or_none(record.get("matched_load_id"))
+    # One row: pandas keeps an int64 or None column exact here, and
+    # _exact_id refuses a float should that ever change.
+    matched_load_id = _exact_id(record.get("matched_load_id"))
 
     return WorkItemDetail(
-        id=int(record["id"]),
+        id=_required_id(record["id"]),
         source_sender=str(record.get("source_sender") or ""),
         source_subject=str(record.get("source_subject") or ""),
         source_received_at=_timestamp_or_none(record.get("source_received_at")),
@@ -329,11 +351,11 @@ def get_conversation_page(
     offset = (resolved_page - 1) * page_size
 
     total = work_item_repo.count_conversation_messages(conversation_key)
-    df = work_item_repo.list_conversation_messages(conversation_key, limit=page_size, offset=offset)
+    rows = work_item_repo.list_conversation_messages(conversation_key, limit=page_size, offset=offset)
 
     messages = [
         ConversationMessage(
-            id=int(row["id"]),
+            id=_required_id(row["id"]),
             source_received_at=_timestamp_or_none(row.get("source_received_at")),
             email_direction=str(row.get("email_direction") or "inbound"),
             source_sender=str(row.get("source_sender") or ""),
@@ -341,7 +363,7 @@ def get_conversation_page(
             message_preview=str(row.get("message_preview") or ""),
             conversation_status=str(row.get("conversation_status") or "New Conversation"),
         )
-        for _, row in df.iterrows()
+        for row in rows
     ]
 
     return ConversationPage(conversation_key=conversation_key, messages=messages, total_messages=total)

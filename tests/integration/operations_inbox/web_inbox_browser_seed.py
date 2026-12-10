@@ -52,6 +52,33 @@ def mixed(engine, count: int) -> dict:
     return {"tag": tag, "matched": matched, "unmatched": unmatched}
 
 
+def bigint(engine) -> dict:
+    """Open rows whose nullable BIGINT matched_load_id / case_id straddle
+    2**53, beside a null row. Intake IDs stay ordinary (they are the URL
+    navigation key). IDs are printed as strings: a JSON number would be
+    rounded by the Node test runner's own JSON.parse."""
+    tag = f"WEBBIG-{uuid4().hex[:8].upper()}"
+    rows = []
+    with engine.begin() as conn:
+        for i, (load, case) in enumerate(((2**53, None), (2**53 + 1, 2**53 + 1), (None, 2**53))):
+            if load is not None:
+                conn.execute(text("insert into loads (id, booking_number, customer, status) "
+                                  "values (:i, :b, 'Synthetic', 'New')"), {"i": load, "b": f"{tag}-{i}"})
+            if case is not None:
+                conn.execute(text("insert into operations_cases (id, case_number, conversation_key) "
+                                  "values (:i, :n, :k)"), {"i": case, "n": f"{tag}-CASE-{i}", "k": tag})
+            intake = conn.execute(text("""
+                insert into order_intake (source, source_subject, intake_status, review_status, request_type,
+                                          work_queue, matched_load_id, case_id, source_received_at, conversation_key)
+                values ('operations_email', :subject, 'Synced', 'Open', 'Booking Update', 'Existing Load Updates',
+                        :load, :case, now() - make_interval(mins => :i), :tag)
+                returning id
+            """), {"subject": f"{tag} item {i:02d}", "load": load, "case": case, "i": i, "tag": tag}).scalar_one()
+            rows.append({"intake": str(intake), "load": None if load is None else str(load),
+                         "case": None if case is None else str(case)})
+    return {"tag": tag, "rows": rows}
+
+
 def main(argv: list[str]) -> None:
     url = require_scratch_database_url()
     command, *args = argv
@@ -68,6 +95,8 @@ def main(argv: list[str]) -> None:
             out: dict = {"user": email}
         elif command == "mixed":
             out = mixed(engine, int(args[0]))
+        elif command == "bigint":
+            out = bigint(engine)
         else:
             raise SystemExit(f"unknown command {command}")
     print(json.dumps(out))

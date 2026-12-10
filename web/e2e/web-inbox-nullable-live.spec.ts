@@ -100,3 +100,65 @@ test("queue navigation over mixed matched/unmatched and nullable rows", async ({
 
   expect(failures).toEqual([]);
 });
+
+// Nullable BIGINT identifiers across 2**53 (9007199254740992 and ...993 are
+// different records). The raw response bodies the browser receives must
+// carry the exact digits PostgreSQL stores. Seeded IDs arrive as strings.
+type BigRow = { intake: string; load: string | null; case: string | null };
+
+function isDetailResponse(r: Response, intake: string): boolean {
+  const url = new URL(r.url());
+  return r.url().startsWith(API_BASE) && url.pathname === `/api/v1/work-items/${intake}` && r.request().method() === "GET";
+}
+
+function hasField(body: string, field: string, value: string | null): boolean {
+  return new RegExp(`"${field}":\\s*${value ?? "null"}(?=[,}])`).test(body);
+}
+
+test("BIGINT matched-load and case IDs reach the browser exactly", async ({ page }) => {
+  const bigEmail = `web-inbox-big-${randomBytes(4).toString("hex")}@example.invalid`;
+  seed("user", bigEmail, password);
+  const data = seed<{ tag: string; rows: BigRow[] }>("bigint");
+
+  await page.goto("/login");
+  await page.getByLabel("Email").fill(bigEmail);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Sign In" }).click();
+  await expect(page).not.toHaveURL(/\/login/);
+  await page.goto("/app/inbox");
+  await expect(page.getByRole("heading", { name: "Operations Inbox" })).toBeVisible();
+
+  await page.getByPlaceholder("Search subject, sender, booking, container, reference...").fill(data.tag);
+  const listed = page.waitForResponse(isListResponse);
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  const list = await listed;
+  expect(list.status()).toBe(200);
+  const listBody = await list.text();
+  for (const row of data.rows) {
+    // Each item's literal digits, keyed to its own intake id.
+    const item = listBody.match(new RegExp(`\\{"id":${row.intake},[^{}]*\\}`));
+    expect(item, `list item ${row.intake}`).not.toBeNull();
+    expect(hasField(item![0], "matched_load_id", row.load)).toBe(true);
+    expect(hasField(item![0], "case_id", row.case)).toBe(true);
+  }
+  expect(listBody).toContain('"matched_load_id":9007199254740993');
+  expect(listBody).not.toMatch(/"(matched_load_id|case_id)":\s*-?\d+\.\d/);
+
+  for (const [index, row] of data.rows.entries()) {
+    const detail = page.waitForResponse((r) => isDetailResponse(r, row.intake));
+    await page.getByText(`${data.tag} item ${String(index).padStart(2, "0")}`).click();
+    await expect(page).toHaveURL(new RegExp(`[?&]id=${row.intake}(?:&|$)`));
+    const response = await detail;
+    expect(response.status()).toBe(200);
+    expect(hasField(await response.text(), "matched_load_id", row.load)).toBe(true);
+    if (row.load === null) {
+      await expect(page.getByText("No load matched yet.")).toBeVisible();
+    } else if (row.load === "9007199254740992") {
+      // 2**53 is exactly representable in a JavaScript number.
+      await expect(page.getByText(`Matched to Load #${row.load}.`)).toBeVisible();
+    }
+    // 2**53 + 1 is exact on the wire (asserted above). A JavaScript number
+    // cannot hold it, so the client renders 9007199254740992; changing the
+    // Web identifier contract to strings is a separate compatibility decision.
+  }
+});
