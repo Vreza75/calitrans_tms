@@ -56,6 +56,30 @@ Still open:
 - the remaining repository float helpers;
 - the Streamlit record set.
 
+**Certification follow-up (2026-12-10).** Certification of `b9fd62f`
+confirmed the BIGINT correction and raised two findings, both fixed.
+
+1. **Negative zero.** `"-0"` was accepted and cached under a different key
+   from realtime's `"0"`. The strict boundary now rejects it, browser
+   navigation canonicalizes it to `"0"`, and realtime invalidation uses the
+   canonical key.
+2. **Oversized text.** The four service helpers raised `ValueError` past
+   4,300 digits. They now never raise, and anything beyond BIGINT is
+   `None`.
+
+Seeded property tests (no new dependency):
+- Python: 23 (7 failed on `b9fd62f`).
+- Web: 6 (3 failed on `b9fd62f`).
+
+Other results:
+- Browser: 5 passed.
+- Disposable PostgreSQL 16: 211 passed (CASE suites 49).
+- Backend: 1,746 passed.
+- Web: vitest 122 passed.
+
+Documented separately, not fixed: the pre-existing `1e309` HTTP 500 in the
+shared 422 envelope (reproduces on `566abb0`).
+
 See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-PREREQ-01

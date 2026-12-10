@@ -172,21 +172,29 @@ and attachments routers.
   - `BigIntIdOut` is an exact `int` inside the server, serialized as a
     decimal string. A float is refused rather than serialized.
   - `BigIntIdIn` (bodies, path and query) accepts a canonical decimal
-    string (`^-?(0|[1-9][0-9]{0,18})$`), or a JSON integer only within
-    ±(2^53 − 1).
-  - Anything outside signed BIGINT, non-canonical (`"+7"`, `"007"`, `"1e3"`,
-    `" 7"`), a bool, a float, or a JSON integer beyond 2^53 − 1 (possibly
-    already rounded by its sender) fails validation: **422
+    string (`^(0|-?[1-9][0-9]{0,18})$`, one spelling per identifier), or a
+    JSON integer only within ±(2^53 − 1).
+  - Anything outside signed BIGINT, non-canonical (`"-0"`, `"+7"`, `"007"`,
+    `"1e3"`, `" 7"`), a bool, a float, or a JSON integer beyond 2^53 − 1
+    (possibly already rounded by its sender) fails validation: **422
     `VALIDATION_ERROR`**, before any query or command.
   - Errors use `PydanticCustomError`, so the 422 envelope stays
-    JSON-serializable.
+    JSON-serializable. The one exception is a JSON number that overflows
+    to infinity, a pre-existing issue (see *Pre-existing: `1e309` returns
+    HTTP 500*).
 - **Server internals.** The four service `int_or_none` helpers convert
-  exact integers and integer text exactly. Other inputs keep the legacy
-  float path (`"7.0"` → 7, NaN → None).
+  exact integers and integer text exactly and never raise.
+  - Integer text with more than 19 significant digits, and any result
+    outside signed BIGINT, is `None`.
+  - Other inputs keep the legacy float path (`"7.0"` → 7, NaN → None).
 - **Client.**
   - `web/lib/api/identifiers.ts` (`EntityId`, `parseEntityId`) validates
     the decimal form without numeric conversion. No `Number()`,
     `parseInt()` or unary `+` touches an Inbox identifier.
+  - It trims whitespace, canonicalizes `"-0"` to `"0"`, and range-checks
+    with `BigInt` comparisons.
+  - Realtime inbox invalidation builds the detail key from the same
+    canonical form.
   - Load-ID inputs are `type="text" inputMode="numeric"`. The buttons stay
     disabled until the value is canonical.
   - URL path segments are `encodeURIComponent`-encoded.
@@ -268,6 +276,103 @@ nullable handling are unchanged.
   any `load_id`. PR #29's ownership checks are the authorization
   safeguard for that; this fix only guarantees the ID is the one the
   dispatcher saw.
+
+## Certification follow-up: negative zero and oversized text (2026-12-10)
+
+Independent certification of `b9fd62f6a51f629ea1d9a6dc96aaf29a0560554b`
+confirmed the BIGINT correction and raised two findings. Both are fixed
+here without changing the design.
+
+**1. Negative-zero cache identity.**
+- The server pattern accepted `"-0"` as work item 0.
+- The client kept `"-0"` as the selected ID, so the page cached the detail
+  under `["inbox", "detail", "-0"]`.
+- Realtime events carry the server's canonical `aggregate_id` (`"0"`) and
+  invalidated `["inbox", "detail", "0"]`, which is a different entry.
+
+The fix:
+- The strict boundary rejects `"-0"` (422).
+- `parseEntityId` maps navigation `"-0"` to `"0"`, so the browser requests
+  `/work-items/0`.
+- Realtime inbox invalidation canonicalizes `aggregate_id` before building
+  the key.
+
+**2. Oversized decimal text in the four service helpers.** The exact branch
+added in `ab1f5db` called `int(value_text)` outside the helpers' old
+`try … except Exception`. Integer text beyond Python's 4,300-digit limit
+raised `ValueError`, where earlier code returned `None`.
+
+The fix:
+- Integer text is measured before parsing. More than 19 significant digits
+  is beyond BIGINT and returns `None` without calling `int()`.
+- Leading zeros are dropped first, so a long run of zeros cannot reach the
+  limit either.
+- Any result outside signed BIGINT is `None`.
+
+Exactness within BIGINT is unchanged. *Behaviour note:* non-integer text
+whose value lies outside BIGINT (for example `"1e20"`) now returns `None`
+instead of an integer no PostgreSQL BIGINT column could hold.
+
+**Property tests.** Hypothesis is not in the hash-locked
+`requirements-dev.lock.txt`, and the frontend has no property-testing
+library, so the tests use seeded, bounded generators with the existing
+tools.
+- Each run draws 3,000 identifiers deterministically across the whole
+  signed BIGINT domain, plus dense bands around 2^53 and both limits,
+  plus boundary values. More than half are values float64 or `Number()`
+  would round, so exact results show no float conversion took place.
+- `tests/test_identifier_properties.py` (23):
+  - exact round-trip through parsing and response serialization;
+  - adjacent identifiers stay distinct;
+  - one accepted spelling per identifier (`"-0"`, `"+n"`, `"0n"`, `"n.0"`,
+    `"ne0"`, whitespace and Arabic-Indic digits are refused);
+  - invalid and oversized input (to 6,000 digits, 500 random strings) is
+    `ValueError` and HTTP 422, never another exception or a 500;
+  - null serializes as null beside populated IDs;
+  - for each of the four helpers: exact across the domain, distinct and
+    order-preserving, never raises, and null and legacy inputs unchanged.
+- `web/tests/entity-id.property.test.ts` (6): the same invariants for
+  `parseEntityId` using `BigInt`, plus realtime invalidation. An event with
+  the canonical `aggregate_id` invalidates the entry the page cached (via
+  `"-0"` navigation for zero) and leaves the adjacent ID's entry alone.
+- Live browser: navigating to `?id=-0` requests only `/api/v1/work-items/0`
+  and shows work item 0. `?id=+7`, `007`, `1e3` and a 20-digit value send
+  no detail request.
+
+| Check | Reviewed `b9fd62f` | After |
+|---|---|---|
+| `test_identifier_properties.py` | **7 failed**, 16 passed | **23 passed**, three runs |
+| Oversized helper text (4,301 digits) | `ValueError` | `None` |
+| `entity-id.property.test.ts` | **3 failed**, 3 passed | **6 passed** |
+| Live browser | `-0` test failed (requested `/work-items/-0`); 4 passed | **5 passed** |
+| BIGINT and nullable-ID database files (24) | n/a | **24 passed**, two runs |
+| All disposable-PostgreSQL suites on this branch | n/a | **211 passed, 3 deselected** |
+| Eleven Inbox CASE suites | n/a | **49 passed** |
+| Authentication, session and permission tests | n/a | **256 passed, 1 skipped** |
+| Full backend | n/a | **1,746 passed, 248 skipped** |
+| Web | n/a | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | n/a | exit 1, no Docker daemon (runs used PostgreSQL 16, `en_US.UTF-8`) |
+
+## Pre-existing: `1e309` returns HTTP 500 (not fixed here)
+
+A JSON request body containing a number that overflows a double (for
+example `{"load_id": 1e309}`) returns **500 `INTERNAL_ERROR`** instead of
+422.
+- Python's JSON parser reads `1e309` as `inf`, and validation rejects it
+  correctly.
+- The 422 handler (`api/errors.py::_request_validation`) then echoes
+  `exc.errors()`, including each rejected `input`, in the envelope.
+- `JSONResponse` cannot encode `inf`, so it raises
+  `ValueError: Out of range float values are not JSON compliant`.
+
+This is independent of the identifier work. It reproduces on PR #30's base
+`566abb0` on `/api/v1/work-items/{id}/link-load` and on the untouched Loads
+route `/api/v1/loads/{id}/assign-driver` (whose field is a string). It
+affects any JSON body route. No write occurs: validation fails before any
+command.
+
+A fix belongs in the shared error envelope, for example dropping or
+stringifying non-finite `input` values. It is outside this PR's scope.
 
 ## Evidence
 
