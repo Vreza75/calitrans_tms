@@ -140,10 +140,60 @@ def _normalize_text(text: str) -> str:
     return normalized
 
 
+def _normalize_structure_only(text: str) -> str:
+    """_normalize_text without any character rewriting: only its line
+    structure change (<br> -> newline) is applied, so the original
+    characters survive - including U+00A0, en/em dashes and U+200B (zero
+    width space), each of which can distinguish customer-master records.
+    None of the dropped steps changes the line count, so lines stay aligned
+    with _normalize_text. Keep in step with _normalize_text."""
+    return re.sub(r"<br\s*/?>", "\n", str(text or ""), flags=re.I)
+
+
+def normalize_label_text(value: str | None) -> str:
+    """The character rewriting _normalize_text applies, for a single label
+    (U+00A0 -> space, en/em dash -> "-", U+200B removed)."""
+    return _normalize_text(str(value or ""))
+
+
+def latest_message_raw_text(body: str | None) -> str | None:
+    """The latest message (as extract_latest_email_body(..., include_signature
+    =False) selects it) with the email's original characters preserved, or
+    None when it cannot be aligned. Used only to keep raw customer evidence;
+    classification keeps using the normalized text."""
+    normalized_lines = _normalize_text(body or "").splitlines()
+    raw_lines = _normalize_structure_only(body or "").splitlines()
+    latest = extract_latest_email_body(body, include_signature=False)
+    if not latest or len(raw_lines) != len(normalized_lines):
+        return None
+    target = [line.strip() for line in latest.splitlines()]
+    for start, first in enumerate(normalized_lines):
+        if first.strip() != target[0]:
+            continue
+        # The latest message is a contiguous run of the body's lines, except
+        # that the extractor drops security-banner lines inside it; skip
+        # those (and only those) so an inline banner cannot defeat alignment.
+        picked, position = [], 0
+        for index in range(start, len(normalized_lines)):
+            if position == len(target):
+                break
+            if normalized_lines[index].strip() == target[position]:
+                picked.append(raw_lines[index])
+                position += 1
+            elif not _SECURITY_BANNER.match(normalized_lines[index]):
+                break
+        if position == len(target):
+            return "\n".join(picked)
+    return None
+
+
+_SECURITY_BANNER = re.compile(r"^\s*CAUTION:\s+This email originated from outside", re.I)
+
+
 def _drop_security_banners(text: str) -> str:
     lines = []
     for line in str(text or "").splitlines():
-        if re.match(r"^\s*CAUTION:\s+This email originated from outside", line, re.I):
+        if _SECURITY_BANNER.match(line):
             continue
         lines.append(line)
     return "\n".join(lines).strip()

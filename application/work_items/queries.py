@@ -194,16 +194,42 @@ def get_work_item_queue_counts(
     return work_item_repo.count_work_items_by_queue(where_sql, params)
 
 
-def _allowed_actions(request_type: str, matched_load_id: int | None) -> list[str]:
+def _allowed_actions(request_type: str, matched_load_id: int | None, *, load_action_state: str = "authorized") -> list[str]:
     """Lightweight capability hint for API consumers (e.g. a future
     Next.js UI) - not a redefinition of the dispatcher classification/
     decision rules, which remain canonical in
-    services.operations_inbox_service."""
+    services.operations_inbox_service.
+
+    For email items load_action_state comes from the command guard's own
+    rules (email_load_action_state): update_existing_load is offered only
+    when the customer authority resolves and owns the matched load; blocked
+    evidence (contradictory, ambiguous, lookup outage) offers no load action
+    at all. Manual link stays available and is re-validated by its command,
+    as is every action."""
+    if matched_load_id and load_action_state != "authorized":
+        return ["close_work_item"]
     if matched_load_id:
         return ["update_existing_load", "close_work_item"]
-    if request_type in {"New Booking", "New Order"}:
+    if request_type in {"New Booking", "New Order"} and load_action_state != "blocked":
         return ["create_load", "close_work_item", "link_to_load"]
     return ["close_work_item", "link_to_load"]
+
+
+def _email_load_action_state(record: dict, parsed: dict, matched_load_id: int | None) -> str:
+    """email_load_action_state for an email item (non-email items:
+    "authorized"). A lookup failure reads as "blocked"."""
+    from application.work_items.email_matching import EMAIL_INTAKE_SOURCES, email_load_action_state
+    from db_client import transaction
+
+    if str(record.get("source") or "") not in EMAIL_INTAKE_SOURCES:
+        return "authorized"
+    row = {"id": _required_id(record["id"]), "parsed_data": parsed,
+           "source_subject": str(record.get("source_subject") or ""), "raw_text": str(record.get("raw_text") or "")}
+    try:
+        with transaction() as conn:
+            return email_load_action_state(conn, row, matched_load_id)[0]
+    except Exception:
+        return "blocked"
 
 
 def get_work_item_detail(work_item_id: int) -> WorkItemDetail:
@@ -262,7 +288,9 @@ def get_work_item_detail(work_item_id: int) -> WorkItemDetail:
             last_message_at=_timestamp_or_none(summary["last_message_at"]),
         ),
         order_draft=order_draft,
-        allowed_actions=_allowed_actions(request_type, matched_load_id),
+        allowed_actions=_allowed_actions(
+            request_type, matched_load_id, load_action_state=_email_load_action_state(record, parsed, matched_load_id),
+        ),
     )
 
 

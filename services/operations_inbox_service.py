@@ -98,8 +98,8 @@ from services.load_matching_service import (
     existing_load_columns,
     fetch_ai_load_context,
     find_ai_load_candidates,
-    find_load_match_candidates,
-    find_matching_load,
+    resolve_load_match,
+    find_load_match_candidates as find_load_match_candidates,
     valid_ai_suggested_load_id,
 )
 
@@ -1900,6 +1900,9 @@ def update_load_from_inbox_item(
     )
 
     with transaction() as conn:
+        from application.work_items.email_matching import require_email_load_match
+
+        require_email_load_match(conn, int(work_item_id), approved_fields=approved_fields, load_id=resolved_load_id)
         update_result = update_load_from_operations_pdf(
             resolved_load_id,
             approved_fields,
@@ -2738,6 +2741,42 @@ def classification_confidence(
     return max(match_confidence, 50)
 
 
+def _email_load_routing(
+    parsed: dict, subject: str, latest_body: str, routed_load_id: int | None, tokens: dict,
+) -> tuple[int | None, str | None, str | None]:
+    """(load id, state, basis) for routing an email being ingested, by the
+    command guard's own rules (application.work_items.email_matching):
+
+    - the classifier's routed load, if any, is judged by
+      email_load_action_state (customer authority plus load ownership);
+    - with no routed load but a resolved authority, the exact-identifier
+      match is re-run in that customer's scope (resolve_load_match with
+      confirmed_customer, as the guard calls it), because the classifier
+      scopes by normalized labels and cannot see a raw-only distinction.
+
+    A lookup failure is ("blocked", "lookup_unavailable"), never clean."""
+    try:
+        from application.work_items.email_matching import email_load_action_state, resolve_customer_authority
+        from services.load_matching_service import resolve_load_match
+
+        # Exactly the row the guard will later read (raw_text = latest_body).
+        row = {"id": None, "parsed_data": dict(parsed), "source_subject": subject, "raw_text": latest_body}
+        with transaction() as conn:
+            if routed_load_id is None:
+                authority = resolve_customer_authority(conn, row)
+                if authority.customer is None:
+                    return None, None, None
+                match = resolve_load_match(tokens, dict(parsed), subject, latest_body, conn=conn,
+                                           confirmed_customer=authority.customer)
+                if match.outcome != "unique_match":
+                    return None, None, None
+                routed_load_id = match.load_id
+            state, basis = email_load_action_state(conn, row, routed_load_id)
+            return routed_load_id, state, basis
+    except Exception:
+        return routed_load_id, "blocked", "lookup_unavailable"
+
+
 def build_operations_email_classification(
     subject: str,
     body: str,
@@ -2750,20 +2789,11 @@ def build_operations_email_classification(
     detected_type = classify_customer_request(subject, body, parsed)
     tokens = extract_reference_tokens(f"{subject}\n{body}\n{flatten_parsed_values_for_scan(parsed)}")
 
-    load_match_candidates = find_load_match_candidates(
-        tokens,
-        parsed=parsed,
-        subject=subject,
-        body=body,
-        limit=5,
-    )
-
-    matched_load_id, match_confidence = find_matching_load(
-        tokens,
-        parsed=parsed,
-        subject=subject,
-        body=body,
-    )
+    match = resolve_load_match(tokens, parsed, subject, body)
+    load_match_candidates = list(match.candidates[:5])
+    # Routing may follow a corroborated weak-customer match for dispatcher
+    # review; mutations re-check under lock and require match.load_id.
+    matched_load_id, match_confidence = match.routing_load_id, match.confidence
 
     confidence = classification_confidence(
         detected_type,
@@ -2810,6 +2840,7 @@ def build_operations_email_classification(
         "action_required": action_required,
         "intent_scores": intent_scores,
         "load_match_candidates": load_match_candidates,
+        "load_match_outcome": match.outcome,
     }
 
 
@@ -4406,6 +4437,56 @@ def _prepare_operations_email_record(message: dict, *, pre_saved_attachments: li
         processing_errors.append(f"triage failed: {exc}")
 
     parsed["_fast_triage"] = triage
+    # Raw customer-label evidence from the email's original characters,
+    # kept separate from the normalized classification text (raw_text and
+    # parsed fields are normalized; e.g. U+00A0 -> space). Classification
+    # strips underscore keys; only the authoritative customer-identity path
+    # reads this.
+    try:
+        from services.load_matching_service import raw_customer_label_evidence
+
+        raw_customer = raw_customer_label_evidence(subject, raw_body)
+        if raw_customer is not None and not segmentation_collapsed:
+            parsed["_customer_raw_evidence"] = raw_customer
+    except Exception as exc:
+        raw_customer = None
+        processing_errors.append(f"raw customer evidence failed: {exc}")
+    if "_customer_raw_evidence" not in parsed:
+        from services.load_matching_service import raw_evidence_required
+
+        if raw_evidence_required(raw_body):
+            # Without the raw spellings, normalized labels must not decide
+            # customer identity (see customer_evidence).
+            parsed["_customer_raw_evidence_unavailable"] = True
+        else:
+            # No identity-sensitive character in the body: the normalized
+            # labels are the original spellings.
+            parsed["_customer_raw_evidence_equivalent"] = True
+    # An actionable existing-load match needs one customer identity, decided
+    # by the command guard's own resolve_customer_authority over the same
+    # evidence (email labels with provenance, attachment claims). Conflicts,
+    # ambiguity or a lookup outage route to review with no matched load.
+    # (Unconfirmed authority keeps its routing hint; the detail API offers
+    # update_existing_load only once authority resolves.)
+    routed_load_id = int_or_none(triage.get("matched_load_id"))
+    if routed_load_id is None:
+        routed_load_id = int_or_none(classification.get("matched_load_id"))
+    routed_load_id, action_state, identity_status = _email_load_routing(
+        parsed, subject, latest_body, routed_load_id, classification.get("tokens") or {},
+    )
+    if routed_load_id is not None and action_state == "authorized":
+        triage["matched_load_id"] = routed_load_id
+        classification["matched_load_id"] = routed_load_id
+    if routed_load_id is not None:
+        if action_state in {"blocked", "not_owner"}:
+            note = f"Customer evidence needs review ({identity_status}); no load is matched."
+            triage["matched_load_id"] = None
+            classification["matched_load_id"] = None
+            triage["work_queue"] = "Review"
+            triage["llm_review_required"] = True
+            triage["triage_reason"] = _append_note(triage.get("triage_reason", ""), note)
+            triage["action_required"] = _append_note(triage.get("action_required", ""), note)
+            parsed["_customer_identity_review"] = identity_status
     if processing_errors:
         parsed["_email_sync_errors"] = processing_errors
 
@@ -5405,11 +5486,14 @@ def render_operations_pdf_panel(
 
         with load_cols[1]:
             if matched_load_id and st.button("Update Matched Load", key=f"update_load_from_ops_attachment_{intake_id}_{selected_index}", use_container_width=True):
-                result = update_load_from_operations_pdf(
-                    matched_load_id,
-                    document_fields,
-                    overwrite=False,
-                )
+                try:
+                    from application.work_items.email_matching import require_email_load_match
+
+                    with transaction() as conn:
+                        require_email_load_match(conn, int(intake_id), approved_fields=document_fields, load_id=matched_load_id)
+                        result = update_load_from_operations_pdf(matched_load_id, document_fields, overwrite=False, conn=conn)
+                except Exception as exc:
+                    result = {"error": str(exc)}
                 if result.get("updated_fields"):
                     st.success("Updated load fields: " + ", ".join(result.get("updated_fields", [])))
                     refresh_data()

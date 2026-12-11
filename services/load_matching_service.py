@@ -2,11 +2,18 @@ from __future__ import annotations
 
 import numbers
 import re
+import string
+import unicodedata
+from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
 
+from sqlalchemy import text
+
 from db_client import read_df
+from services.email_parser import extract_latest_email_body, normalize_label_text
+from services.operations_field_service import _clean, extract_operational_fields
 from utils.text_helpers import safe_str
 
 
@@ -173,219 +180,413 @@ def _extract_load_id_hint(text: str) -> str:
     return match.group(1) if match else ""
 
 
-def _extract_date_hint(text: str) -> str:
-    match = re.search(r"\b(\d{1,2}/\d{1,2}(?:/\d{2,4})?)\b", str(text or ""))
-    if not match:
-        return ""
+@dataclass(frozen=True)
+class LoadMatch:
+    outcome: str
+    candidates: tuple[dict, ...] = ()
+    corroborated: bool = False
 
-    parsed = pd.to_datetime(match.group(1), errors="coerce")
-    if pd.isna(parsed):
-        return ""
+    @property
+    def load_id(self) -> int | None:
+        """The load a business mutation may target: verified customer scope only."""
+        return self.candidates[0]["Load ID"] if self.outcome == "unique_match" else None
 
-    return parsed.strftime("%Y-%m-%d")
+    @property
+    def routing_load_id(self) -> int | None:
+        """The load Inbox classification may route to for dispatcher review.
+
+        Besides a verified unique match, a weak (sender-derived) customer may
+        route to a single load matched by at least two independent exact
+        identifiers. That never authorizes a mutation (see load_id)."""
+        if self.outcome == "unique_match":
+            return self.load_id
+        if self.outcome == "unverified_customer" and self.corroborated and len(self.candidates) == 1:
+            return self.candidates[0]["Load ID"]
+        return None
+
+    @property
+    def confidence(self) -> int:
+        return self.candidates[0]["Match Score"] if self.candidates else 0
 
 
-def _row_match_text(row: dict, column: str) -> str:
-    return safe_str(row.get(column, "")).upper()
+_IDENTIFIERS = {
+    "booking_number": ("Booking Number", 100),
+    "container_number": ("Container Number", 98),
+    "reference_number": ("Reference Number", 90),
+}
 
 
-def _score_load_match_row(row: dict, search: dict) -> tuple[int, list[str]]:
-    score = 0
-    reasons: list[str] = []
+def _normalized(value: Any) -> str:
+    return safe_str(value).strip().upper()
 
-    checks = [
-        ("booking", "booking_number", 100, "Booking"),
-        ("container", "container_number", 98, "Container"),
-        ("reference", "reference_number", 90, "Reference"),
-        ("load_id", "id", 95, "Load ID"),
-        ("load_id", "load_id", 90, "External Load ID"),
-        ("vessel", "vessel_name", 65, "Vessel"),
+
+_ASCII_UPPER = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)
+
+
+def customer_identity_key(value: Any) -> str:
+    """Deterministic, collision-free comparison key for customer names.
+
+    NFC (canonical equivalence only - never NFKC compatibility folding),
+    whitespace collapsed, and ASCII-only case folding. Non-ASCII letters are
+    compared exactly, so no locale or multi-character case mapping (for
+    example "ß" -> "SS") can make two different names equal. Customer-master
+    identity itself is resolved in PostgreSQL by
+    repositories.customer_confirmation_repo with the same rules; this
+    function only compares names that never leave Python.
+    """
+    normalized = unicodedata.normalize("NFC", safe_str(value))
+    return " ".join(normalized.split()).translate(_ASCII_UPPER)
+
+
+# Customer candidates that come from an explicit customer label in the email
+# body or a document. Signature, sender-identity and sender-domain values are
+# weak evidence: anyone can write them, so they never verify identity.
+VERIFIED_CUSTOMER_METHODS = frozenset({"customer_label", "document_label"})
+# Candidate sources ingestion-time raw customer evidence covers.
+_EMAIL_TEXT_SOURCES = frozenset({"email_subject", "email_body"})
+
+
+@dataclass(frozen=True)
+class CustomerEvidence:
+    """Every customer claim in the email with its provenance, plus a status.
+
+    status:
+      verified     exactly one distinct explicit customer/document label value
+      conflicting  two or more distinct explicit label values (any order)
+      weak         a customer value exists but no explicit label supports it
+                   (sender domain, sender identity, signature, prose)
+      none         no customer claim at all
+    ``customer`` is the normalized verified value, or the weak value for
+    routing; it is empty when conflicting or none. Weak, conflicting and
+    none never authorize a mutation on their own.
+    """
+    status: str
+    customer: str = ""
+    claims: tuple[dict, ...] = ()
+    verified_name: str = ""
+    # Every distinct raw explicit-label value, so the mutation boundary can
+    # re-decide distinctness in PostgreSQL (the Python key may merge values
+    # that are distinct customer identities there, e.g. NBSP vs space).
+    verified_raw_names: tuple[str, ...] = ()
+    # (raw spelling, normalized spelling) of each distinct verified label.
+    # The raw spelling comes from parsed_data["_customer_raw_evidence"]
+    # (captured at ingestion from the email's original characters) when
+    # present, otherwise from the candidate's raw_value/value.
+    verified_labels: tuple[tuple[str, str], ...] = ()
+    # Where the email's label spellings come from (see evidence_provenance):
+    # "raw" (original characters kept at ingestion, or provably unchanged
+    # by normalization), "unavailable" (lost; labels are weak),
+    # "normalized_only" (historical record: only normalized text exists),
+    # or "structured" (no email text; legacy structured callers).
+    provenance: str = "raw"
+
+
+def normalized_label_key(name: Any) -> str:
+    """The key under which ingestion normalization makes two customer labels
+    indistinguishable: _normalize_text's character rewriting (U+00A0,
+    en/em dash, U+200B), the extractor's clean-up, then the Python identity
+    key. Distinct customer-master records sharing this key cannot be told
+    apart from normalized text alone."""
+    return customer_identity_key(_clean(normalize_label_text(safe_str(name))))
+
+
+def evidence_provenance(parsed: dict | None) -> str:
+    """Provenance of an email intake's customer-label spellings (see
+    CustomerEvidence.provenance), from the markers ingestion records."""
+    parsed = parsed or {}
+    if isinstance(parsed.get("_customer_raw_evidence"), list) or parsed.get("_customer_raw_evidence_equivalent"):
+        return "raw"
+    if parsed.get("_customer_raw_evidence_unavailable"):
+        return "unavailable"
+    return "normalized_only"
+
+
+def attachment_customer_candidates(parsed: dict | None) -> list[dict]:
+    """Customer candidates extracted from the intake's persisted attachments
+    (each saved attachment keeps its own parse, with document-source
+    candidates and the raw spelling the extractor kept). They join the same
+    evidence pool as the email's labels, so a document naming a different
+    customer conflicts with the email."""
+    candidates: list[dict] = []
+    for key in ("_operations_attachments", "_operations_pdf_attachments"):
+        attachments = (parsed or {}).get(key)
+        for attachment in attachments if isinstance(attachments, list) else []:
+            attachment_parsed = attachment.get("parsed_data") if isinstance(attachment, dict) else None
+            found = attachment_parsed.get("_field_candidates") if isinstance(attachment_parsed, dict) else None
+            for candidate in found if isinstance(found, list) else []:
+                if isinstance(candidate, dict) and candidate.get("field") == "Customer" and candidate not in candidates:
+                    candidates.append(candidate)
+    return candidates
+
+
+def customer_evidence(
+    parsed: dict | None, evidence: list | None = None, *, has_text: bool = False,
+) -> CustomerEvidence:
+    """Classify customer evidence from the shared extractor's candidates for
+    the email text plus any persisted ``_field_candidates`` (classification
+    strips underscore keys, so callers re-extract from the text). With
+    neither email text nor candidates (legacy or structured callers) the
+    parsed customer keeps the strict behaviour and counts as verified."""
+    parsed = parsed or {}
+    parsed_customer = customer_identity_key(parsed.get("Customer"))
+    persisted = parsed.get("_field_candidates")
+    provenance = evidence_provenance(parsed)
+    pool = [*(evidence or []), *(persisted if isinstance(persisted, list) else []),
+            *attachment_customer_candidates(parsed)]
+    claims: dict[tuple, dict] = {}
+    verified_names: dict[str, str] = {}
+    verified_raw: list[tuple[str, str]] = []
+    other_source_labels: list[tuple[str, str]] = []  # verified labels not from the email text
+    email_label_present = False
+    for c in pool:
+        if not (isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")):
+            continue
+        value = customer_identity_key(c.get("value"))
+        if not value:
+            continue
+        source, method = safe_str(c.get("source")), safe_str(c.get("method"))
+        verified = source != "quoted_history" and method in VERIFIED_CUSTOMER_METHODS
+        if verified:
+            verified_names.setdefault(value, safe_str(c["value"]).strip())
+            label = (safe_str(c.get("raw_value") or c["value"]).strip(), safe_str(c["value"]).strip())
+            if label not in verified_raw:
+                verified_raw.append(label)
+            if source not in _EMAIL_TEXT_SOURCES and label not in other_source_labels:
+                other_source_labels.append(label)
+            if source in _EMAIL_TEXT_SOURCES:
+                email_label_present = True
+        claims.setdefault((value, source, method), {
+            "value": value, "source": source, "method": method, "verified": verified,
+        })
+    if parsed_customer:
+        claims.setdefault((parsed_customer, "parser", "selected_customer"), {
+            "value": parsed_customer, "source": "parser", "method": "selected_customer",
+            "verified": parsed_customer in verified_names,
+        })
+    ordered = tuple(sorted(claims.values(), key=lambda c: (c["value"], c["source"], c["method"])))
+
+    raw_evidence = [
+        (safe_str(c.get("raw_value") or c.get("value")).strip(), safe_str(c.get("value")).strip())
+        for c in (parsed.get("_customer_raw_evidence") or [])
+        if isinstance(c, dict) and c.get("valid") and c.get("source") != "quoted_history"
+        and c.get("method") in VERIFIED_CUSTOMER_METHODS and safe_str(c.get("value")).strip()
+    ] if isinstance(parsed.get("_customer_raw_evidence"), list) else []
+    if raw_evidence and verified_names:
+        # The ingestion-time raw spellings replace the spellings recovered
+        # from the normalized email text, which may have lost characters.
+        # They cover the email subject and latest body only, so labels from
+        # any other source (e.g. a document) are kept beside them: a
+        # document naming a different customer still conflicts.
+        verified_raw = list(dict.fromkeys([*raw_evidence, *other_source_labels]))
+    labels = tuple(verified_raw)
+    raw_names = tuple(dict.fromkeys(raw for raw, _ in labels))
+
+    if len(verified_names) > 1:
+        return CustomerEvidence("conflicting", "", ordered, "", raw_names, labels, provenance)
+    if verified_names and email_label_present and parsed.get("_customer_raw_evidence_unavailable"):
+        # The email's raw label spellings could not be kept, and the body
+        # holds characters normalization changes: its labels are not
+        # trustworthy identity evidence. Weak - a dispatcher confirmation is
+        # required; they never authorize on their own.
+        value = next(iter(verified_names))
+        return CustomerEvidence("weak", value, ordered, provenance=provenance)
+    if verified_names:
+        value, name = next(iter(verified_names.items()))
+        return CustomerEvidence("verified", value, ordered, name, raw_names, labels, provenance)
+    if not has_text and not isinstance(persisted, list):
+        name = safe_str(parsed.get("Customer")).strip()
+        return CustomerEvidence(
+            "verified" if parsed_customer else "none", parsed_customer, ordered, name,
+            (name,) if name else (), ((name, name),) if name else (), "structured",
+        )
+    if parsed_customer:
+        return CustomerEvidence("weak", parsed_customer, ordered)
+    return CustomerEvidence("none", "", ordered)
+
+
+# Characters normalization changes (U+00A0 and other non-ASCII whitespace;
+# en/em dash; U+200B zero width space): when one is present, normalized
+# labels may name a different customer-master record than the email did.
+_NORMALIZATION_SENSITIVE = re.compile(r"[^\S \t\n\r\f\v]|[\u2013\u2014\u200b]")
+
+
+def raw_evidence_required(raw_body: str | None) -> bool:
+    """Whether customer labels in this body can be trusted only from their
+    raw spellings (see _NORMALIZATION_SENSITIVE)."""
+    return bool(_NORMALIZATION_SENSITIVE.search(raw_body or ""))
+
+
+def raw_customer_label_evidence(subject: str, raw_body: str) -> list[dict] | None:
+    """Customer-label candidates captured from the email's original
+    characters (latest message only), for persistence at ingestion as
+    parsed_data["_customer_raw_evidence"]. Classification never reads it
+    (underscore keys are stripped); the authoritative identity path does.
+    None when the raw latest message cannot be aligned."""
+    from services.email_parser import latest_message_raw_text
+
+    raw_latest = latest_message_raw_text(raw_body)
+    if raw_latest is None:
+        return None
+    extracted = extract_operational_fields(subject=subject or "", newest_message=raw_latest)
+    # value is the label as normalized text would spell it (the fallback the
+    # identity rule may use when the raw spelling names no master record);
+    # raw_value is the original spelling.
+    return [
+        {"field": "Customer", "value": _clean(normalize_label_text(c.get("raw_value") or c.get("value"))),
+         "raw_value": c.get("raw_value") or c.get("value"),
+         "source": c.get("source"), "method": c.get("method"), "valid": bool(c.get("valid"))}
+        for c in extracted["candidates"] if c.get("field") == "Customer"
     ]
 
-    for search_key, column, points, label in checks:
-        needle = safe_str(search.get(search_key, "")).upper()
-        haystack = _row_match_text(row, column)
 
-        if needle and haystack and (needle == haystack or needle in haystack):
-            score = max(score, points)
-            reasons.append(label)
+def email_customer_evidence(parsed: dict | None, subject: str = "", body: str = "") -> CustomerEvidence:
+    """customer_evidence() using the shared extractor on the email text."""
+    extracted = extract_operational_fields(
+        subject=subject, newest_message=extract_latest_email_body(body, include_signature=False),
+    )
+    return customer_evidence(parsed, extracted["candidates"], has_text=bool(subject or body))
 
-    customer = safe_str(search.get("customer", "")).lower()
-    row_customer = safe_str(row.get("customer", "")).lower()
 
-    date_hint = safe_str(search.get("date", ""))
-    row_date = safe_str(row.get("delivery_need_date", ""))
-    date_matches = bool(date_hint and date_hint in row_date)
+def resolve_load_match(
+    tokens: dict,
+    parsed: dict | None = None,
+    subject: str = "",
+    body: str = "",
+    *,
+    conn=None,
+    confirmed_customer: str | None = None,
+) -> LoadMatch:
+    """Resolve exact operational identifiers in customer scope.
 
-    if customer and len(customer) >= 4 and customer in row_customer:
-        score = max(score, 55)
-        reasons.append("Customer")
+    Retrieve all matching rows before deciding uniqueness. List-display
+    limits, row recency, and weak similarity cannot break a tie.
+    """
+    parsed = parsed or {}
+    extracted = extract_operational_fields(subject=subject, newest_message=extract_latest_email_body(body, include_signature=False))
+    evidence = [*extracted["candidates"], *(parsed.get("_field_candidates") or [])]
+    identifiers = {}
+    for column, (field, _) in _IDENTIFIERS.items():
+        values = {
+            _normalized(value) for value in (tokens.get(column), parsed.get(field))
+            if _normalized(value)
+        }
+        # Check every validated booking label before using the selected value.
+        # Container lists and reference provenance remain in the parser output.
+        if column == "booking_number":
+            values.update(
+                _normalized(candidate["value"]) for candidate in evidence
+                if isinstance(candidate, dict) and candidate.get("field") == field
+                and candidate.get("valid") and candidate.get("source") != "quoted_history"
+                and _normalized(candidate.get("value"))
+            )
+        if len(values) > 1:
+            return LoadMatch("conflicting_identifiers")
+        if values:
+            identifiers[column] = next(iter(values))
 
-        if date_matches:
-            score = max(score, 82)
-            reasons.append("Date")
+    load_id = _extract_load_id_hint(f"{subject} {body}")
+    if not identifiers and not load_id:
+        return LoadMatch("insufficient_evidence")
 
-    elif date_matches:
-        score = max(score, 45)
-        reasons.append("Date")
+    predicates = [f"upper(btrim({column})) = :{column}" for column in identifiers]
+    params = dict(identifiers)
+    if load_id:
+        predicates.append("(cast(id as text) = :load_id or upper(btrim(load_id)) = :load_id)")
+        params["load_id"] = load_id
+    sql = (
+        "select id, load_id, booking_number, container_number, reference_number, customer, "
+        "status, driver_name, pickup_appointment, delivery_appointment, vessel_name "
+        f"from loads where {' or '.join(predicates)} order by id"
+    )
+    try:
+        if conn is None:
+            rows = read_df(sql, params).to_dict("records")
+        else:
+            rows = conn.execute(text(sql), params).mappings().all()
+    except Exception:
+        return LoadMatch("lookup_unavailable")
 
-    return score, reasons
+    if confirmed_customer is not None:
+        status, customer = "verified", customer_identity_key(confirmed_customer)
+    else:
+        found = customer_evidence(parsed, extracted["candidates"], has_text=bool(subject or body))
+        status, customer = found.status, found.customer
+    if status == "conflicting":
+        # Contradictory explicit customer labels: surface candidates for
+        # review only - no routing, never a mutation.
+        return LoadMatch("conflicting_customer", tuple(_candidates(rows, identifiers, load_id)))
+    if not customer:
+        return LoadMatch("unresolved_customer")
+    if not rows:
+        return LoadMatch("no_match")
+    verified = status == "verified"
+
+    if not verified:
+        # Weak sender-derived customer: it can neither scope nor contradict.
+        # Surface exact-identifier candidates for review; never choose
+        # between loads, never authorize a mutation.
+        candidates = _candidates(rows, identifiers, load_id)
+        if not candidates:
+            return LoadMatch("conflicting_identifiers")
+        if len(candidates) > 1:
+            return LoadMatch("ambiguous", tuple(candidates))
+        return LoadMatch("unverified_customer", tuple(candidates), corroborated=len(identifiers) >= 2)
+
+    scoped = [row for row in rows if customer_identity_key(row.get("customer")) == customer]
+    if not scoped:
+        if any(not customer_identity_key(row.get("customer")) for row in rows):
+            return LoadMatch("unresolved_customer")
+        return LoadMatch("customer_mismatch")
+
+    candidates = _candidates(scoped, identifiers, load_id)
+    if not candidates:
+        return LoadMatch("conflicting_identifiers")
+    return LoadMatch("unique_match" if len(candidates) == 1 else "ambiguous", tuple(candidates))
+
+
+def _candidates(rows, identifiers: dict, load_id: str) -> list[dict]:
+    """Rows that match every supplied exact identifier (and load-ID hint)."""
+    candidates = []
+    for row in rows:
+        matches = [
+            (field, score) for column, (field, score) in _IDENTIFIERS.items()
+            if column in identifiers and _normalized(row.get(column)) == identifiers[column]
+        ]
+        if len(matches) != len(identifiers):
+            continue
+        if load_id:
+            if load_id not in {str(row["id"]), _normalized(row.get("load_id"))}:
+                continue
+            matches.append(("Load ID", 95))
+        candidates.append({
+            "Load ID": int(row["id"]),
+            "External Load ID": safe_str(row.get("load_id")),
+            "Booking Number": safe_str(row.get("booking_number")),
+            "Container Number": safe_str(row.get("container_number")),
+            "Reference Number": safe_str(row.get("reference_number")),
+            "Customer": safe_str(row.get("customer")),
+            "Status": safe_str(row.get("status")),
+            "Driver": safe_str(row.get("driver_name")),
+            "Pickup Appointment": safe_str(row.get("pickup_appointment")),
+            "Delivery Appointment": safe_str(row.get("delivery_appointment")),
+            "Vessel": safe_str(row.get("vessel_name")),
+            "Match Score": max(score for _, score in matches),
+            "Match Reason": ", ".join(field for field, _ in matches),
+        })
+    return candidates
 
 
 def find_load_match_candidates(
-    tokens: dict,
-    parsed: dict | None = None,
-    subject: str = "",
-    body: str = "",
-    limit: int = 5,
+    tokens: dict, parsed: dict | None = None, subject: str = "", body: str = "", limit: int = 5,
 ) -> list[dict]:
-    parsed = parsed or {}
-    text = f"{subject or ''} {body or ''} {parsed}"
-
-    columns = existing_load_columns()
-
-    select_columns = [
-        column
-        for column in [
-            "id",
-            "load_id",
-            "booking_number",
-            "reference_number",
-            "container_number",
-            "customer",
-            "delivery_need_date",
-            "status",
-            "driver_name",
-            "pickup_appointment",
-            "delivery_appointment",
-            "vessel_name",
-            "updated_at",
-        ]
-        if column in columns
-    ]
-
-    if "id" not in select_columns:
-        return []
-
-    search = {
-        "booking": safe_str(tokens.get("booking_number") or parsed.get("Booking Number", "")),
-        "container": safe_str(tokens.get("container_number") or parsed.get("Container Number", "")),
-        "reference": safe_str(tokens.get("reference_number") or parsed.get("Reference Number", "")),
-        "load_id": _extract_load_id_hint(text),
-        "customer": safe_str(parsed.get("Customer", "")),
-        "date": _extract_date_hint(text),
-        "vessel": safe_str(parsed.get("Vessel", "") or parsed.get("Vessel Name", "")),
-    }
-
-    conditions: list[str] = []
-    params: dict[str, Any] = {"limit": max(int(limit) * 4, 20)}
-
-    if search["booking"] and "booking_number" in columns:
-        conditions.append("lower(coalesce(booking_number, '')) like lower(:booking_like)")
-        params["booking_like"] = f"%{search['booking']}%"
-
-    if search["container"] and "container_number" in columns:
-        conditions.append("lower(coalesce(container_number, '')) like lower(:container_like)")
-        params["container_like"] = f"%{search['container']}%"
-
-    if search["reference"] and "reference_number" in columns:
-        conditions.append("lower(coalesce(reference_number, '')) like lower(:reference_like)")
-        params["reference_like"] = f"%{search['reference']}%"
-
-    if search["load_id"]:
-        conditions.append("cast(id as text) = :load_id")
-        params["load_id"] = search["load_id"]
-
-        if "load_id" in columns:
-            conditions.append("lower(coalesce(load_id, '')) = lower(:external_load_id)")
-            params["external_load_id"] = search["load_id"]
-
-    if search["customer"] and len(search["customer"]) >= 4 and "customer" in columns:
-        conditions.append("lower(coalesce(customer, '')) like lower(:customer_like)")
-        params["customer_like"] = f"%{search['customer']}%"
-
-    if search["vessel"] and "vessel_name" in columns:
-        conditions.append("lower(coalesce(vessel_name, '')) like lower(:vessel_like)")
-        params["vessel_like"] = f"%{search['vessel']}%"
-
-    if not conditions:
-        return []
-
-    order_clause = "updated_at desc nulls last, id desc" if "updated_at" in columns else "id desc"
-
-    try:
-        match_df = read_df(
-            f"""
-            select {", ".join(select_columns)}
-            from loads
-            where {" or ".join(conditions)}
-            order by {order_clause}
-            limit :limit
-            """,
-            params,
-        )
-    except Exception:
-        return []
-
-    candidates: list[dict] = []
-
-    for _, row in match_df.iterrows():
-        row_dict = row.to_dict()
-        score, reasons = _score_load_match_row(row_dict, search)
-
-        if score <= 0:
-            continue
-
-        candidates.append(
-            {
-                "Load ID": int(row_dict["id"]),
-                "External Load ID": safe_str(row_dict.get("load_id", "")),
-                "Booking Number": safe_str(row_dict.get("booking_number", "")),
-                "Container Number": safe_str(row_dict.get("container_number", "")),
-                "Reference Number": safe_str(row_dict.get("reference_number", "")),
-                "Customer": safe_str(row_dict.get("customer", "")),
-                "Status": safe_str(row_dict.get("status", "")),
-                "Driver": safe_str(row_dict.get("driver_name", "")),
-                "Pickup Appointment": safe_str(row_dict.get("pickup_appointment", "")),
-                "Delivery Appointment": safe_str(row_dict.get("delivery_appointment", "")),
-                "Vessel": safe_str(row_dict.get("vessel_name", "")),
-                "Match Score": int(score),
-                "Match Reason": ", ".join(reasons),
-            }
-        )
-
-    candidates = sorted(candidates, key=lambda item: item["Match Score"], reverse=True)
-    return candidates[: int(limit)]
+    return list(resolve_load_match(tokens, parsed, subject, body).candidates[:limit])
 
 
 def find_matching_load(
-    tokens: dict,
-    parsed: dict | None = None,
-    subject: str = "",
-    body: str = "",
+    tokens: dict, parsed: dict | None = None, subject: str = "", body: str = "",
 ) -> tuple[int | None, int]:
-    candidates = find_load_match_candidates(
-        tokens,
-        parsed=parsed,
-        subject=subject,
-        body=body,
-        limit=5,
-    )
-
-    if not candidates:
-        return None, 0
-
-    top = candidates[0]
-    top_score = int(top.get("Match Score", 0) or 0)
-    second_score = int(candidates[1].get("Match Score", 0) or 0) if len(candidates) > 1 else 0
-
-    if top_score >= 90 and top_score - second_score >= 5:
-        return int(top["Load ID"]), top_score
-
-    if top_score >= 98:
-        return int(top["Load ID"]), top_score
-
-    return None, top_score
+    result = resolve_load_match(tokens, parsed, subject, body)
+    return result.load_id, result.confidence
 
 
 def _clean_ai_context_value(value: Any) -> str:

@@ -1,0 +1,172 @@
+"""Server-side record of a dispatcher's explicit customer confirmation for an
+email work item (EI-1A). Stored in the existing dispatcher_actions table;
+application.work_items.customer_confirmation is the only writer of this
+action type, so a row here is authoritative server state, never client input.
+"""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from typing import Any
+
+from sqlalchemy import text
+
+ACTION_TYPE = "work_item_customer_confirmed"
+ACTION_STATUS = "Confirmed"
+
+
+def _identity_key_sql(expression: str) -> str:
+    """Customer identity key computed in PostgreSQL: NFC normalization
+    (canonical equivalence only), whitespace collapsed and trimmed,
+    ASCII-only case folding. Mirrors services.load_matching_service.
+    customer_identity_key, but customer-master identity is decided here,
+    with both sides of every comparison normalized by the same engine."""
+    return (
+        "translate(btrim(regexp_replace(normalize(" + expression + ", NFC), '[[:space:]]+', ' ', 'g')), "
+        "'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+    )
+
+
+def find_customer_matches(conn, customer: str) -> list:
+    """Customer-master records whose identity key equals the typed name's.
+    Returns at most two rows so callers can reject ambiguity."""
+    return conn.execute(text(f"""
+        select id, company_name from customers
+        where {_identity_key_sql('company_name')} = {_identity_key_sql('cast(:name as text)')}
+        order by id
+        limit 2
+        for share
+    """), {"name": customer}).mappings().all()
+
+
+def get_customer(conn, customer_id: int):
+    """The customer-master record (stable ID and canonical name), locked."""
+    return conn.execute(text("""
+        select id, company_name from customers where id = :id for share
+    """), {"id": int(customer_id)}).mappings().first()
+
+
+def customer_matches_record(conn, customer_id: int, name: str) -> bool:
+    """Whether ``name`` denotes exactly this customer-master record, decided
+    in PostgreSQL by the same identity key."""
+    return conn.execute(text(f"""
+        select exists (
+            select 1 from customers
+            where id = :id and {_identity_key_sql('company_name')} = {_identity_key_sql('cast(:name as text)')}
+        )
+    """), {"id": int(customer_id), "name": name}).scalar_one()
+
+
+def resolve_customer_id(conn, name: str | None) -> tuple[str, int | None]:
+    """Resolve a stored customer name to exactly one customer-master ID, in
+    PostgreSQL: ("resolved", id), ("unresolved", None) or ("ambiguous", None)."""
+    if not (name or "").strip():
+        return "unresolved", None
+    matches = find_customer_matches(conn, name)
+    if not matches:
+        return "unresolved", None
+    if len(matches) > 1:
+        return "ambiguous", None
+    return "resolved", int(matches[0]["id"])
+
+
+def load_customer_ownership(conn, load_id: int, *, lock: bool = True) -> tuple[str, int | None, str]:
+    """(status, customer-master ID, stored name) for a load's customer.
+    Loads store only a customer name, so ownership is resolved uniquely
+    against the customer master.
+
+    Only mutation guards call this, so the load row is locked FOR NO KEY
+    UPDATE - the lock the following UPDATE needs. A FOR SHARE lock here let
+    two concurrent commands on one load both hold it and then deadlock when
+    each upgraded to write; now the second waits for the first to commit."""
+    # lock=False only for read paths (routing and capability hints) that
+    # never write the load.
+    stored = conn.execute(text("select customer from loads where id = :id" + (" for no key update" if lock else "")),
+                          {"id": int(load_id)}).scalar_one_or_none()
+    status, customer_id = resolve_customer_id(conn, stored)
+    return status, customer_id, stored or ""
+
+
+def normalization_collision_ids(conn, name: str) -> list[int]:
+    """IDs of customer-master records that ingestion normalization makes
+    indistinguishable from ``name`` (same normalized_label_key). Prefiltered
+    in PostgreSQL by the record's ASCII letters and digits after NFC and
+    U+200B removal - normalization only rewrites or removes non-alphanumeric
+    characters, so records sharing the key share that sequence - then
+    decided by the exact Python key. More than one ID means normalized text
+    alone cannot say which customer an email named."""
+    from services.load_matching_service import normalized_label_key
+
+    key = normalized_label_key(name)
+    if not key:
+        return []
+    ascii_alnum = re.sub(r"[^A-Za-z0-9]", "", unicodedata.normalize("NFC", (name or "").replace("\u200b", ""))).upper()
+    rows = conn.execute(text("""
+        select id, company_name from customers
+        where upper(regexp_replace(normalize(replace(company_name, U&'\\200B', ''), NFC), '[^A-Za-z0-9]', '', 'g'))
+              = :ascii_alnum
+    """), {"ascii_alnum": ascii_alnum}).all()
+    return sorted(int(row.id) for row in rows if normalized_label_key(row.company_name) == key)
+
+
+def same_customer_identity(conn, first: str, second: str) -> bool:
+    """Whether two names are the same customer identity under the single
+    PostgreSQL identity key (used where neither side is a master record)."""
+    return conn.execute(text(
+        f"select {_identity_key_sql('cast(:a as text)')} = {_identity_key_sql('cast(:b as text)')}"
+    ), {"a": first or "", "b": second or ""}).scalar_one()
+
+
+def identity_key(conn, name: str) -> str:
+    """The PostgreSQL customer identity key of a name (single rule)."""
+    return conn.execute(text(f"select {_identity_key_sql('cast(:n as text)')}"), {"n": name or ""}).scalar_one()
+
+
+def distinct_identity_count(conn, names) -> int:
+    """How many distinct customer identities a set of names denotes, decided
+    by the PostgreSQL identity key."""
+    names = [n for n in (names or []) if (n or "").strip()]
+    if not names:
+        return 0
+    return conn.execute(text(f"""
+        select count(distinct {_identity_key_sql('name')})
+        from unnest(cast(:names as text[])) as name
+    """), {"names": names}).scalar_one()
+
+
+def insert_confirmation(
+    conn, *, intake_id: int, actor: str, role: str, customer: str, normalized_customer: str,
+    evidence_fingerprint: str, evidence_status: str, claims: list[dict[str, Any]], customer_id: int,
+) -> int:
+    metadata = {
+        "customer_id": customer_id,
+        "customer": customer,
+        "normalized_customer": normalized_customer,
+        "evidence_fingerprint": evidence_fingerprint,
+        "evidence_status": evidence_status,
+        "claims": claims,
+        "role": role,
+    }
+    return conn.execute(text("""
+        insert into dispatcher_actions (action_type, action_status, action_summary, intake_id, actor, metadata)
+        values (:type, :status, :summary, :intake, :actor, cast(:metadata as jsonb))
+        returning id
+    """), {
+        "type": ACTION_TYPE, "status": ACTION_STATUS, "intake": intake_id, "actor": actor,
+        "summary": f"Customer confirmed: {customer}", "metadata": json.dumps(metadata, default=str),
+    }).scalar_one()
+
+
+def latest_confirmation(conn, intake_id: int) -> dict[str, Any] | None:
+    row = conn.execute(text("""
+        select id, actor, metadata, created_at from dispatcher_actions
+        where intake_id = :intake and action_type = :type and action_status = :status
+        order by id desc limit 1
+    """), {"intake": intake_id, "type": ACTION_TYPE, "status": ACTION_STATUS}).mappings().first()
+    if row is None:
+        return None
+    metadata = row["metadata"]
+    if isinstance(metadata, str):
+        metadata = json.loads(metadata)
+    return {"id": row["id"], "actor": row["actor"], "created_at": row["created_at"], **(metadata or {})}

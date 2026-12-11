@@ -79,48 +79,76 @@ def bigint(engine) -> dict:
     return {"tag": tag, "rows": rows}
 
 
+# EI-1A (PR #29): an email load action needs verified customer evidence and an
+# exact operational identifier naming the load. The mutation rows carry
+# both: a customer-master record, loads owned by it with their own bookings,
+# and an email that labels the customer and names the target's booking.
+# Subjects are fixed: a hex tag in a subject can be read as a reference.
+SHIPPER = "Synthetic Web Shipper"
+SENDER = "dispatch@shipper.example"
+
+
+def _authorized_email(conn, subject: str, booking: str, extra: dict | None = None) -> tuple[str, str]:
+    from services.email_parser import parse_email_text
+
+    conn.execute(text("insert into customers (company_name) select :n where not exists "
+                      "(select 1 from customers where company_name = :n)"), {"n": SHIPPER})
+    body = f"Customer: {SHIPPER}\nBooking Number: {booking}\n" + "".join(
+        f"{key}: {value}\n" for key, value in (extra or {}).items())
+    return body, json.dumps(parse_email_text(subject, body, SENDER), default=str)
+
+
+def _loads(conn, *ids: int) -> list[str]:
+    bookings = []
+    for load_id in ids:
+        booking = f"GCR-{uuid4().hex[:5].upper()}{uuid4().int % 10}"
+        conn.execute(text("insert into loads (id, booking_number, customer, status) values (:i, :b, :c, 'New')"),
+                     {"i": load_id, "b": booking, "c": SHIPPER})
+        bookings.append(booking)
+    return bookings
+
+
 def bigint_update(engine) -> dict:
     """A work item matched to load 2**53 + 3 beside load 2**53 + 4, the value
     a JavaScript number rounds 2**53 + 3 to. (2**53 and 2**53 + 1 are taken
-    by the bigint() rows.) Both loads start with no warehouse; the work item
-    proposes one. IDs are printed as strings."""
+    by the bigint() rows.) Both loads start with no warehouse; the email
+    proposes one for the target. IDs are printed as strings."""
     tag = f"WEBMUT-{uuid4().hex[:8].upper()}"
     target, neighbour = 2**53 + 3, 2**53 + 4
+    warehouse = f"{tag}-WH"
     with engine.begin() as conn:
-        for load_id, suffix in ((target, "A"), (neighbour, "B")):
-            conn.execute(text("insert into loads (id, booking_number, customer, status) "
-                              "values (:i, :b, 'Synthetic', 'New')"), {"i": load_id, "b": f"{tag}-{suffix}"})
+        target_booking, _ = _loads(conn, target, neighbour)
+        body, parsed = _authorized_email(conn, "Delivery update", target_booking, {"Warehouse": warehouse})
         intake = conn.execute(text("""
-            insert into order_intake (source, source_subject, intake_status, review_status, request_type,
-                                      work_queue, matched_load_id, parsed_data, source_received_at,
-                                      conversation_key)
-            values ('operations_email', :subject, 'Synced', 'Open', 'Booking Update', 'Existing Load Updates',
-                    :load, cast(:parsed as jsonb), now(), :tag)
+            insert into order_intake (source, source_subject, source_sender, raw_text, parsed_data, intake_status,
+                                      review_status, request_type, work_queue, matched_load_id,
+                                      source_received_at, conversation_key)
+            values ('operations_email', 'Delivery update', :sender, :body, cast(:parsed as jsonb), 'Synced',
+                    'Open', 'Booking Update', 'Existing Load Updates', :load, now(), :tag)
             returning id
-        """), {"subject": f"{tag} update", "load": target, "tag": tag,
-               "parsed": json.dumps({"Warehouse": f"{tag}-WH"})}).scalar_one()
+        """), {"sender": SENDER, "body": body, "parsed": parsed, "load": target, "tag": tag}).scalar_one()
     return {"tag": tag, "intake": str(intake), "target": str(target), "neighbour": str(neighbour),
-            "warehouse": f"{tag}-WH"}
+            "warehouse": warehouse}
 
 
 def bigint_link(engine) -> dict:
     """An unmatched work item plus load 2**53 + 7 and the load a JavaScript
-    number rounds it to (float64 rounding, same as Python's float()). IDs are
-    printed as strings."""
+    number rounds it to (float64 rounding, same as Python's float()). The
+    email names the target's booking. IDs are printed as strings."""
     tag = f"WEBLINK-{uuid4().hex[:8].upper()}"
     target = 2**53 + 7
     neighbour = int(float(target))
     assert neighbour != target
     with engine.begin() as conn:
-        for load_id, suffix in ((target, "A"), (neighbour, "B")):
-            conn.execute(text("insert into loads (id, booking_number, customer, status) "
-                              "values (:i, :b, 'Synthetic', 'New')"), {"i": load_id, "b": f"{tag}-{suffix}"})
+        target_booking, _ = _loads(conn, target, neighbour)
+        body, parsed = _authorized_email(conn, "Booking follow-up", target_booking)
         intake = conn.execute(text("""
-            insert into order_intake (source, source_subject, intake_status, review_status, request_type,
-                                      work_queue, source_received_at, conversation_key)
-            values ('operations_email', :subject, 'Synced', 'Open', 'New Booking', 'New Orders', now(), :tag)
+            insert into order_intake (source, source_subject, source_sender, raw_text, parsed_data, intake_status,
+                                      review_status, request_type, work_queue, source_received_at, conversation_key)
+            values ('operations_email', 'Booking follow-up', :sender, :body, cast(:parsed as jsonb), 'Synced',
+                    'Open', 'New Booking', 'New Orders', now(), :tag)
             returning id
-        """), {"subject": f"{tag} link", "tag": tag}).scalar_one()
+        """), {"sender": SENDER, "body": body, "parsed": parsed, "tag": tag}).scalar_one()
     return {"tag": tag, "intake": str(intake), "target": str(target), "neighbour": str(neighbour)}
 
 

@@ -1,0 +1,1331 @@
+# Reconstructed EI-1A plan and evidence
+
+**Integrated with EI-PREREQ-01 on `feat/ei1a-movement-integration`
+(2026-12-08); see "Integration with EI-PREREQ-01" below. Independent
+certification still pending.** The original checkpoint text follows.
+
+**Checkpoint HOLD. Independent certification pending.** This is a clean
+reconstruction based on master `978ce8abdd69dac47fa155cb29b4147542bb5371`.
+The original reviewed commit `b0120ec758a3be025d0e704d839f566b9694d4b4`,
+its corrections, and the original review report were unavailable.
+
+## Original independent findings
+
+The owner supplied the following wording for the original findings. Both
+remain open for independent verification against this reconstruction.
+
+- **P1-01:** Conflicting booking labels EI-5201 and EI-5202 collapsed into one identifier, allowing an incorrect warehouse update.
+- **P1-02:** Customer lookup unavailable, but a direct authenticated create-load request inserted a load, while Streamlit permitted creation.
+
+## Baseline reproductions
+
+| Synthetic probe | Result on the verified baseline |
+| --- | --- |
+| Two loads with the same exact booking and customer | Returning IDs 2 then 1 selected 2 at 100. Reversing the rows selected 1 at 100. |
+| QA-BOOK-123 against an unrelated customer's X-QA-BOOK-123-Z | Selected load 3 at 100. |
+| Empty query vs. injected lookup failure | Both returned `(None, 0)`. |
+| Booking labels QA-BOOK-123 and QA-BOOK-456 | The match token projection returned the first. The shared field parser can retain both candidates, so the observable loss is at the matcher boundary. |
+| Email-originated intake creation during injected lookup failure | The isolated writer spy received one insert call and returned a new load result. |
+
+## Separately reproduced baseline child-creation defect
+
+The existing CASE-006 PostgreSQL test on untouched master reported four
+load IDs but persisted one child. The assertion `containers_created == 4`
+received 1. This is a separate baseline finding from P1-01 and P1-02.
+The checkpoint includes no child identity correction.
+
+## Reconstructed work in progress
+
+The resolver uses exact identifier matches with stable ordering and separates
+unique, ambiguous, conflicting, mismatched customer, unresolved customer,
+insufficient evidence, no-match and lookup-unavailable outcomes. It checks
+valid booking-label evidence before selecting a load. Inbox classification
+uses the same resolver result for its candidate list and selected load.
+
+The current single-load guards re-evaluate the persisted email intake under
+the caller's transaction for create, update and explicit link operations.
+The Inbox attachment update checks the same boundary. Direct API probes
+exercise conflict, unavailable lookup, tampered target, successful creation,
+idempotent retry and authorized update. The comparison uses full persisted
+rows from the run-owned database across the affected business tables.
+
+## Owner decisions and remaining certification
+
+The baseline child action calls the single-load path repeatedly with the
+same `source_intake_id`. Its unique index makes all calls resolve to the
+same row, and the later sequence update retags that row. The existing
+`(parent_booking_key, container_sequence)` index supports a distinct
+per-child identity. Decide whether one source-intake link on a representative
+load plus the booking-group relationship is sufficient provenance for the
+other children, or each child must retain a direct source-intake link. The
+latter requires an approved change to the relationship or uniqueness model.
+The reconstruction has not changed either contract or certified the child path.
+
+Verify the exact P1-01 conflicting-label warehouse-update scenario and
+the P1-02 customer-lookup outage through both the direct authenticated
+API and Streamlit approval. The current PostgreSQL evidence includes an
+injected load lookup interruption, so it does not independently close
+the original customer-lookup finding. Genuine browser-to-FastAPI approval,
+complete document and booking-group acceptance, and fresh independent
+review of both P1 findings remain outstanding. In-process
+FastAPI/PostgreSQL tests cover the single-load API only. No independent
+certification is carried forward. EI-1B/C/D remain outside scope.
+
+## Reproduction commands
+
+Use an initially empty disposable PostgreSQL database bound to literal
+loopback with independent identity verification. Set
+`INBOX_CERTIFICATION_DATABASE_URL` and
+`INBOX_CERTIFICATION_DATABASE_IDENTITY` to the scratch target and its
+exact host, port and database. Set `CALITRANS_QA_DATABASE_IDENTITY` to the
+same identity and `CALITRANS_ALLOW_QA_DATA=YES_I_UNDERSTAND_QA_DATA_ONLY`.
+The baseline child case truncates only its own disposable test data.
+Destroy the run-owned instance and volume after the run.
+
+```bash
+.venv/bin/python -m pytest -q tests/test_ei1a_email_matching.py
+.venv/bin/python -m pytest -q tests/integration/operations_inbox/test_ei1a_commands.py
+# Run from the verified baseline checkout on its own fresh disposable instance.
+.venv/bin/python -m pytest -q tests/integration/operations_inbox/test_case_006_one_booking_four_containers.py -k exactly_four
+```
+
+Browser certification command is pending. This baseline has no committed
+Stage A live browser harness.
+
+## Technical debt
+
+The mixed work-item list can promote nullable integer IDs (including
+`matched_load_id` and `case_id`) to Pandas NaN. The truthiness checks in
+`get_work_item_queue_page` may then reach `int(NaN)`. Normalize nullable
+scalars before model construction in a separate change.
+
+## Local execution log
+
+- Initial targeted suite had 217 passes and three fixture or stub failures.
+  Full-suite attempt 1 stopped at collection on a missing compatibility
+  export. Attempt 2 had 1,604 passes, seven SQLite fixture failures and
+  112 skips. The fixtures and compatibility export were updated. The final
+  targeted run passed 231 tests.
+- Final backend suite passed 1,615 with 113 skips without a configured
+  database. The Starlette TestClient deprecation warning remains.
+- The first new disposable PostgreSQL probe failed on the test's assumption
+  about the API error envelope. The second passed. It verified a 409 with
+  no database row changes on booking conflicts and lookup failure, a
+  rejected mismatched update target, authorized creation and update, and
+  a same-intake retry with no additional writes.
+- The baseline child test failed on its first disposable invocation with
+  one persisted child instead of four. Each PostgreSQL invocation verified
+  an initially empty loopback PostgreSQL 17 target and removed its owned
+  container and anonymous volume, including the failing invocations.
+
+## Integration with EI-PREREQ-01 (2026-12-08)
+
+**Branch and history.** `feat/ei1a-movement-integration` was created from
+master `566abb07dc426bb05d12984c71d42f8245318ece`, which includes PR #28.
+The checkpoint `746397200eb3a9979151af9eb55a22eb83804cd4` was cherry-picked
+with `-x`, keeping its author; the checkpoint branch is unchanged. Only
+`SESSION_HANDOFF.md` conflicted (both sides added it). Both histories are
+kept verbatim. Every automatically merged test was inspected. One mocked unit
+test (`test_document_or_inbox_create_cannot_write_during_lookup_outage`)
+gained a slot for the new child-mode query.
+
+**PR #28 stays authoritative.** The atomic `approve_container_movements`
+command, the slot-aware schema (`source_movement_slot`, the partial unique
+indexes and the immutable-identity / creation-mode trigger) and every PR #28
+safeguard are unchanged. Those safeguards are authorization, request type,
+lifecycle stage and status, ownership, confirmation, existing links and exact
+retry. The open provenance question above is resolved by PR #28: every child
+keeps a direct `source_intake_id`, distinguished by its stable slot.
+
+**Integration changes.**
+1. `create_load_from_intake_with_status`: the single-load retry matches only
+   `source_movement_slot IS NULL`. If the intake already has child movements,
+   the call raises `ConflictError` before any match or write. The
+   checkpoint's unscoped lookup raised `MultipleResultsFound` here, which was
+   reproduced.
+2. Mixed modes are rejected both ways with zero writes: single after child
+   (item 1) and child after single (PR #28's existing-row check). The
+   database trigger remains the authority under concurrency.
+3. `approve_container_movements` runs `require_email_load_match` for
+   email-sourced intakes, under the existing draft-then-intake locks.
+   - It runs after PR #28's checks and before the first child write.
+   - The evidence passed is the confirmed draft's customer, booking and
+     reference.
+   - New movements require a successful `no_match`. Conflicting labels,
+     `unique_match`, `ambiguous`, `customer_mismatch`, unresolved customer
+     evidence and `lookup_unavailable` stop it with zero writes.
+   - Exact retries return earlier and perform no lookup (asserted by
+     counting resolver statements).
+
+The resolver, parser evidence (including conflicting booking labels) and the
+no-match versus lookup-unavailable distinction are the checkpoint's own
+code, unchanged.
+
+**Entry points verified.**
+
+| Entry point | Evidence |
+|---|---|
+| Web (genuine browser to FastAPI) | Playwright: P1-01 update blocked; ambiguous create blocked; link to a child blocked; valid create gives one slotless load |
+| Direct authenticated API | create, update and link: 409 with zero writes; single-after-child 409; retry idempotent |
+| Streamlit create | `create_load_from_inbox_item` during the lookup outage: blocked, zero writes |
+| Streamlit child approval | Full pending-draft panel AppTests: synthetic (PR #28) and email-sourced (blocked or approved) |
+| Document attachment update | The `render_operations_pdf_panel` guard rejects an ambiguous child target |
+| Explicit link | API link to a child movement: `ambiguous`, zero writes |
+| Child-load creation | Four children with slots 1–4 and direct provenance; lookup-free exact retry; concurrent single-vs-child leaves exactly one mode |
+
+**P1 reproductions** (`tests/integration/operations_inbox/test_ei1a_p1_reproductions.py`,
+self-contained, run unchanged on both trees):
+- **P1-01 on master `566abb0`:** the classifier collapsed EI-5201/EI-5202 to
+  the EI-5201 load at score 100. The authenticated update returned 200 with
+  `updated_fields: ["warehouse"]`. In the browser, Update Load received 200.
+- **P1-01 on the integration:** 409 `conflicting_identifiers`, the warehouse
+  stays blank, the whole-table snapshot is unchanged, and the browser
+  receives 409.
+- **P1-02 on master:** with the customer-scoped load lookup failing, the
+  authenticated create returned 200 and inserted a load, and the Streamlit
+  create path also inserted.
+- **P1-02 on the integration:** both are blocked with `lookup_unavailable`
+  and zero writes. The repository has no separate customer-lookup service:
+  customer scope is applied inside the booking lookup, and the injected
+  failure targets exactly that statement.
+
+**Results** (disposable databases, verified empty, loopback-only, random
+credentials, verified teardown):
+- PostgreSQL suites, including CASE-006, movement approval, EI-1A commands,
+  the P1 reproductions and the integration tests: **150 passed, 3
+  deselected**.
+- Browser: **4 passed** on the integration; P1-01 fails on master (200).
+- Full backend: **1,620 passed, 244 skipped**; compile PASS; `pip check`
+  clean.
+- Web: `tsc` and `eslint` clean; vitest **96 passed**.
+
+**Certification gaps.**
+- `scripts/certify_ei_prereq01.sh` (PostgreSQL 17 in Docker) cannot run
+  here: no Docker daemon or image. All database evidence is from local
+  PostgreSQL 16 clusters with the wrapper's controls.
+- The P1-02 outage cannot be injected into a separate live FastAPI process
+  without a production test hook, so the browser suite does not cover it.
+  It is covered by in-process authenticated API and Streamlit-service tests.
+- Hosted CI skips every PostgreSQL-gated and live-browser test.
+- Fresh independent review of P1-01/P1-02 is still required.
+
+**Confirmed findings (not fixed here).**
+- *Pre-existing, Web (P2):* the Inbox list endpoint returns 500 on mixed
+  nulls. It is recorded separately under "Known issue: mixed-null Inbox list"
+  below.
+- *UX (P3):* the Web inbox shows every 409 as "This item changed since you
+  loaded it", including evidence rejections, so the dispatcher is not told
+  the item needs review. The API message carries the reason.
+- *Nit:* when the email's parsed customer is missing, the guard reports a
+  customer mismatch rather than `unresolved_customer`. It still fails
+  closed.
+- *Scope note:* there is no FastAPI route for child approval; multi-container
+  approval remains Streamlit-only.
+- *P3 (separate, unchanged):* a later email resets an approved draft's state.
+  See "Known issue P3" in
+  [EI_PREREQ_01_MOVEMENT_APPROVAL.md](EI_PREREQ_01_MOVEMENT_APPROVAL.md). No
+  P1/P2 defect required touching it.
+
+## PR #29 review remediation (2026-12-08)
+
+Independent review at `1e128c74ea478881e60c4f2212ddc8ced55d9261` returned
+HOLD on two EI-1A P2 regressions. Only those two were remediated.
+
+**Coverage gap behind both.** The integration's PostgreSQL runs covered only
+CASE-006 from the Inbox case suite. All eleven `test_case_0*` suites now run
+in every disposable-PostgreSQL certification. On the reviewed HEAD,
+CASE-008/009 had 7 failures; on master they had none.
+
+### P2-01: CASE-008/009 existing-load routing
+
+**Customer provenance (traced).**
+- **Sender:** `Elena Martinez <elena.martinez@example.com>`.
+- **Parser:** the email body labels no customer. The parser's last-resort
+  domain fallback sets `Customer = "Example"`, and the shared extractor
+  records no `Customer` candidate.
+- **Draft:** there is none; this is an existing-order update.
+- **Persisted load:** `Gulf Coast Retail Distribution`.
+
+**Defect.** The EI-1A resolver scoped the exact-identifier lookup by
+`"Example"`. It returned `customer_mismatch`, so the email routed as a New
+Booking with no load match. That fails CASE-008's `existing_load_match` and
+`Update Existing Order` expectations, and the CASE-009 equivalents.
+
+**Fix** (`services/load_matching_service.py`,
+`application/work_items/email_matching.py`, classification):
+- **Verified vs weak.** A customer is verified only when a valid, non-quoted
+  `customer_label` or `document_label` candidate carries the same value.
+  Signature, sender-identity and sender-domain values are weak. Candidates
+  come from the shared extractor run on the email text (classification strips
+  underscore keys) plus any persisted `_field_candidates`. With neither text
+  nor candidates, the old strict behaviour applies.
+- **Weak evidence neither scopes nor contradicts a match.** One load matched
+  by at least two independent exact identifiers becomes `unverified_customer`
+  with `corroborated=True`. Classification routes to it for dispatcher review
+  through `routing_load_id`. It is never `unique_match`, so `load_id`, the
+  only value a mutation accepts, stays empty.
+- **Weak abstentions.** A booking-only match does not route. Several loads,
+  or several customers, are `ambiguous`.
+- **Mutations.** A dispatcher-approved customer replaces weak evidence and
+  scopes the guard like verified evidence. If the email labels a customer, it
+  must still equal the approved customer.
+- **Unchanged.** Conflicting-identifier abstention and `lookup_unavailable`.
+  An exact booking number alone never authorizes anything.
+
+**Controls** (`test_ei1a_remediation.py`, real parser and classification):
+- *Positive:* a weak customer routes to a corroborated single load. A labeled
+  customer of the load gives `unique_match`. A dispatcher-confirmed customer
+  updates its own load.
+- *Negative:* a weak customer with booking only does not route. A weak
+  customer across two customers' loads is `ambiguous`. A labeled other
+  customer gives `customer_mismatch`. Conflicting labels and a lookup outage
+  still abstain. A weak or echoed customer cannot authorize an update. A
+  dispatcher-confirmed other customer cannot update the load.
+
+All blocked cases assert an unchanged whole-table snapshot. The checkpoint
+API test's "authorized update" now carries a labeled customer.
+
+### P2-02: overlapping identical creation
+
+**Reproduction.** The first request's transaction is held open just after
+its load insert, so the second request passes the pre-lock retry check.
+It then waited on the intake lock and re-matched the first request's
+committed load as `unique_match`, returning 409.
+
+**Fix** (`services/order_intake.py`). `create_load_from_intake_with_status`
+takes the intake row lock first, with SQLAlchemy `with_for_update()` (the same
+lock the guard, child approval and the movement trigger take). The slot-null
+retry check and the child-mode rejection run after it. A genuine same-intake
+retry returns the original ID with no further writes. Different-intake
+business duplicates (`unique_match`), single-versus-child conflicts,
+authorization and eligibility are unchanged. PR #28's schema and child
+command are untouched.
+
+**Verified.** Both overlapping requests return the same ID. There is exactly
+one slot-null load, one status event and one communication, the intake is
+linked once, and the domain events are identical to a sequential control
+create. A different-intake duplicate gets 409 with zero writes; an
+unauthorized actor gets zero writes. Three repeated runs were stable.
+
+### Evidence
+
+- **First attempts.**
+  - Reproduction at `1e128c7`: 5 of 11 remediation tests failed. These were
+    P2-02, three weak-customer routing cases and the dispatcher-confirmed
+    update.
+  - The first fixed run failed three ways: CASE-008/009 still failed (the
+    classification projection had stripped provenance); the checkpoint API
+    test's unlabeled "authorized update" was blocked; and the P2-02 event
+    comparison collided across aggregate types and stale events.
+  - Each was corrected as described above.
+- **Disposable PostgreSQL 16:** **204 passed, 3 deselected**. This covers all
+  eleven CASE suites, PR #28 movement approval, EI-1A commands, the P1
+  reproductions, the integration tests and the remediation tests.
+- **Live browser to FastAPI:** **4 passed**, with teardown verified.
+- **Backend:** **1,620 passed, 255 skipped**; compile PASS.
+- **Web:** tsc and lint clean; vitest **96 passed**.
+- **Canonical `scripts/certify_ei_prereq01.sh` (PostgreSQL 17):** exit 1. No
+  Docker daemon is available here.
+
+### Remaining findings
+
+- **Weak-customer updates in the Web UI.** The Web inbox sends the parsed
+  (weak) customer back as approved, so a CASE-008-style update from the Web
+  UI is refused until a customer is confirmed. The Web UI has no
+  customer-confirmation control; Streamlit and the API can supply one. This
+  is by design (fail-closed) and needs a product decision.
+- The 409 messaging UX finding, the P3 later-email draft reset and the
+  no-Web-route child approval note above are unchanged.
+
+## PR #29 customer-authorization remediation (2026-12-08)
+
+Review at `1b5203610ec06a8b84726e7a591c94b7d480d438` returned HOLD on three
+customer-evidence P2s. Only those three were remediated.
+
+**Findings, all reproduced on `1b52036` (the adversarial tests returned 200
+where they now return 409).**
+1. *Echo authorization.* With weak (sender-derived) evidence, any
+   `approved_fields.Customer`, including the parser echo the Web UI always
+   sends, became the confirmed scope. A load whose customer equals the
+   sender-derived value could be updated; a bare `Customer` field authorized
+   an update.
+2. *Order-dependent conflicting labels.* With `Customer: A` and
+   `Customer: B`, whichever came first counted as verified, so the
+   contradiction was ignored in both orders.
+3. *Weak-customer creation.* A completed empty lookup (`no_match`) let first
+   creation proceed on sender-derived or absent customer evidence, through the
+   API and Streamlit paths.
+
+**Existing mechanisms reviewed.** No existing mechanism gives independently
+verifiable confirmation:
+- the API draft edit lets any authorized dispatcher overwrite `customer`
+  without recording an actor or evidence;
+- the Streamlit draft save stamps only `dispatcher_confirmed_at`;
+- the parser's draft merge also writes `customer`.
+
+**Contract.**
+- **Claims and status.** `CustomerEvidence` keeps every customer claim
+  (value, source, method, verified) and assigns a status: `verified` (exactly
+  one distinct explicit customer or document label), `conflicting` (two or
+  more, in any order), `weak` or `none`.
+- **Routing.** Unchanged for weak evidence: a single load matched by at least
+  two exact identifiers is routed for review (`unverified_customer`), so
+  CASE-008/009 behave as before. `conflicting_customer` never routes.
+- **Authorization.** Create, update, link and child approval are authorized
+  only by a verified label, or by a current server-side confirmation written
+  by `confirm_work_item_customer`.
+  - That command requires `WORK_ITEM_MANAGE` and is exposed as
+    `POST /api/v1/work-items/{id}/confirm-customer`.
+  - It is stored in the existing `dispatcher_actions` table
+    (`work_item_customer_confirmed`); there is no schema change, and no other
+    code writes it.
+  - Each confirmation records the actor, role and every claim, and is bound
+    to a SHA-256 fingerprint of the subject, body and claims. If the evidence
+    changes, the confirmation is rejected as `customer_confirmation_stale`.
+  - Confirming is refused when the labels conflict, or when the value
+    contradicts a verified label (`customer_evidence_mismatch`).
+- **Client input.** `approved_fields.Customer` can only contradict the
+  authorizing customer (`customer_mismatch`), never supply it. Client flags
+  are ignored.
+- **Ordering preserved.** `conflicting_identifiers`, `lookup_unavailable`,
+  `insufficient_evidence` and `ambiguous` are still reported before customer
+  authorization. P1-01 and P1-02 are unchanged.
+
+**Adversarial coverage** (`test_ei1a_customer_authorization.py`, real
+parser, FastAPI and commands; every rejection asserts an unchanged
+whole-table snapshot including `dispatcher_actions`):
+- an echoed customer cannot update a same-named load or link;
+- client confirmation flags are ignored;
+- contradictory labels in both orders block update, link, confirmation and
+  create, and never route;
+- weak no-match creation is blocked on the API and Streamlit paths, and child
+  approval needs a confirmation;
+- a valid confirmation authorizes create, update and link, with audit rows;
+- a confirmed customer cannot reach another customer's load or contradict a
+  label;
+- accounting gets 403 and anonymous gets 401, with zero writes;
+- stale evidence is rejected and re-confirming succeeds;
+- a lookup outage blocks even with a valid confirmation.
+
+Five existing tests that relied on creating from unverified customers now
+label or confirm their customer.
+
+**Results.**
+- **First attempt:** 212 passed, 3 failed. The three were:
+  - two test-setup errors (the contradictory-label create step sent a
+    different booking, so the identifier conflict correctly fired first);
+  - weak child approval, blocked earlier by PR #28's ownership check (see
+    below).
+- **After correcting the tests, disposable PostgreSQL 16:** **215 passed, 3
+  deselected**. This covers all eleven CASE suites (**49 passed**),
+  movement approval, P1 reproductions, integration, remediation and
+  adversarial tests.
+- **Stability:** the adversarial and concurrency files passed **22 of 22**
+  three times.
+- **Live browser to FastAPI:** **5 passed**. New: a weak-customer Create Load
+  is refused, then an authenticated API confirmation lets the same click
+  succeed with one slotless load.
+- **Backend:** **1,620 passed, 266 skipped**; compile PASS; `pip check`
+  clean.
+- **Web:** tsc and lint clean; vitest **96 passed**; `generated.ts`
+  regenerated with the new contract only.
+- **Canonical `scripts/certify_ei_prereq01.sh` (PostgreSQL 17):** exit 1,
+  because no Docker daemon is available here.
+
+**Confirmed findings, not fixed here.**
+- *PR #28 ownership check versus weak customers.* Resolved by the approved
+  reconciliation below.
+- *Web UI.* There is no customer-confirmation control yet; confirmation is
+  API-only. See EI-1A-WEB-01, which can now build on this server contract.
+- *Unchanged and separate:* the mixed-null Inbox list (below, and draft PR
+  #30), the later-email P3, and the 409 messaging UX.
+
+## Child-approval ownership reconciled with customer confirmation (2026-12-08)
+
+This follows the approved direction at `49b0d781baa16603f03338f79ddefaaa2647ffb0`.
+
+**False rejection, reproduced.**
+- *Setup:* a weak sender-derived customer (`"Example"`), a draft customer
+  correctly set to `Gulf Coast Retail Distribution`, and a valid server-side
+  confirmation of that customer.
+- *Result:* `approve_container_movements` refused with "Intake ownership
+  evidence differs from the confirmed draft".
+- *Cause:* the PR #28 ownership check compared the raw parsed customer with
+  the draft before any authority was considered.
+- *Also affected:* the same check hid the real reasons for contradictory
+  labels and lookup outages. On `49b0d78`, 5 of the 16 new regressions
+  failed.
+
+**Fix.** Ownership is reconciled, not removed.
+- `resolve_customer_authority` in `application/work_items/email_matching.py`
+  is now the single customer resolution shared by `require_email_load_match`
+  and `approve_container_movements`, read under the intake row lock.
+- For email intakes:
+  - contradictory explicit labels block (`conflicting_customer`);
+  - a verified label or a current confirmation must equal the draft
+    customer;
+  - without either, a weak value that differs from the draft is still
+    rejected as an ownership mismatch, and the EI-1A guard rejects the
+    unconfirmed or stale case.
+- Booking-number ownership, and the parsed-customer comparison for non-email
+  sources, are unchanged.
+- So is everything else: request type, lifecycle, link checks, lookup-outage
+  and identifier checks, lookup-free and write-free exact retries, four-child
+  atomicity and stable slots.
+
+**Confirmation storage review.**
+
+| Property | Status |
+|---|---|
+| Actor binding | Records the actor, role and every claim. Reads now also require the recorded role to still carry `WORK_ITEM_MANAGE`, so a row written outside the command with another role is ignored. |
+| Intake binding | Rows are looked up by `intake_id`. The evidence fingerprint now includes the intake ID, so a confirmation never applies to another intake. |
+| Customer validation | Internal whitespace is collapsed and blank values rejected; values over 200 characters are rejected; the value is normalized before binding. |
+| Evidence freshness | The SHA-256 fingerprint covers intake ID, subject, body, status and all customer claims. Any change makes the confirmation stale. |
+| Concurrent confirmations | Serialized on the intake row lock, so IDs follow commit order and the latest committed confirmation wins. Approval reads it under the same lock. |
+
+**Regressions** (`test_ei1a_child_customer_confirmation.py`, actual
+commands, whole-table zero-write snapshots):
+- *Positive:* a weak customer differing from the draft is resolved by a
+  confirmation into four children with stable slots, direct provenance and
+  the draft customer, and the retry is lookup-free and write-free. Missing
+  customer evidence plus a confirmation approves. A whitespace-normalized
+  confirmation approves.
+- *Negative:*
+  - an unconfirmed differing weak customer;
+  - a confirmation that disagrees with the draft;
+  - a verified label that disagrees with the draft (confirming it is also
+    refused);
+  - contradictory labels in both orders (confirmation and approval);
+  - booking ownership with a valid confirmation;
+  - stale confirmations (differing, and same-name);
+  - an unauthorized confirmer;
+  - forged rows (wrong role, other intake);
+  - concurrent confirmations where the latest disagrees;
+  - request type and lifecycle with a valid confirmation;
+  - a lookup outage with a valid confirmation;
+  - invalid customer values.
+
+**Results.**
+- **Reproduction on `49b0d78`:** 5 of 16 failed. **After the fix:** 16 of 16
+  on the first run; 23 with the validation cases.
+- **Disposable PostgreSQL 16:** **236 passed, 3 deselected**; all eleven
+  CASE suites **49 passed**.
+- **Stability:** confirmation, authorization, remediation and movement
+  approval passed **155 of 155** three times.
+- **Live browser:** **5 passed**.
+- **Backend:** **1,620 passed, 287 skipped**; compile PASS.
+- **Canonical PostgreSQL 17 wrapper:** exit 1 (no Docker daemon here).
+
+## PR #29 customer master and load persistence remediation (2026-12-09)
+
+The review of `bfae717` reproduced two failures on disposable PostgreSQL 17.
+A customer absent from the master received an authoritative confirmation.
+First creation after a valid confirmation could persist a null customer when
+the request omitted its Customer field.
+
+- Confirmation resolves the selection to exactly one `customers.company_name`
+  row, ignoring case and whitespace. Missing and ambiguous names are rejected
+  before the confirmation audit insert. The audit records the customer ID and
+  canonical name. Reuse requires a unique current master match and, for new
+  confirmations, the same customer ID. Legacy confirmations remain eligible
+  when their names still resolve uniquely.
+- The `customer_alias` type in company memory supplies AI context. It has no
+  authoritative link to a customer record, so it grants no confirmation
+  authority.
+- The match guard returns the authorized customer under the intake lock.
+  First email-originated single-load and child creation persist that value:
+  the master spelling for a server-side confirmation or the verified claim
+  for explicit evidence. A supplied Customer can contradict the authority
+  but cannot replace it. Child draft ownership, booking identity, exact
+  retries and the existing transaction boundaries still apply.
+- Current-account revalidation for session tokens and confirmation authors
+  remains a separate authorization finding. Web confirmation controls,
+  the mixed-null queue in PR #30 and the later-email P3 remain separate.
+
+**Local verification.** Both original probes failed on the reviewed HEAD.
+First remediation runs on disposable PostgreSQL 17 passed: canonical
+prerequisite 130 passed (3 deselected), all eleven CASE suites 49 passed,
+broader certification 266 passed (3 deselected), focused customer and
+concurrency tests 48 passed, and live browser 5 passed. Backend regression
+passed with 1,620 passed and 292 skipped. TypeScript, ESLint and all 96
+frontend unit tests passed. Rejected confirmation and create tests compared
+whole-table snapshots including the confirmation audit. Scoped local PASS
+for both fixes. Overall EI-1A and Web readiness remain HOLD.
+
+## PR #29 review: customer identity and stale-session remediation (2026-12-09)
+
+Review at `3fc87a48e057f87cdd6955d5c67bcceba7a2ebd1` returned HOLD on two P2s.
+Only those two were remediated.
+
+### P2-01: Unicode customer identity collision
+
+**Defect.**
+- Python `customer_key` used `str.upper()`, which turns `ß` into `SS`.
+- The customer-master query compared that key with PostgreSQL
+  `upper(company_name)`, which leaves `ß` unchanged.
+- So selecting "Straße Logistics" matched only "Strasse Logistics", silently
+  binding the wrong master ID. The resolved name was then persisted on single
+  and child loads.
+
+**Further collisions from the same mix of normalizations.**
+- Straße and Strasse labels collapsed into one "verified" customer instead of
+  conflicting.
+- A Straße confirmation was scoped onto the Strasse customer's load.
+- A Strasse draft passed ownership against a Straße confirmation.
+- Canonically equivalent NFD input was not found.
+- NFC/NFD duplicate master records were not reported as ambiguous.
+- A non-ASCII case variant bound silently.
+
+**Identity contract.**
+- **Authority.** The customer-master ID is the authority. Confirmations store
+  it and are resolved strictly by that ID (`get_customer`), never by
+  re-matching a stored name. The record's current canonical `company_name` is
+  the name that authorizes and is persisted on single and child loads.
+- **Selection.** Selecting a customer happens entirely in PostgreSQL
+  (`find_customer_matches`). One SQL key expression is applied to both the
+  stored name and the raw typed value: `normalize(…, NFC)`, whitespace
+  collapsed and trimmed, and ASCII-only case folding via `translate`.
+  - No Python pre-normalization feeds identity.
+  - Zero matches gives `customer_not_found`; two or more give
+    `customer_ambiguous`.
+- **Comparisons against a confirmed customer** (approved `Customer`, draft
+  customer) also run in PostgreSQL against the record's ID
+  (`customer_matches_record`).
+- **Python-only comparisons.** Names that never leave Python (labels, draft
+  against verified label, load scoping) use the single
+  `customer_identity_key`, with the same rules.
+- **What is preserved and what is excluded.**
+  - ASCII case and whitespace variants still match.
+  - Canonically equivalent Unicode (NFC/NFD) matches.
+  - Compatibility forms (NFKC, such as ligatures) and non-ASCII case variants
+    do not. They fail closed with `customer_not_found` rather than risk a
+    locale-dependent or multi-character case collision.
+- **Unchanged.** Isolation, ownership, idempotency, routing and P1
+  protections are unchanged; earlier confirmations without a `customer_id`
+  are unconfirmed.
+
+### P2-02: stale session creates a new confirmation
+
+**Defect.** Session tokens are signed with the role at issue time and
+checked statelessly for 12 hours. `confirm_work_item_customer` trusted that
+role, so a disabled or demoted dispatcher could still record a new
+authoritative confirmation.
+
+**Fix.**
+- The command share-locks and re-reads the caller's current `app_users` row
+  (`user_repo.lock_current_account`) inside its transaction.
+- It refuses (403, zero writes) unless the account exists, is active and its
+  current role carries `WORK_ITEM_MANAGE`.
+- The audit row records the current database role.
+- A concurrent disable or role change waits on the row lock.
+
+Service tokens and dev-mode actors have no account, so they cannot confirm.
+The durable historical-confirmation policy is unchanged: a confirmation
+recorded while authorized stays valid after a later account change.
+
+### Evidence
+
+- **Reproduction at `3fc87a4`** (18 new tests, UTF-8 PostgreSQL): **12
+  failed**, all attributable to the two P2s. The first attempt also showed
+  test-isolation failures, because `customers` is not in the harness reset
+  set; the new file truncates it.
+- **After the fix:** 18 of 18. The full certification first reported 17
+  failures, all `AuthorizationError` from tests whose synthetic actors had no
+  account. They now provision real active accounts through the harness's
+  `ensure_app_user`.
+- **Disposable PostgreSQL 16 (UTF-8, C.UTF-8):** **259 passed, 3
+  deselected**. All eleven CASE suites gave **49 passed**.
+- **Stability:** the identity, confirmation, authorization and remediation
+  files passed **66 of 66** three times.
+- **Authentication, session and permission tests:** **236 passed**.
+- **Live browser:** **5 passed**.
+- **Backend:** **1,620 passed, 310 skipped**; compile PASS.
+- **Canonical PostgreSQL 17 wrapper:** exit 1. Docker Hub is blocked by the
+  network allowlist (rechecked this session).
+- **Correction to earlier evidence:** the authoring environment's earlier
+  disposable clusters defaulted to `SQL_ASCII`. From this round on they are
+  UTF-8, matching the `postgres:17` image, and the identity tests assert UTF-8.
+
+## PR #29 review: load customer-ownership identity (2026-12-09)
+
+Review at `299f6db9fc7cd5094598a08b3f7a247edea21be3` returned HOLD on one P2.
+
+**Reproduction** (disposable PostgreSQL, UTF-8, `en_US.UTF-8`, matching the
+`postgres:17` image's locale):
+- *Setup:* customer A is `Harbor\u00a0Logistics` (nonbreaking space) and
+  customer B is `Harbor Logistics`. Customer A is confirmed through
+  `confirm_work_item_customer`, then B's load is updated without a client
+  `Customer` field.
+- *Result:* the update was **allowed (200)**, in both directions.
+- *Same substitution elsewhere:* through link-load, the document-attachment
+  guard, and three concurrent cross-customer updates (all 200). Contradictory
+  A/B labels merged into one customer, and ambiguous legacy ownership was not
+  detected.
+- *Already safe:* child approval, whose confirmed-customer comparison already
+  ran by ID in PostgreSQL.
+- *Count:* 7 of the 21 new tests failed.
+
+**Cause.** Target-load ownership was decided by `resolve_load_match`'s
+scoping, which compares `loads.customer` with the authority using the Python
+key. `str.split()` treats U+00A0 as whitespace, but PostgreSQL's
+`[[:space:]]` (glibc) does not, so two distinct customer-master records became
+interchangeable.
+
+**Fix.** Ownership is decided at the command boundary, by customer-master
+identity in PostgreSQL.
+- **Ownership check.** `require_load_ownership` runs for every
+  load-targeting mutation (update, link, document attachment). It runs after
+  identifier, outage and ambiguity blockers and after customer authorization.
+  - Loads store only a customer name, so the load's owner is resolved
+    uniquely against the customer master (`load_customer_ownership`, row
+    share-locked).
+  - It is then compared by ID with the confirmed customer's master ID, or
+    with a verified label's unique master record.
+  - Ambiguous ownership gives `load_customer_ambiguous`; missing or
+    unresolved ownership gives `load_customer_unresolved`; a different ID
+    gives `customer_mismatch`. All are rejected with zero writes.
+  - A label with no master record is compared by the PostgreSQL identity key.
+- **Labels in PostgreSQL.** Comparisons between a label and another name
+  (`authority_matches`) now use the PostgreSQL identity key
+  (`same_customer_identity`). Contradictory labels are re-decided in
+  PostgreSQL (`labels_conflict` over the raw label values now kept in
+  `CustomerEvidence.verified_raw_names`), both at the guard and in the
+  confirmation command.
+- **No new rule.** No new normalization rule was introduced. The single SQL
+  identity key decides every authoritative comparison. The Python key remains
+  only for non-authoritative routing and pre-filtering, where it is a
+  superset, so it can only add false rejections, never permit.
+- **Unchanged:** child approval, canonical-name persistence, confirmations,
+  matching, authorization and lifecycle.
+
+**Documented behaviour (superseded 2026-12-10).** This round recorded that
+the email-body extractor maps U+00A0 to a space, so an email NBSP label
+"denotes the regular-space name". That was unsafe: when both spellings are
+distinct customer-master records, the label named customer A but authorized
+customer B. See *PR #29: raw customer-label evidence (2026-12-10)* below.
+
+**Regressions** (`test_ei1a_customer_ownership.py`, 23, real FastAPI and
+commands, whole-table zero-write snapshots):
+- *Distinct master IDs:* NBSP vs space (both directions), Straße vs Strasse,
+  and similar names with distinct IDs. Each covers the client `Customer`
+  omitted, a contradictory client `Customer`, and link-load.
+- *Same ID:* same-ID updates keeping the canonical name; canonically
+  equivalent accents; an unaccented look-alike rejected.
+- *Legacy ownership:* ambiguous (a later duplicate identity), and
+  missing/blank/unresolved.
+- *Labels:* a verified label against another customer's load and against its
+  own; NBSP and space labels conflicting; email NBSP canonicalization.
+- *Confirmation and outage:* stale confirmation then re-confirmation; lookup
+  outage.
+- *Other paths:* document-attachment guard; child approval (other space
+  variant rejected, same ID approves; exact retry lookup-free and
+  write-free).
+- *Concurrency:* concurrent cross-customer updates all rejected; concurrent
+  same-customer updates converge.
+
+**Results.**
+- **First attempt at `299f6db`:** 7 failed, as above.
+- **After the fix:** 21 of 21, then 23 of 23 with the document-label cases.
+  The email-NBSP cases were rewritten to persisted document labels after
+  confirming that the extractor canonicalizes NBSP.
+- **Disposable PostgreSQL 16, en_US.UTF-8:** **282 passed, 3 deselected**;
+  all eleven CASE suites **49 passed**.
+- **Stability:** the ownership, identity, confirmation, authorization and
+  remediation files passed **89 of 89** three times.
+- **Authentication, session and permission tests:** **236 passed**.
+- **Live browser:** **5 passed**.
+- **Backend:** **1,620 passed, 333 skipped**. One mocked unit test now stubs
+  the two ownership repository reads.
+- **Canonical PostgreSQL 17 wrapper:** exit 1 (Docker Hub is blocked by the
+  network allowlist).
+
+## PR #29: raw customer-label evidence (2026-12-10)
+
+Investigation from `8f8cc42ec9848804e80156498a73a678bdd28406` of the
+email-body NBSP normalization recorded above, through the real path: an
+RFC 822 message decoded by the harness, `sync_operations_email_engine`,
+extraction, classification, then the FastAPI commands.
+
+**Normalization points.** Three layers change customer-label characters
+before any identity decision:
+- `email_parser._normalize_text` maps U+00A0 to a space, and dashes to `-`,
+  so `order_intake.raw_text` is stored already normalized.
+- `operations_field_service._clean` maps U+00A0 to a space and collapses
+  Python `\s`, which includes U+2007 (FIGURE SPACE) and U+202F (NARROW NBSP).
+- PostgreSQL `[[:space:]]` (glibc `en_US.UTF-8`) collapses U+2003 (EM SPACE)
+  but **not** U+00A0, U+2007 or U+202F.
+
+So `Harbor Logistics`, `Harbor Logistics` and
+`Harbor Logistics` are distinct customer-master identities, but an email
+label in any of them reached the authority decision as `Harbor Logistics`.
+
+**Reproduction** (disposable PostgreSQL 16, `en_US.UTF-8`; the new tests run
+against an unmodified `8f8cc42` worktree; 8 failed, 10 passed):
+- *Cross-customer update:* customers A (`Harbor<NBSP|U+2007|U+202F>Logistics`)
+  and B (`Harbor Logistics`). An email labelled `Customer: <A>` updated B's
+  load: **200**, warehouse written. Reproduced for all three characters.
+- *Wrong owner on create:* creating from an A-labelled email persisted
+  `loads.customer = 'Harbor Logistics'` (B) for all three characters.
+- *Contradictory labels merged:* `Customer: <A>` plus `Customer: <B>` in one
+  email was not treated as conflicting.
+- *Child approval:* approving A-labelled child movements against B's draft
+  did not raise.
+
+Normalization could therefore authorize, and persist, a different
+customer-master identity. **The defect is demonstrated.**
+
+**Fix.** Raw evidence is kept alongside the normalized text, and identity is
+decided from it. The parser and the classification text are unchanged.
+- **Raw evidence preserved.** `email_parser.latest_message_raw_text` returns
+  the latest message with only structural normalization (ZWSP removal and
+  `<br>` to newline). It is line-aligned with the normalized text, and
+  returns `None` when alignment fails.
+  - `load_matching_service.raw_customer_label_evidence` runs the unchanged
+    extractor on that text.
+  - `FieldCandidate.raw_value` keeps the pre-`_clean` spelling beside the
+    normalized `value`.
+  - Ingestion stores the result as `parsed_data._customer_raw_evidence`,
+    unless segmentation collapsed. `raw_text` stays the normalized
+    classification text.
+- **Labels carry both spellings.** `CustomerEvidence.verified_labels` holds
+  (raw, normalized) pairs. Raw pairs replace normalized ones only when the
+  normalized pool also has verified names, so routing is unchanged.
+- **Authoritative resolution.** `resolve_label_identity` (in
+  `application/work_items/email_matching.py`) resolves each label in
+  PostgreSQL:
+  - The raw spelling is tried first. The normalized spelling is tried only
+    when the raw spelling names no master record.
+  - A resolved label becomes the stable `customer_id` and its canonical name.
+  - An unmastered label is identified by the SQL identity key.
+  - Two identities give `conflicting`; an ambiguous match gives `ambiguous`.
+  - A lookup failure gives `unavailable`.
+- **Consumers.** Every authority path uses that result:
+  - `resolve_customer_authority` carries `customer_id`, so ownership and
+    `authority_matches` compare by master ID.
+  - `labels_conflict` and `confirm_work_item_customer`: a confirmation must
+    be the label's own master record, otherwise `customer_evidence_mismatch`.
+  - Child movement approval also refuses on `customer_ambiguous` and
+    `lookup_unavailable`.
+- **Outage fails closed.** A customer-master lookup failure returns
+  `lookup_unavailable` (409, zero writes) before any further query. Before
+  this fix it would have escaped as a 500.
+- **Fingerprint.** `evidence_fingerprint` now includes the label pairs.
+  Confirmations recorded before this change read as stale and must be made
+  again. This applies to QA data only; nothing is deployed.
+
+**Permanent customer-identity invariants.**
+1. **The customer-master ID is the identity.** Every authorization,
+   ownership, confirmation and persistence decision compares
+   `customers.id`, resolved in PostgreSQL. Names are compared only through
+   the single SQL identity key (NFC, `[[:space:]]+` collapse, `btrim`,
+   ASCII-only upper).
+2. **Raw evidence decides; normalized text classifies.** Normalized text
+   (`raw_text`, `FieldCandidate.value`, the Python `customer_identity_key`)
+   may drive classification, routing and pre-filtering only. It must never
+   be the sole input to an identity decision when the raw spelling exists.
+3. **Normalization may only fall back, never move.** A normalized spelling
+   is consulted only when the raw spelling names no master record. It can
+   never replace a raw spelling that resolves.
+4. **Distinct IDs never become interchangeable.** No transformation may
+   cause two records with different `customers.id` to satisfy one
+   authorization. Any new normalization layer needs a regression test with
+   both spellings mastered as distinct records.
+5. **Contradiction and ambiguity block.** Labels resolving to two
+   identities are `conflicting_customer`. A spelling matching two master
+   records is `customer_ambiguous`. Neither routes or writes.
+6. **Outages fail closed.** A failed customer-master or load lookup is
+   `lookup_unavailable`, never "no record".
+7. **The Python key is a superset only.** `customer_identity_key` may
+   merge identities PostgreSQL keeps distinct (it may add false rejections,
+   never permissions). It must not be used to authorize.
+8. **Provenance decides how far a label can be trusted** (added
+   2026-12-11). A label's original spelling is kept at ingestion, U+200B
+   included. A label whose original spelling was lost cannot authorize on
+   its own; it needs dispatcher confirmation. On a historical record, only
+   normalized text survives, so a label authorizes only if exactly one
+   customer-master record could have produced it.
+9. **Every trustworthy claim joins one decision.** Email labels and
+   document labels from persisted attachments form a single evidence pool.
+   `resolve_customer_authority` decides it for the command guard, Inbox
+   routing and the detail API's `allowed_actions` alike
+   (`email_load_action_state`).
+
+**Regressions** (`test_ei1a_raw_customer_evidence.py`, 19 tests, real email
+ingestion through `sync_operations_email_engine` and the FastAPI commands,
+whole-table zero-write snapshots):
+- *Unicode whitespace:* NBSP, FIGURE SPACE and NARROW NBSP. For each, an
+  A label cannot update B's load, A's own load updates, and creation
+  persists A.
+- *Typographic NBSP:* still matches when only the regular-space record
+  exists. EM SPACE is one identity (PostgreSQL collapses it).
+- *Case and accents:* ASCII case matches; a non-ASCII case difference
+  (`Ölwerk`/`ölwerk`) is distinct; NFD equals NFC; an unaccented look-alike
+  is distinct.
+- *Compatibility characters:* a ligature is distinct (no NFKC).
+- *Contradictory labels:* NBSP and space conflict when both are mastered,
+  and agree when only one record exists.
+- *Child approval:* uses the raw-label identity.
+- *Outage:* a customer-master lookup outage blocks update and create with
+  `lookup_unavailable`.
+
+The ingestion helper asserts that each label's raw spelling is stored in
+`_customer_raw_evidence`. Fixture subjects use a letters-only token,
+because a mixed hex token can be extracted as a reference number. That
+existing behaviour made early runs intermittently `conflicting_identifiers`.
+
+**Results.**
+- **First attempt at `8f8cc42` (new tests):** 8 failed, as above.
+- **After the fix:** 19 of 19, three consecutive runs (18 of 18 six times
+  before the outage test was added).
+- **Disposable PostgreSQL 16, `en_US.UTF-8`:** **301 passed, 3 deselected**,
+  twice. All eleven CASE suites: **49 passed**.
+- **Customer-identity family** (raw evidence, ownership, identity, child
+  confirmation, authorization, remediation): **108 passed**.
+- **Authentication, session and permission tests:** **256 passed, 27
+  skipped**.
+- **Live browser:** **5 passed**.
+- **Backend:** **1,620 passed, 352 skipped**. One mocked unit test now also
+  stubs `get_customer`.
+- **Canonical PostgreSQL 17 wrapper:** exit 1 (no Docker daemon; Docker Hub
+  is blocked by the network allowlist).
+
+## Integration of master `99e965b` (PR #30) into PR #29 (2026-12-11)
+
+PR #30 (WEB-INBOX-01: exact BIGINT identifiers and command validation) was
+certified and squash-merged to master as
+`99e965b521f0248039b3f8e2bd76fe1984600921`. This merge brings it into PR #29
+(`feat/ei1a-movement-integration`, checkpoint
+`6e481195d8f879c8ccfa02b41bd4925ef264224c`) without rewriting history.
+- Merge base: `566abb0`. Master's only new commit is `99e965b`.
+- Merge: a `--no-ff` merge commit. The checkpoint stays as its first parent;
+  a local tag `pr29-checkpoint-6e48119` was also recorded.
+
+**Conflicts.**
+- *Textual (1):* `docs/architecture/SESSION_HANDOFF.md`. Both branches had
+  added top-level sections. Both are kept in full: master's WEB-INBOX-01
+  section first, then PR #29's EI-1A section.
+- *Auto-merged, reviewed by hand (5):* `api/routers/work_items.py`,
+  `api/schemas/work_items.py`, `services/load_matching_service.py`,
+  `services/operations_inbox_service.py` and `web/lib/api/generated.ts`.
+  - The four service helpers carry master's bounded, exact `int_or_none`.
+  - PR #29's raw-label evidence, label identity, ownership and the seven
+    `require_email_load_match` call sites match the checkpoint.
+
+**Semantic resolution (integration only, no new behaviour).**
+- *`POST /work-items/{id}/confirm-customer` follows the Web Inbox ID
+  contract.* PR #29 added this route with a plain `work_item_id: int` and
+  `ConfirmCustomerOut.work_item_id`/`confirmation_id` as JSON integers.
+  Master requires every Web Inbox work-item route to validate its path ID
+  (`BigIntIdIn`: 422 for non-canonical or out-of-range values, before any
+  command) and to return BIGINT IDs as decimal strings (`BigIntIdOut`).
+  `confirmation_id` is `dispatcher_actions.id` (`bigserial`).
+- *`web/lib/api/generated.ts`* is regenerated from the merged API (never
+  hand-merged); the confirm-customer IDs are now `string`.
+
+**Test adaptations** (fixtures and assertions only; no safeguard weakened):
+- *`test_ei1a_commands.py`:* reads the created `load_id` as the decimal
+  string the contract returns, and compares the retry as a string.
+- *`test_work_item_bigint_ids.py`:* PR #30's update and link mutation tests
+  used bare synthetic emails. PR #29's guard correctly refused them
+  (`insufficient_evidence`).
+  - They now carry legitimate EI-1A evidence: a customer-master record, the
+    customer labelled in the email, loads owned by it with distinct
+    PR #29-format bookings, and the email naming the target's booking.
+  - Fixed subjects avoid hex tags being read as references, which gave
+    intermittent `conflicting_identifiers`.
+  - The snapshot now compares complete rows of `loads`,
+    `load_communications`, `order_intake`, `operations_cases` and
+    `dispatcher_actions`.
+  - New: `test_exact_but_wrong_target_is_refused_by_the_email_load_guard`.
+    An exact neighbour ID (same owner, different booking) is refused by
+    update and link with zero writes. Both safeguards act together.
+- *`web_inbox_browser_seed.py`:* the browser update and link rows carry the
+  same evidence.
+- *`web-inbox-nullable-live.spec.ts`:* tests 2 and 5 record response bodies
+  from the start of the test, instead of registering `waitForResponse`
+  just before an action.
+  - On the merged tree those waits intermittently missed a response that
+    had already rendered (timeout), or read a discarded body ("No data
+    found for resource").
+  - Every content assertion is unchanged. Web application code is
+    identical to master.
+
+**Safeguards verified present after the merge.**
+- *PR #30 (exact identifiers):*
+  - decimal-string Web Inbox IDs and strict boundary validation (no `-0`);
+  - exact SQLAlchemy rows for the list queries;
+  - bounded, non-throwing service helpers;
+  - the `_supplied_bigint_id` command validator (missing values unlink,
+    NumPy temporal values rejected);
+  - client `parseEntityId` and canonical realtime invalidation.
+- *PR #29 (customer identity and ownership):*
+  - raw customer-label evidence and label identity resolved in PostgreSQL;
+  - load ownership by customer-master ID;
+  - the current-account recheck;
+  - fingerprinted confirmations;
+  - movement identity and idempotency.
+
+**Results** (disposable PostgreSQL 16, `en_US.UTF-8`):
+
+| Check | Result |
+|---|---|
+| First certification attempt on the merged tree | **3 failed**, 434 passed (the string contract in `test_ei1a_commands`; two PR #30 mutation tests refused by the EI-1A guard) |
+| All disposable-PostgreSQL suites (both PRs) after adaptation | **438 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| BIGINT/nullable ID file | **18 passed**, six runs |
+| EI-1A live browser (`ei1a-integration-live.spec.ts`) | **5 passed**, three runs |
+| Web Inbox live browser (`web-inbox-nullable-live.spec.ts`) | first attempt 3 failed (2 refused by the guard, 1 timing); after adaptation **5 passed**, four runs |
+| Authentication, session and permission tests | **256 passed, 27 skipped** |
+| Full backend | **1,757 passed, 475 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` reproducible |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+**Compatibility.** `confirm-customer` responses now carry `work_item_id`
+and `confirmation_id` as strings, and its path ID is validated. No in-repo
+client consumes the route yet (the Web confirmation UI is EI-1A-WEB-01).
+
+**Remaining EI-1A remediation and findings (unchanged by this merge).**
+- *EI-1A-WEB-01:* the Web customer-confirmation UI. It must use the
+  decimal-string IDs (`EntityId`) for work items and confirmations.
+- *Certification:* the canonical PostgreSQL 17 wrapper cannot run here (no
+  Docker daemon). These runs used disposable PostgreSQL 16.
+- *P3 (separate):* a later email resets an approved draft's state.
+- *UX (P3):* the Web Inbox shows every 409 as a generic conflict message.
+- *Carried from PR #30 (separate):*
+  - the pre-existing `1e309` HTTP 500 in the shared 422 envelope;
+  - numeric IDs in the Loads, Dispatch and realtime APIs;
+  - the remaining repository float helpers;
+  - the Streamlit record set (`read_df`);
+  - duplicate React key warnings on the Loads surface with adjacent BIGINT
+    fixtures (reported by independent review).
+
+## PR #29: independent review findings reconciled (2026-12-11)
+
+Five findings from the independent review of
+`6e481195d8f879c8ccfa02b41bd4925ef264224c`, re-tested on the
+master-integrated HEAD `350bee054b93dc9e1fdb43dd081662abfdba1367`. Each was
+reproduced through real email ingestion (`sync_operations_email_engine`) and
+the FastAPI commands on disposable PostgreSQL 16 (`en_US.UTF-8`), with
+synthetic records. **All five were still open; all five are now closed.**
+
+*Round 2 (same day):* review of `5e1c683` confirmed F3 and F5 closed and
+returned F1, F2 and F4 as HOLD. See "PR #29: review round 2" below.
+
+| Finding | At `350bee0` | Now |
+|---|---|---|
+| F1 Security banner vs raw evidence | Inline banner: no raw evidence stored; an A label updated B's load (200) | **CLOSED** |
+| F2 Raw email vs document customer claims | Document naming A authorized B's load | **CLOSED** |
+| F3 Concurrent same-load updates | Deadlock; one command 400 `COMMAND_FAILED` | **CLOSED** |
+| F4 Contradictory labels routed as actionable | A+B labels: matched B's load, "Existing Loads", `update_existing_load` offered | **CLOSED** |
+| F5 Ownership lookup outage classification | 400 `COMMAND_FAILED` with the driver message | **CLOSED** |
+
+Here A is `Harbor<U+00A0>Logistics` and B is `Harbor Logistics`, which are
+distinct customer-master records in PostgreSQL.
+
+**F1: security banner interference with raw customer evidence.**
+- `extract_latest_email_body` drops "CAUTION: This email originated from
+  outside…" lines. `latest_message_raw_text` required the latest message
+  to be a contiguous run of body lines, so a banner *inside* it (between
+  lines or after the label) failed alignment and returned `None`.
+- Ingestion then stored no raw evidence, and identity fell back to the
+  normalized labels: the original NBSP substitution.
+- *Fix (two layers):*
+  - Alignment skips security-banner lines, and only those. The pattern is
+    shared with `_drop_security_banners`.
+  - When raw evidence is not stored and the body contains characters
+    normalization changes (non-ASCII whitespace, en/em dash), ingestion
+    sets `parsed_data._customer_raw_evidence_unavailable`. `customer_evidence`
+    then treats email labels as **weak**: a dispatcher confirmation is
+    required, and they never authorize on their own. ASCII-only bodies are
+    unaffected, because their normalized labels equal their raw labels.
+
+**F2: conflicting raw email and document customer claims.**
+- The guard compared only the normalized `approved_fields["Customer"]`.
+  A document's own label `Harbor<NBSP>Logistics` normalizes to
+  "Harbor Logistics", so it passed as B.
+- Separately, `customer_evidence` let ingestion-time raw email evidence
+  replace *every* verified label, including document-source labels.
+- *Fix:*
+  - `require_supplied_customers_match` resolves every supplied customer
+    claim raw-first in PostgreSQL, like email labels: the approved
+    `Customer` plus each verified `Customer` candidate the fields carry.
+    The claims must name exactly the authorizing customer; otherwise
+    `conflicting_customer`, `customer_ambiguous`, `customer_mismatch` or
+    `lookup_unavailable`. Supplied claims can only refuse, never authorize.
+  - Raw email evidence now replaces only `email_subject`/`email_body`
+    labels; other-source labels are kept beside it.
+  - `VERIFIED_CUSTOMER_METHODS` is now public (it was module-private), so
+    the guard uses the same method set.
+
+**F3: concurrent updates to the same load deadlocked.**
+- `load_customer_ownership` share-locked the load (`FOR SHARE`). Two
+  commands on one load both held it, then each needed a stronger lock to
+  write, and PostgreSQL aborted one as a deadlock. It surfaced as a 400.
+  The aborted transaction rolled back in full, so state was not corrupted,
+  but the command failed spuriously and was misreported.
+- *Fix:* the ownership check takes `FOR NO KEY UPDATE`, the lock the
+  following UPDATE needs. The second command waits for the first to commit
+  and then proceeds. Its only caller is the mutation guard.
+
+**F4: contradictory customer labels routed as actionable existing-load
+matches.**
+- At ingestion, `resolve_load_match` ran without a connection and scoped
+  customers by the Python key, which merges A and B. The guard, which
+  resolves labels in PostgreSQL, would refuse, but routing offered the
+  update.
+- *Fix:* after storing raw evidence, ingestion resolves the explicit
+  labels with the guard's own `resolve_label_identity`. On `conflicting`,
+  `ambiguous` or `unavailable` (a failed lookup is never a clean result),
+  it clears `matched_load_id`, routes to "Review", flags review, and
+  records `parsed_data._customer_identity_review`. The manual `link_to_load`
+  stays offered for unmatched items, and the guard refuses it with
+  `conflicting_customer`.
+
+**F5: ownership-lookup outage classification.**
+- `require_load_ownership`'s lookups (`load_customer_ownership`,
+  `resolve_customer_id`, `same_customer_identity`) had no outage handling.
+  A database failure surfaced as 400 `COMMAND_FAILED` carrying the internal
+  message.
+- *Fix:* a failure in any of them raises 409 `lookup_unavailable`, before
+  any write.
+
+**Invariants upheld.**
+- Conflicting customer evidence (email, document or both) cannot
+  authorize.
+- Missing trustworthy evidence (unalignable raw spellings) cannot silently
+  establish authority.
+- Refused commands write nothing (complete snapshots).
+- Concurrent commands on one load serialize.
+- Lookup outages are never no-match results, at the command or at
+  ingestion.
+- The PR #30 exact-ID safeguards and the earlier PR #29 customer-authority
+  protections are unchanged.
+
+**Regressions** (`tests/integration/operations_inbox/test_ei1a_review_findings.py`,
+19, complete snapshots of loads, status events, intakes, drafts, documents,
+communications, domain events, dispatcher actions, customers and users):
+- *F1:* four banner placements (top, between lines, after the label,
+  several), each refusing B's load and updating A's own; forced alignment
+  failure refuses both until confirmation; ASCII-only control.
+- *F2:* email B with document A (`conflicting_customer`); email A with
+  document B (`customer_mismatch`); contradictory labels in one document;
+  two consistent-document controls (agreeing, and a typographic NBSP when
+  only B is mastered); a persisted document label kept beside raw email
+  evidence.
+- *F3:* two concurrent updates held after the ownership check both return
+  200, serialized, with two communication rows.
+- *F4:* A+B labels route to Review with no match and no
+  `update_existing_load`, and the link is refused; a single-label control
+  still routes to the existing load; an identity-lookup outage at
+  ingestion routes to Review.
+- *F5:* an outage in each of the three ownership lookups returns
+  `lookup_unavailable` with zero writes.
+
+| Check | Result |
+|---|---|
+| New regressions at `350bee0` | **13 failed**, 6 passed (the controls, plus a top banner and email-A/document-B, which already behaved) |
+| After the fixes | **19 passed**, four runs |
+| Combined disposable-PostgreSQL certification (both PRs) | **457 passed, 3 deselected**, three runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,757 passed, 494 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+**Still open (unchanged):**
+- EI-1A-WEB-01, the Web confirmation UI (not started, per instruction);
+- the PostgreSQL 17 wrapper;
+- the later-email P3 and the 409 UX P3;
+- the separate items carried from PR #30.
+
+## PR #29: review round 2, F1, F2 and F4 (2026-12-11)
+
+The independent review of `5e1c68387d3bc0ce1057c2b9ee3e6d7c378c68fd`
+confirmed master integration, F3 (concurrency) and F5 (lookup outages) as
+closed, and returned **HOLD** on F1, F2 and F4.
+
+**Method.** Every reproduction and regression uses **genuine MIME
+ingestion** (`tests/integration/operations_inbox/mime_ingest.py`).
+Production `email_client._fetch_recent_emails` fetches the raw RFC 822
+message from a fake IMAP connection and decodes it with production
+`get_email_body`/`get_email_attachments`; the unchanged
+`sync_operations_email_engine` then ingests it. Only the network is
+replaced. Disposable PostgreSQL 16 (`en_US.UTF-8`), synthetic records.
+
+**Reproduction at `5e1c683`:**
+
+| Case | Result |
+|---|---|
+| F1: label `Harbor<U+200B>Logistics` (A), booking of `HarborLogistics` (B) | Raw evidence stored as `HarborLogistics` (the structure-only pass deleted U+200B). **Update of B's load: 200.** |
+| F1: historical normalized-only record, A (`Harbor<NBSP>Logistics`) and B (`Harbor Logistics`) both mastered | **200.** Authority silently granted on an ambiguous record. |
+| F2: email names B; attachment `delivery_order.txt` names A (NBSP) | Document claim persisted on the attachment and ignored. **Update: 200.** |
+| F2: email names B; attachment names "Globex Freight" | Intake `Customer` became "Globex Freight", yet **update: 200.** |
+| F4: sender-only (weak) evidence with a routed load | `update_existing_load` **exposed** while the command refused (`customer_unconfirmed`). |
+| F4: label A routed to B's load (classifier scopes by normalized labels) | Actionable "Existing Loads" match on a load the authority does not own. |
+
+### One shared evidence-resolution contract
+
+There are no parallel algorithms. The evidence pool and its provenance feed
+`resolve_customer_authority` (the command guard's decision). That decision
+then feeds `email_load_action_state`, which adds load ownership, for
+routing and capability hints.
+
+- **Provenance** (`CustomerEvidence.provenance`, `evidence_provenance`):
+  - `raw`: ingestion stored `_customer_raw_evidence`, or
+    `_customer_raw_evidence_equivalent` (the body has no identity-sensitive
+    character, so normalized spellings are the originals).
+  - `unavailable`: `_customer_raw_evidence_unavailable`. Email labels are
+    weak and need confirmation.
+  - `normalized_only`: a historical record without markers.
+  - `structured`: a legacy caller with no text.
+- **Evidence pool:** email-text candidates, persisted `_field_candidates`,
+  and the document-source `Customer` candidates of every persisted
+  attachment (`attachment_customer_candidates`, under
+  `_operations_attachments` and `_operations_pdf_attachments`).
+- **Label identity** (`resolve_label_identity`):
+  - Labels are resolved raw-first in PostgreSQL, as before. Conflicts and
+    ambiguity decide first, whatever the provenance.
+  - For `normalized_only` evidence, a label that could be normalizer output
+    is checked against every customer-master record sharing its
+    `normalized_label_key`. If more than one could have produced it, the
+    result is `unverifiable` (with the candidate IDs).
+  - A label still containing an identity-sensitive character is evidently
+    original and is not checked.
+- **Authority** (`resolve_customer_authority`): `unverifiable` takes the
+  dispatcher-confirmation path, with basis `customer_provenance_unverified`.
+  `confirm_work_item_customer` accepts only one of the candidate records.
+- **Action state** (`email_load_action_state`): `authorized`, `not_owner`,
+  `needs_confirmation` or `blocked` (`conflicting_customer`,
+  `customer_ambiguous`, `lookup_unavailable`). It uses a non-locking
+  ownership read (`require_load_ownership(..., lock=False)`), so F3's
+  `FOR NO KEY UPDATE` stays on the command path only.
+
+### F1: raw customer provenance (CLOSED)
+
+- `_normalize_structure_only` no longer deletes U+200B. It applies only the
+  `<br>` line change, so raw lines stay aligned and every original
+  character survives.
+- Raw labels carry their normalized spelling (`normalize_label_text` plus
+  the extractor's clean-up) for the certified fallback: a raw spelling
+  naming no master record may fall back to its normalized spelling.
+- `raw_evidence_required` now also flags U+200B.
+- Verified characters: U+200B, U+00A0, U+2007, U+202F and U+2013. In each
+  case the label keeps its own customer, B's load is refused, and A's own
+  load updates.
+- Historical records:
+  - **adequate provenance** (one possible master record) keeps its
+    authority;
+  - **ambiguous provenance** needs renewed dispatcher confirmation, limited
+    to the candidate records, and is never silently authorized.
+- *Behaviour change:* the earlier documented behaviour, that an email-body
+  NBSP label "denotes the regular-space customer", is superseded. On a
+  record without raw provenance, such a label needs confirmation. The test
+  was renamed to
+  `test_historical_email_body_nbsp_label_needs_dispatcher_confirmation`.
+
+### F2: MIME attachment customer conflicts (CLOSED)
+
+- **Trace:** MIME → `get_email_attachments` → `save_operations_attachment`
+  (each attachment's own parse, including document `_field_candidates`
+  with raw values) → `parsed_data._operations_attachments` (persisted) →
+  `merge_saved_attachment_fields` (the document wins the `Customer` field)
+  → the evidence pool (new) → routing, `allowed_actions` and every command.
+- Email and document claims naming different customer-master records are
+  `conflicting_customer`. They route to Review with no match, offer no load
+  action, and update and link are refused with zero writes.
+- Same-customer attachments, and a document label without an email label,
+  authorize as before.
+
+### F4: actionable routing (CLOSED)
+
+- Ingestion routing uses `email_load_action_state`, the guard's own rules:
+  - blocked or not-owner routes to Review with no matched load;
+  - with no classifier match but a resolved authority, ingestion re-runs
+    the exact-identifier match scoped to that customer
+    (`resolve_load_match(..., confirmed_customer=...)`), so a raw-only
+    distinction such as U+200B still routes to the customer's own load.
+- The detail API offers `update_existing_load` only when the authority
+  resolves and owns the matched load.
+  - Blocked evidence offers no load action at all (no `create_load`).
+  - Unconfirmed evidence keeps its routing hint, and offers update only
+    after a valid dispatcher confirmation.
+  - Manual link stays available and is refused by its command when
+    evidence conflicts.
+
+### Test-fixture fix (pre-existing)
+
+The shared `_booking()` helpers generated `GCR-` plus six random hex
+characters. About 1 in 700 had no digit (e.g. `GCR-BDCBAF`), which booking
+validation correctly rejects, so a test intermittently saw
+`insufficient_evidence`. All five copies now end in a digit (0 failures in
+3,000 samples).
+
+### Regressions
+
+`test_ei1a_provenance_attachments_routing.py` (15, genuine MIME, complete
+snapshots):
+- *F1:* five identity-changing characters (own customer kept, other
+  customer refused, own load updated); the U+200B typographic fallback;
+  lost raw spelling never authorizes; an ambiguous historical record needs
+  confirmation limited to its candidates, then updates; a unique historical
+  record keeps authority.
+- *F2:* an attachment naming the NBSP customer or another customer fails
+  closed (routing, actions, update, link); a same-customer attachment and a
+  document-only label authorize.
+- *F4:* unconfirmed evidence offers no update until confirmation; a routed
+  load owned by another customer is not actionable.
+
+Updated:
+- `test_ei1a_review_findings.py`: routing markers use the guard's basis
+  names.
+- `test_ei1a_customer_ownership.py`: the superseded NBSP expectation.
+- A mocked unit-test stub now accepts `lock`.
+
+| Check | Result |
+|---|---|
+| New regressions at `5e1c683` | **11 failed**, 4 passed (the controls) |
+| After the fixes | **15 passed**; with round 1, **34 passed**, four runs |
+| Combined disposable-PostgreSQL certification | **472 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,757 passed, 509 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+**Compatibility.**
+- Confirmations recorded before this change read as stale, because the
+  evidence fingerprint now includes provenance, and records with
+  attachments have new labels (QA data only).
+- Historical records with ambiguous provenance need renewed dispatcher
+  confirmation.
+- HTML-only mail: production `get_email_body` strips tags and does not
+  unescape entities (`&nbsp;` stays literal). That is unchanged and outside
+  this scope.
+
+**Still open (unchanged):**
+- EI-1A-WEB-01 (Web confirmation UI; not started, per instruction);
+- the PostgreSQL 17 wrapper;
+- the later-email P3 and the 409 UX P3;
+- the separate items carried from PR #30.
+
+## Known issue: mixed-null Inbox list (pre-existing, P2)
+
+**Resolved on master by PR #30 (`99e965b`) and now merged into PR #29.** See
+[WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md). The original
+record follows.
+
+*Recorded separately; not part of the EI-1A remediation.*
+
+**Symptom.** `GET /api/v1/work-items` returns 500 when one page mixes null and
+non-null `matched_load_id` or `case_id`. Pandas promotes the nulls to `NaN`,
+which is truthy, so `get_work_item_queue_page` reaches `int(NaN)`. The Web
+Inbox list then fails to load.
+
+**Origin.** The code is identical on master `566abb0`. It was hit live during
+browser certification. Detail views opened with `?id=` still work.
+
+**Proposed fix (separate change).** Normalize nullable scalars before model
+construction, with a regression test over a mixed page.
+
