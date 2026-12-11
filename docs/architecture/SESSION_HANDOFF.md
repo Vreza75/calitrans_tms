@@ -116,6 +116,21 @@ Evidence:
 - Backend: 1,746 passed.
 - Web: vitest 122 passed.
 
+**NumPy durations (2026-12-11).** Review of `bb8fe11` returned HOLD.
+
+- **Defect:** `np.timedelta64(7, "ns")` (and the `M`, `Y` and generic
+  units) passed the integral check and relinked the case to load 7. Other
+  units raised a raw `TypeError`.
+- **Fix:** every non-missing `datetime64`/`timedelta64` is rejected before
+  the integral branch. NaT still unlinks, and integers stay exact.
+
+Evidence:
+- Snapshot tests: 98 (12 fail on `bb8fe11`).
+- Disposable PostgreSQL 16: 309 passed (CASE suites 49).
+- Browser: 5 passed.
+- Backend: 1,746 passed.
+- Web: vitest 122 passed.
+
 See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-PREREQ-01

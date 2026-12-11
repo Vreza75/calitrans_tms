@@ -397,9 +397,9 @@ oversized text to that pre-existing class.
     follow-up below.)
   - **valid** (int, NumPy int, integer text, or an integral float of at
     most 2^53 − 1) → the exact int;
-  - **anything else** (malformed, oversized, out of range, bool, a
-    fractional, infinite or possibly-rounded float) → `InvalidIdentifierError`
-    (a `ValueError`).
+  - **anything else** (malformed, oversized, out of range, bool, any
+    non-missing NumPy `datetime64`/`timedelta64`, a fractional, infinite or
+    possibly-rounded float) → `InvalidIdentifierError` (a `ValueError`).
 - `update_operations_case` runs it before opening the transaction, so a
   rejected update writes nothing.
 - `int_or_none` stays non-throwing for readers. `case_id` keeps its
@@ -517,6 +517,65 @@ snapshots):
 | Live browser | **5 passed** |
 | Authentication, session and permission tests | **256 passed, 1 skipped** |
 | Full backend | **1,746 passed, 308 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; no client drift |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon (runs used PostgreSQL 16, `en_US.UTF-8`) |
+
+### Follow-up: NumPy durations accepted as integers (2026-12-11)
+
+Independent review of `bb8fe1176e32c8e067db0db631c3aacf9b881619` returned
+HOLD on one business-command validation defect. NumPy registers
+`timedelta64` as a subclass of `np.signedinteger`, so it passes
+`isinstance(value, numbers.Integral)`, and `int()` of a nanosecond, month,
+year or generic-unit timedelta returns the bare count.
+
+**Reproduction** (real `update_operations_case`, disposable PostgreSQL,
+with the load named by the count present, complete snapshots):
+
+| Value at `bb8fe11` | Result |
+|---|---|
+| `np.timedelta64(<load>, "ns")`, `"M"`, `"Y"`, generic | Returned normally. The case was **relinked** to that load and the intake match changed; a note, owner history and events were committed. |
+| `np.timedelta64(<load>, "D")` (and `us`, `ms`, `s`, `m`, `h`, `W`) | Raw `TypeError` from `int()`. No writes, but not a controlled rejection. |
+| `np.timedelta64(-<load>, "ns")` | Converted to a negative ID; the foreign key failed. |
+
+**Fix (semantic type validation only).** After the scalar missing check
+(so NaT still unlinks) and before the boolean and integral branches,
+`_supplied_bigint_id` rejects every `np.datetime64` and `np.timedelta64`
+with `InvalidIdentifierError`. `datetime64`, `pd.Timedelta` and
+`pd.Timestamp` were already rejected; they are now covered by tests.
+
+Everything else is unchanged: Python and NumPy integers are exact (int16,
+32 and 64, uint32 and 64, both BIGINT limits), and supported integer text
+and safe floats still work. The missing-value unlink, strict rejection,
+atomic rollback and zero-write rejection, the Web Inbox contract and the
+earlier BIGINT and realtime fixes are untouched.
+
+**Regressions** (`test_case_linked_load_validation.py`, now 98, complete
+snapshots). Each temporal or unsupported value is built from the fixture's
+real, sequence-generated load ID, so a wrongful conversion would visibly
+relink that existing load.
+- *Rejected with zero writes (25):* `timedelta64` in ns, us, ms, s, m, h,
+  D, W, M, Y, generic and negative ns; `datetime64` in ns, s and D;
+  `pd.Timedelta`; `pd.Timestamp`; Python `timedelta`; `Decimal`;
+  `Fraction`; `complex`; `bytes`; `np.bool_`; a NumPy array; a 0-d array.
+  Each must produce no relink, unlink, case note, owner history, event or
+  intake change.
+- *Missing controls (+2):* `timedelta64` NaT (ns) and `datetime64` NaT
+  (day) still unlink.
+- *Integer controls (7):* Python int, NumPy int16/32/64, uint32/64 and
+  integer text link exactly.
+- *Exact BIGINT boundaries (4):* NumPy int64 max and min, Python int max,
+  text min.
+
+| Check | Result |
+|---|---|
+| Regression file at `bb8fe11` | **12 failed**, 86 passed (every `timedelta64` unit) |
+| After the fix | **98 passed** |
+| Focused service tests | **135 passed** |
+| All disposable-PostgreSQL suites on this branch | **309 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser | **5 passed** |
+| Authentication, session and permission tests | **256 passed, 1 skipped** |
+| Full backend | **1,746 passed, 346 skipped** |
 | Web | tsc and eslint clean; vitest **122 passed**; no client drift |
 | PostgreSQL 17 wrapper | exit 1, no Docker daemon (runs used PostgreSQL 16, `en_US.UTF-8`) |
 
