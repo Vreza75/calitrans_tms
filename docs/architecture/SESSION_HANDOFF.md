@@ -135,6 +135,33 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Master `99e965b` (PR #30) merged into PR #29 (2026-12-11).**
+- *Conflicts:* one textual (this file; both sections kept). The
+  confirm-customer route was aligned with master's Web Inbox ID contract
+  (validated path ID, string `work_item_id`/`confirmation_id`), and the
+  generated types were regenerated.
+- *Test adaptations:* PR #30's mutation tests and browser rows now carry
+  legitimate EI-1A customer and booking evidence, because PR #29's guard
+  correctly refused bare emails. A new test checks that an exact but wrong
+  target is refused with zero writes. Two browser waits were made
+  race-free.
+
+Evidence:
+- Disposable PostgreSQL 16: 438 passed, twice (CASE suites 49).
+- Browser: EI-1A 5 passed, Web Inbox 5 passed (four runs).
+- Backend: 1,757 passed.
+- Web: vitest 122 passed.
+
+Remaining:
+- EI-1A-WEB-01 (must use string IDs);
+- the PostgreSQL 17 wrapper;
+- the later-email P3;
+- the 409 UX;
+- PR #30's separate carried items.
+
+Details: "Integration of master `99e965b`" in
+[PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Raw customer-label evidence (2026-12-10).** Investigated from `8f8cc42`
 through real email ingestion. Demonstrated: ingestion and extraction turn
 U+00A0, U+2007 and U+202F into a space, but PostgreSQL keeps them distinct.

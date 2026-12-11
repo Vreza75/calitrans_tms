@@ -878,7 +878,121 @@ existing behaviour made early runs intermittently `conflicting_identifiers`.
 - **Canonical PostgreSQL 17 wrapper:** exit 1 (no Docker daemon; Docker Hub
   is blocked by the network allowlist).
 
+## Integration of master `99e965b` (PR #30) into PR #29 (2026-12-11)
+
+PR #30 (WEB-INBOX-01: exact BIGINT identifiers and command validation) was
+certified and squash-merged to master as
+`99e965b521f0248039b3f8e2bd76fe1984600921`. This merge brings it into PR #29
+(`feat/ei1a-movement-integration`, checkpoint
+`6e481195d8f879c8ccfa02b41bd4925ef264224c`) without rewriting history.
+- Merge base: `566abb0`. Master's only new commit is `99e965b`.
+- Merge: a `--no-ff` merge commit. The checkpoint stays as its first parent;
+  a local tag `pr29-checkpoint-6e48119` was also recorded.
+
+**Conflicts.**
+- *Textual (1):* `docs/architecture/SESSION_HANDOFF.md`. Both branches had
+  added top-level sections. Both are kept in full: master's WEB-INBOX-01
+  section first, then PR #29's EI-1A section.
+- *Auto-merged, reviewed by hand (5):* `api/routers/work_items.py`,
+  `api/schemas/work_items.py`, `services/load_matching_service.py`,
+  `services/operations_inbox_service.py` and `web/lib/api/generated.ts`.
+  - The four service helpers carry master's bounded, exact `int_or_none`.
+  - PR #29's raw-label evidence, label identity, ownership and the seven
+    `require_email_load_match` call sites match the checkpoint.
+
+**Semantic resolution (integration only, no new behaviour).**
+- *`POST /work-items/{id}/confirm-customer` follows the Web Inbox ID
+  contract.* PR #29 added this route with a plain `work_item_id: int` and
+  `ConfirmCustomerOut.work_item_id`/`confirmation_id` as JSON integers.
+  Master requires every Web Inbox work-item route to validate its path ID
+  (`BigIntIdIn`: 422 for non-canonical or out-of-range values, before any
+  command) and to return BIGINT IDs as decimal strings (`BigIntIdOut`).
+  `confirmation_id` is `dispatcher_actions.id` (`bigserial`).
+- *`web/lib/api/generated.ts`* is regenerated from the merged API (never
+  hand-merged); the confirm-customer IDs are now `string`.
+
+**Test adaptations** (fixtures and assertions only; no safeguard weakened):
+- *`test_ei1a_commands.py`:* reads the created `load_id` as the decimal
+  string the contract returns, and compares the retry as a string.
+- *`test_work_item_bigint_ids.py`:* PR #30's update and link mutation tests
+  used bare synthetic emails. PR #29's guard correctly refused them
+  (`insufficient_evidence`).
+  - They now carry legitimate EI-1A evidence: a customer-master record, the
+    customer labelled in the email, loads owned by it with distinct
+    PR #29-format bookings, and the email naming the target's booking.
+  - Fixed subjects avoid hex tags being read as references, which gave
+    intermittent `conflicting_identifiers`.
+  - The snapshot now compares complete rows of `loads`,
+    `load_communications`, `order_intake`, `operations_cases` and
+    `dispatcher_actions`.
+  - New: `test_exact_but_wrong_target_is_refused_by_the_email_load_guard`.
+    An exact neighbour ID (same owner, different booking) is refused by
+    update and link with zero writes. Both safeguards act together.
+- *`web_inbox_browser_seed.py`:* the browser update and link rows carry the
+  same evidence.
+- *`web-inbox-nullable-live.spec.ts`:* tests 2 and 5 record response bodies
+  from the start of the test, instead of registering `waitForResponse`
+  just before an action.
+  - On the merged tree those waits intermittently missed a response that
+    had already rendered (timeout), or read a discarded body ("No data
+    found for resource").
+  - Every content assertion is unchanged. Web application code is
+    identical to master.
+
+**Safeguards verified present after the merge.**
+- *PR #30 (exact identifiers):*
+  - decimal-string Web Inbox IDs and strict boundary validation (no `-0`);
+  - exact SQLAlchemy rows for the list queries;
+  - bounded, non-throwing service helpers;
+  - the `_supplied_bigint_id` command validator (missing values unlink,
+    NumPy temporal values rejected);
+  - client `parseEntityId` and canonical realtime invalidation.
+- *PR #29 (customer identity and ownership):*
+  - raw customer-label evidence and label identity resolved in PostgreSQL;
+  - load ownership by customer-master ID;
+  - the current-account recheck;
+  - fingerprinted confirmations;
+  - movement identity and idempotency.
+
+**Results** (disposable PostgreSQL 16, `en_US.UTF-8`):
+
+| Check | Result |
+|---|---|
+| First certification attempt on the merged tree | **3 failed**, 434 passed (the string contract in `test_ei1a_commands`; two PR #30 mutation tests refused by the EI-1A guard) |
+| All disposable-PostgreSQL suites (both PRs) after adaptation | **438 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| BIGINT/nullable ID file | **18 passed**, six runs |
+| EI-1A live browser (`ei1a-integration-live.spec.ts`) | **5 passed**, three runs |
+| Web Inbox live browser (`web-inbox-nullable-live.spec.ts`) | first attempt 3 failed (2 refused by the guard, 1 timing); after adaptation **5 passed**, four runs |
+| Authentication, session and permission tests | **256 passed, 27 skipped** |
+| Full backend | **1,757 passed, 475 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` reproducible |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+**Compatibility.** `confirm-customer` responses now carry `work_item_id`
+and `confirmation_id` as strings, and its path ID is validated. No in-repo
+client consumes the route yet (the Web confirmation UI is EI-1A-WEB-01).
+
+**Remaining EI-1A remediation and findings (unchanged by this merge).**
+- *EI-1A-WEB-01:* the Web customer-confirmation UI. It must use the
+  decimal-string IDs (`EntityId`) for work items and confirmations.
+- *Certification:* the canonical PostgreSQL 17 wrapper cannot run here (no
+  Docker daemon). These runs used disposable PostgreSQL 16.
+- *P3 (separate):* a later email resets an approved draft's state.
+- *UX (P3):* the Web Inbox shows every 409 as a generic conflict message.
+- *Carried from PR #30 (separate):*
+  - the pre-existing `1e309` HTTP 500 in the shared 422 envelope;
+  - numeric IDs in the Loads, Dispatch and realtime APIs;
+  - the remaining repository float helpers;
+  - the Streamlit record set (`read_df`);
+  - duplicate React key warnings on the Loads surface with adjacent BIGINT
+    fixtures (reported by independent review).
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
+
+**Resolved on master by PR #30 (`99e965b`) and now merged into PR #29.** See
+[WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md). The original
+record follows.
 
 *Recorded separately; not part of the EI-1A remediation.*
 
