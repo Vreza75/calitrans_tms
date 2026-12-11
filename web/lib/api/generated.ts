@@ -821,14 +821,22 @@ export interface components {
         ConfirmCustomerOut: {
             /** Ok */
             ok: boolean;
-            /** Work Item Id */
-            work_item_id: number;
+            /**
+             * Work Item Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            work_item_id: string;
             /** Customer */
             customer: string;
             /** Evidence Status */
             evidence_status: string;
-            /** Confirmation Id */
-            confirmation_id: number;
+            /**
+             * Confirmation Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            confirmation_id: string;
         };
         /** ConversationMessageOut */
         ConversationMessageOut: {
@@ -2118,7 +2126,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };

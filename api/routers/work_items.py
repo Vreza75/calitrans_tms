@@ -218,7 +218,7 @@ def link_work_item_to_load(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def confirm_customer(
-    work_item_id: int,
+    work_item_id: BigIntIdIn,
     payload: ConfirmCustomerIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> ConfirmCustomerOut:

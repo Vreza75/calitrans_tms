@@ -209,10 +209,10 @@ class ConfirmCustomerIn(BaseModel):
 
 class ConfirmCustomerOut(BaseModel):
     ok: bool
-    work_item_id: int
+    work_item_id: BigIntIdOut
     customer: str
     evidence_status: str
-    confirmation_id: int
+    confirmation_id: BigIntIdOut  # dispatcher_actions.id (bigserial)
 
 
 class CommandResultOut(BaseModel):
