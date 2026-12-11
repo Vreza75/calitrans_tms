@@ -1,0 +1,215 @@
+"""update_operations_case: linked_load_id is validated at the command boundary.
+
+Disposable PostgreSQL, synthetic records. A supplied but invalid identifier
+must be rejected before any write. It must never be read as "missing",
+because None is an instruction: it unlinks the case. An oversized
+"9223372036854775808" used to become None through the non-throwing
+int_or_none, so the command committed the case update (unlinked), a note,
+owner history and events. Only an explicitly missing value
+(omitted/None/NaN/blank) unlinks.
+
+Every assertion compares complete persisted snapshots (every column of every
+table the command touches) before and after.
+"""
+import os
+from uuid import uuid4
+
+import numpy as np
+import pandas as pd
+import pytest
+from sqlalchemy import text
+
+from db_client import get_engine
+from tests.integration.operations_inbox.harness import (
+    require_scratch_database_url,
+    reset_scratch_data,
+    reset_scratch_schema,
+    scratch_database,
+)
+
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
+    reason="Requires an isolated disposable PostgreSQL target",
+)
+
+TWO_53 = 2**53
+TARGET = TWO_53 + 3      # the case's current load
+NEIGHBOUR = TWO_53 + 4   # adjacent BIGINT; float64 merges it with TARGET
+# The ordinary load comes from the loads sequence (never an explicit small
+# id, which a later test's sequence-generated insert could collide with).
+ORDINARY = "ordinary"
+BIGINT_MAX = 2**63 - 1
+BIGINT_MIN = -(2**63)
+
+BUSINESS_TABLES = ("operations_cases", "operations_case_notes", "operations_case_owner_history",
+                   "operations_case_events", "order_intake", "loads", "load_communications")
+
+
+@pytest.fixture
+def env():
+    url = require_scratch_database_url()
+    reset_scratch_schema(url)
+    reset_scratch_data(url)
+    with scratch_database(url):
+        engine = get_engine(url)
+        with engine.begin() as conn:
+            for load_id in (TARGET, NEIGHBOUR, BIGINT_MAX, BIGINT_MIN):
+                conn.execute(text("insert into loads (id, booking_number, customer, status) "
+                                  "values (:i, :b, 'Synthetic', 'New')"), {"i": load_id, "b": f"BK-{uuid4().hex[:8]}"})
+            ordinary = conn.execute(text("insert into loads (booking_number, customer, status) "
+                                         "values (:b, 'Synthetic', 'New') returning id"),
+                                    {"b": f"BK-{uuid4().hex[:8]}"}).scalar_one()
+            case_id = conn.execute(text("""
+                insert into operations_cases (case_number, conversation_key, status, owner, priority,
+                                              linked_load_id, next_action)
+                values (:n, :k, 'In Review', 'Dispatch', 'Normal', :l, 'original next action') returning id
+            """), {"n": f"CASE-{uuid4().hex[:8]}", "k": f"key-{uuid4().hex[:8]}", "l": TARGET}).scalar_one()
+            intake_id = conn.execute(text("""
+                insert into order_intake (source, source_subject, intake_status, review_status, case_id, matched_load_id)
+                values ('operations_email', 'synthetic', 'Synced', 'Open', :c, :l) returning id
+            """), {"c": case_id, "l": TARGET}).scalar_one()
+            has_events = conn.execute(text("select to_regclass('public.domain_events') is not null")).scalar_one()
+        tables = BUSINESS_TABLES + (("domain_events",) if has_events else ())
+        yield engine, case_id, intake_id, tables, ordinary
+
+
+def _snapshot(engine, tables):
+    """Every column of every row of every table the command can touch."""
+    with engine.connect() as conn:
+        return {t: [tuple(r) for r in conn.execute(text(f"select * from {t} order by id")).all()] for t in tables}
+
+
+def _update(case_id, **overrides):
+    from services.operations_case_service import update_operations_case
+
+    args = dict(case_id=case_id, status="Closed", owner="Billing", priority="High",
+                next_action="changed next action")
+    args.update(overrides)
+    update_operations_case(**args)
+
+
+def _case(engine, case_id):
+    with engine.connect() as conn:
+        return conn.execute(text("select status, owner, priority, linked_load_id, next_action "
+                                 "from operations_cases where id = :i"), {"i": case_id}).one()._tuple()
+
+
+def _intake_load(engine, intake_id):
+    with engine.connect() as conn:
+        return conn.execute(text("select matched_load_id from order_intake where id = :i"),
+                            {"i": intake_id}).scalar_one()
+
+
+def _notes(engine, case_id):
+    with engine.connect() as conn:
+        return [r[0] for r in conn.execute(text("select note_body from operations_case_notes where case_id = :i "
+                                                "order by id"), {"i": case_id}).all()]
+
+
+INVALID = [
+    pytest.param("9223372036854775808", id="oversized-text"),
+    pytest.param("-9223372036854775809", id="undersized-text"),
+    pytest.param(2**63, id="oversized-int"),
+    pytest.param(BIGINT_MIN - 1, id="undersized-int"),
+    pytest.param("9" * 5000, id="5000-digit-text"),
+    pytest.param("abc", id="malformed-text"),
+    pytest.param("1.5", id="decimal-text"),
+    pytest.param("7.0", id="float-text"),
+    pytest.param("1e3", id="exponent-text"),
+    pytest.param("0x2a", id="hex-text"),
+    pytest.param(True, id="bool"),
+    pytest.param(7.5, id="fractional-float"),
+    pytest.param(float("inf"), id="infinite-float"),
+    pytest.param(float(NEIGHBOUR), id="lossy-float-above-2^53"),
+    pytest.param([NEIGHBOUR], id="list"),
+]
+
+
+@pytest.mark.parametrize("linked_load_id", INVALID)
+def test_invalid_supplied_load_id_is_rejected_with_zero_writes(env, linked_load_id):
+    from services.operations_case_service import InvalidIdentifierError
+
+    engine, case_id, intake_id, tables, _ = env
+    before = _snapshot(engine, tables)
+    with pytest.raises(InvalidIdentifierError):
+        _update(case_id, linked_load_id=linked_load_id)
+    assert _snapshot(engine, tables) == before
+    assert _case(engine, case_id) == ("In Review", "Dispatch", "Normal", TARGET, "original next action")
+
+
+@pytest.mark.parametrize("linked_load_id, expected", [
+    pytest.param(str(NEIGHBOUR), NEIGHBOUR, id="adjacent-bigint-text"),
+    pytest.param(NEIGHBOUR, NEIGHBOUR, id="adjacent-bigint-int"),
+    pytest.param(np.int64(NEIGHBOUR), NEIGHBOUR, id="adjacent-bigint-numpy"),
+    pytest.param(str(BIGINT_MAX), BIGINT_MAX, id="bigint-max-text"),
+    pytest.param(BIGINT_MIN, BIGINT_MIN, id="bigint-min-int"),
+    pytest.param(ORDINARY, ORDINARY, id="ordinary-int"),
+    pytest.param("padded-text", ORDINARY, id="ordinary-padded-text"),
+    pytest.param("exact-float", ORDINARY, id="ordinary-exact-float"),
+])
+def test_valid_load_id_links_exactly_and_atomically(env, linked_load_id, expected):
+    engine, case_id, intake_id, tables, ordinary = env
+    if expected == ORDINARY:
+        linked_load_id = {ORDINARY: ordinary, "padded-text": f"  00{ordinary} ",
+                          "exact-float": float(ordinary)}[linked_load_id]
+        expected = ordinary
+    before = _snapshot(engine, tables)
+    _update(case_id, linked_load_id=linked_load_id)
+    after = _snapshot(engine, tables)
+
+    assert _case(engine, case_id) == ("Closed", "Billing", "High", expected, "changed next action")
+    assert _intake_load(engine, intake_id) == expected      # intake synchronized in the same command
+    assert expected != TARGET or linked_load_id == TARGET   # adjacent ids never merge
+    assert _notes(engine, case_id) == [
+        f"Case updated to Closed; owner Billing; priority High; linked load {expected}."
+    ]
+    # Only the case, its note/history/events and the synced intake change.
+    unchanged = {t for t in tables if before[t] == after[t]}
+    assert {"loads", "load_communications"} <= unchanged
+    assert len(after["operations_case_owner_history"]) == len(before["operations_case_owner_history"]) + 1
+
+
+OMITTED = object()
+
+
+@pytest.mark.parametrize("missing", [
+    pytest.param(OMITTED, id="omitted"),
+    pytest.param(None, id="explicit-none"),
+    pytest.param("", id="blank-text"),
+    pytest.param("   ", id="whitespace-text"),
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(pd.NA, id="pandas-na"),
+])
+def test_explicitly_missing_load_id_keeps_the_intentional_unlink(env, missing):
+    engine, case_id, intake_id, tables, _ = env
+    if missing is OMITTED:
+        _update(case_id)
+    else:
+        _update(case_id, linked_load_id=missing)
+
+    assert _case(engine, case_id) == ("Closed", "Billing", "High", None, "changed next action")
+    # Unchanged pre-existing behavior: the intake keeps its match (coalesce).
+    assert _intake_load(engine, intake_id) == TARGET
+    assert _notes(engine, case_id) == ["Case updated to Closed; owner Billing; priority High; linked load -."]
+
+
+def test_database_failure_inside_the_command_rolls_everything_back(env):
+    """A well-formed but nonexistent load violates the foreign key inside the
+    transaction: the case update, note, history, events and intake sync all
+    roll back together (atomicity preserved)."""
+    from sqlalchemy.exc import IntegrityError
+
+    engine, case_id, intake_id, tables, _ = env
+    before = _snapshot(engine, tables)
+    with pytest.raises(IntegrityError):
+        _update(case_id, linked_load_id=str(TWO_53 + 99))
+    assert _snapshot(engine, tables) == before
+
+
+def test_invalid_case_id_is_a_no_op(env):
+    """Unchanged: an unusable case_id writes nothing (no case to update)."""
+    engine, case_id, intake_id, tables, _ = env
+    before = _snapshot(engine, tables)
+    for bad in (None, "abc", "9223372036854775808"):
+        _update(bad, linked_load_id=NEIGHBOUR)
+    assert _snapshot(engine, tables) == before

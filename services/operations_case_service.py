@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import numbers
 import re
 from datetime import date
@@ -945,6 +946,58 @@ def set_operations_case_status(case_id, status: str, next_action: str = "") -> N
     _update_operations_case_sla(case_id)
 
 
+class InvalidIdentifierError(ValueError):
+    """A business command received an identifier that is present but is not
+    an exact PostgreSQL BIGINT."""
+
+
+_JS_SAFE_FLOAT_INTEGER = 2**53 - 1
+
+
+def _supplied_bigint_id(value, *, field: str) -> int | None:
+    """Classify an identifier supplied to a business command.
+
+    - explicitly missing (None, NaN/NA/NaT, blank text) -> None: the
+      caller's intentional "no value" (for linked_load_id, an unlink);
+    - a valid BIGINT (int, NumPy int, integer text, or an integral float
+      small enough to be exact) -> that exact int;
+    - anything else (malformed, oversized, out of range, bool, a float that
+      may already be rounded) -> InvalidIdentifierError.
+
+    int_or_none stays non-throwing for legacy readers. A command must not use
+    it here: it reads an invalid value as None, and None is an instruction
+    (unlink), so "9223372036854775808" silently unlinked the case."""
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    if isinstance(value, bool):
+        raise InvalidIdentifierError(f"{field} must be an integer identifier, not a boolean")
+    if isinstance(value, numbers.Integral):
+        number = int(value)
+    elif isinstance(value, float):
+        if math.isnan(value):
+            return None
+        if not value.is_integer() or abs(value) > _JS_SAFE_FLOAT_INTEGER:
+            raise InvalidIdentifierError(f"{field} must be an exact integer identifier")
+        number = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        match = _INTEGER_TEXT.fullmatch(text)
+        if not match:
+            raise InvalidIdentifierError(f"{field} must be an integer identifier")
+        sign, digits = match.groups()
+        significant = digits.lstrip("0") or "0"
+        if len(significant) > 19:  # beyond BIGINT; never reaches int()'s digit limit
+            raise InvalidIdentifierError(f"{field} is outside the PostgreSQL BIGINT range")
+        number = int(sign + significant)
+    else:
+        raise InvalidIdentifierError(f"{field} must be an integer identifier")
+    if not _BIGINT_MIN <= number <= _BIGINT_MAX:
+        raise InvalidIdentifierError(f"{field} is outside the PostgreSQL BIGINT range")
+    return number
+
+
 def update_operations_case(
     *,
     case_id,
@@ -970,7 +1023,9 @@ def update_operations_case(
     case_id = _int_or_none(case_id)
     if case_id is None:
         return
-    linked_load_id = _int_or_none(linked_load_id)
+    # Before any write: an invalid supplied load id is an error, never an
+    # unlink. Only an explicitly missing value (None/NaN/blank) unlinks.
+    linked_load_id = _supplied_bigint_id(linked_load_id, field="linked_load_id")
 
     update_sql = sa_text(
         """
