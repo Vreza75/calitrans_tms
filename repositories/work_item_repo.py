@@ -18,9 +18,8 @@ from __future__ import annotations
 
 from typing import Any
 
-import pandas as pd
 
-from db_client import execute, read_df, transaction
+from db_client import execute, read_df, read_records, transaction
 from repositories.inbox_repo import inbox_review_where_clause
 
 # Public sort key -> real SQL expression. Whitelisted so sort_by can never
@@ -177,9 +176,13 @@ def list_work_items_page(
     sort_direction: str,
     page: int,
     page_size: int,
-) -> pd.DataFrame:
+) -> list[dict[str, Any]]:
     """One page of the queue, sorted and filtered in PostgreSQL - never the
-    full table pulled into Pandas and filtered client-side."""
+    full table pulled into Pandas and filtered client-side.
+
+    Returns exact rows (read_records), not a DataFrame: matched_load_id and
+    case_id are nullable BIGINT, and a page mixing NULL and values would be
+    promoted to float64, rounding IDs above 2**53."""
     sort_column = SORTABLE_COLUMNS.get(sort_by, SORTABLE_COLUMNS[DEFAULT_SORT_BY])
     direction = "asc" if sort_direction == "asc" else "desc"
     offset = max(page - 1, 0) * page_size
@@ -188,7 +191,7 @@ def list_work_items_page(
     query_params["limit"] = page_size
     query_params["offset"] = offset
 
-    return read_df(
+    return read_records(
         f"""
         select
             oi.id,
@@ -225,14 +228,15 @@ def list_conversation_messages(
     *,
     limit: int = 50,
     offset: int = 0,
-) -> pd.DataFrame:
+) -> list[dict[str, Any]]:
     """Paginated conversation history for one business conversation. Not
     called by the work-item detail query - only when history is explicitly
-    requested, so opening a work item never pays for the full thread."""
+    requested, so opening a work item never pays for the full thread.
+    Exact rows (read_records), like list_work_items_page."""
     if not str(conversation_key or "").strip():
-        return pd.DataFrame()
+        return []
 
-    return read_df(
+    return read_records(
         """
         select
             id,

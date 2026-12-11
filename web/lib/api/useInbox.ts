@@ -3,6 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiClient } from "@/lib/api/client";
+import type { EntityId } from "@/lib/api/identifiers";
 import { type InboxFilters, inboxKeys, loadKeys } from "@/lib/api/queryKeys";
 import type {
   AttachmentSummary,
@@ -55,27 +56,27 @@ export function useInboxCounts(filters: Omit<InboxFilters, "queue" | "page" | "s
   });
 }
 
-export function useInboxDetail(id: number | null) {
+export function useInboxDetail(id: EntityId | null) {
   return useQuery({
     queryKey: inboxKeys.detail(id ?? ""),
-    queryFn: ({ signal }) => apiClient.get<WorkItemDetail>(`/api/v1/work-items/${id}`, signal),
+    queryFn: ({ signal }) => apiClient.get<WorkItemDetail>(`/api/v1/work-items/${encodeURIComponent(id ?? "")}`, signal),
     enabled: id !== null,
   });
 }
 
-export function useInboxConversation(id: number | null) {
+export function useInboxConversation(id: EntityId | null) {
   return useQuery({
     queryKey: inboxKeys.conversation(id ?? ""),
     queryFn: ({ signal }) =>
-      apiClient.get<ConversationPage>(`/api/v1/work-items/${id}/conversation?page=1&page_size=50`, signal),
+      apiClient.get<ConversationPage>(`/api/v1/work-items/${encodeURIComponent(id ?? "")}/conversation?page=1&page_size=50`, signal),
     enabled: id !== null,
   });
 }
 
-export function useInboxAttachments(id: number | null) {
+export function useInboxAttachments(id: EntityId | null) {
   return useQuery({
     queryKey: inboxKeys.attachments(id ?? ""),
-    queryFn: ({ signal }) => apiClient.get<AttachmentSummary>(`/api/v1/work-items/${id}/attachments`, signal),
+    queryFn: ({ signal }) => apiClient.get<AttachmentSummary>(`/api/v1/work-items/${encodeURIComponent(id ?? "")}/attachments`, signal),
     enabled: id !== null,
   });
 }
@@ -84,9 +85,9 @@ export function useInboxAttachments(id: number | null) {
 // detail, the inbox lists/counts (queue membership may have changed),
 // and - for the two load-touching actions - the loads list/detail so the
 // Loads screen reflects the new/updated record without a manual reload.
-function useInvalidateAfterAction(workItemId: number) {
+function useInvalidateAfterAction(workItemId: EntityId) {
   const queryClient = useQueryClient();
-  return (loadId?: number | null) => {
+  return (loadId?: EntityId | null) => {
     queryClient.invalidateQueries({ queryKey: inboxKeys.detail(workItemId) });
     queryClient.invalidateQueries({ queryKey: inboxKeys.lists() });
     queryClient.invalidateQueries({ queryKey: [...inboxKeys.all, "counts"] });
@@ -97,38 +98,38 @@ function useInvalidateAfterAction(workItemId: number) {
   };
 }
 
-export function useCreateLoadFromWorkItem(workItemId: number) {
+export function useCreateLoadFromWorkItem(workItemId: EntityId) {
   const invalidate = useInvalidateAfterAction(workItemId);
   return useMutation({
     mutationFn: (payload: CreateLoadRequest) =>
-      apiClient.post<CreateLoadResult>(`/api/v1/work-items/${workItemId}/create-load`, payload),
+      apiClient.post<CreateLoadResult>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/create-load`, payload),
     onSuccess: (result) => invalidate(result.load_id),
   });
 }
 
-export function useUpdateLoadFromWorkItem(workItemId: number) {
+export function useUpdateLoadFromWorkItem(workItemId: EntityId) {
   const invalidate = useInvalidateAfterAction(workItemId);
   return useMutation({
     mutationFn: (payload: UpdateLoadRequest) =>
-      apiClient.post<UpdateLoadResult>(`/api/v1/work-items/${workItemId}/update-load`, payload),
+      apiClient.post<UpdateLoadResult>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/update-load`, payload),
     onSuccess: (result) => invalidate(result.load_id),
   });
 }
 
-export function useLinkWorkItemToLoad(workItemId: number) {
+export function useLinkWorkItemToLoad(workItemId: EntityId) {
   const invalidate = useInvalidateAfterAction(workItemId);
   return useMutation({
     mutationFn: (payload: LinkLoadRequest) =>
-      apiClient.post<CommandResult>(`/api/v1/work-items/${workItemId}/link-load`, payload),
+      apiClient.post<CommandResult>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/link-load`, payload),
     onSuccess: (_result, payload) => invalidate(payload.load_id),
   });
 }
 
-export function useCloseWorkItem(workItemId: number) {
+export function useCloseWorkItem(workItemId: EntityId) {
   const invalidate = useInvalidateAfterAction(workItemId);
   return useMutation({
     mutationFn: (payload: CloseWorkItemRequest = { reason: "" }) =>
-      apiClient.post<CommandResult>(`/api/v1/work-items/${workItemId}/close`, payload),
+      apiClient.post<CommandResult>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/close`, payload),
     onSuccess: () => invalidate(),
   });
 }

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Query
 
 from api.auth import MUTATE_OPERATIONS, READ_OPERATIONS, AuthenticatedActor, require_auth, require_role
 from api.schemas.conversations import ConversationPageOut
+from api.schemas.identifiers import BigIntIdIn
 from api.schemas.loads import CreateLoadIn, CreateLoadOut, UpdateLoadIn, UpdateLoadOut
 from api.schemas.order_drafts import OrderDraftOut, UpdateOrderDraftIn, UpdateOrderDraftOut
 from api.schemas.work_items import (
@@ -100,20 +101,20 @@ def get_work_item_queue_counts_route(
 
 
 @router.get("/{work_item_id}", response_model=WorkItemDetailOut)
-def get_work_item(work_item_id: int) -> WorkItemDetailOut:
+def get_work_item(work_item_id: BigIntIdIn) -> WorkItemDetailOut:
     detail = get_work_item_detail(work_item_id)
     return WorkItemDetailOut.from_domain(detail)
 
 
 @router.get("/{work_item_id}/attachments", response_model=AttachmentSummaryOut)
-def get_work_item_attachments(work_item_id: int) -> AttachmentSummaryOut:
+def get_work_item_attachments(work_item_id: BigIntIdIn) -> AttachmentSummaryOut:
     summary = get_attachments_for_work_item(work_item_id)
     return AttachmentSummaryOut.from_domain(summary)
 
 
 @router.get("/{work_item_id}/conversation", response_model=ConversationPageOut)
 def get_work_item_conversation(
-    work_item_id: int,
+    work_item_id: BigIntIdIn,
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=100),
 ) -> ConversationPageOut:
@@ -123,7 +124,7 @@ def get_work_item_conversation(
 
 
 @router.get("/{work_item_id}/draft", response_model=OrderDraftOut)
-def get_work_item_draft(work_item_id: int) -> OrderDraftOut:
+def get_work_item_draft(work_item_id: BigIntIdIn) -> OrderDraftOut:
     detail = get_work_item_detail(work_item_id)
     draft = get_order_draft(detail.conversation_key)
     return OrderDraftOut.from_domain(draft)
@@ -135,7 +136,7 @@ def get_work_item_draft(work_item_id: int) -> OrderDraftOut:
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def update_work_item_draft(
-    work_item_id: int,
+    work_item_id: BigIntIdIn,
     payload: UpdateOrderDraftIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> UpdateOrderDraftOut:
@@ -150,7 +151,7 @@ def update_work_item_draft(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def create_load(
-    work_item_id: int,
+    work_item_id: BigIntIdIn,
     payload: CreateLoadIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> CreateLoadOut:
@@ -164,7 +165,7 @@ def create_load(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def update_load(
-    work_item_id: int,
+    work_item_id: BigIntIdIn,
     payload: UpdateLoadIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> UpdateLoadOut:
@@ -189,7 +190,7 @@ def update_load(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def close_work_item(
-    work_item_id: int,
+    work_item_id: BigIntIdIn,
     payload: CloseWorkItemIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> CommandResultOut:
@@ -203,7 +204,7 @@ def close_work_item(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def link_work_item_to_load(
-    work_item_id: int,
+    work_item_id: BigIntIdIn,
     payload: LinkLoadIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> CommandResultOut:

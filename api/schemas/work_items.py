@@ -5,6 +5,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from api.schemas.identifiers import BigIntIdIn, BigIntIdOut
+
 from application.work_items.models import WorkItemDetail, WorkItemPage, WorkItemSummary
 
 # Codex finding: WorkItemDetailOut exposed the full persisted parsed_data
@@ -38,7 +40,7 @@ def _sanitize_parsed_data(parsed_data: dict) -> dict:
 
 
 class WorkItemSummaryOut(BaseModel):
-    id: int
+    id: BigIntIdOut
     created_at: datetime | None
     source_received_at: datetime | None
     source_subject: str
@@ -49,9 +51,9 @@ class WorkItemSummaryOut(BaseModel):
     department_lane: str
     review_status: str
     confidence_score: int
-    matched_load_id: int | None
+    matched_load_id: BigIntIdOut | None
     conversation_key: str
-    case_id: int | None
+    case_id: BigIntIdOut | None
     customer: str
     booking_number: str
     container_number: str
@@ -118,7 +120,7 @@ class AttachmentMetaOut(BaseModel):
     content_type: str
     is_pdf: bool
     attachment_ref: str
-    source_work_item_id: int | None = None
+    source_work_item_id: BigIntIdOut | None = None
     source_message_id: str = ""
     source_subject: str = ""
     source_received_at: str = ""
@@ -156,14 +158,14 @@ class OrderDraftSummaryOut(BaseModel):
 
 
 class WorkItemDetailOut(BaseModel):
-    id: int
+    id: BigIntIdOut
     source_sender: str
     source_subject: str
     source_received_at: datetime | None
     original_email_body: str
     parsed_data: dict[str, Any]
     request_type: str
-    matched_load_id: int | None
+    matched_load_id: BigIntIdOut | None
     conversation_key: str
     review_status: str
     confidence_score: int
@@ -198,7 +200,7 @@ class CloseWorkItemIn(BaseModel):
 
 
 class LinkLoadIn(BaseModel):
-    load_id: int
+    load_id: BigIntIdIn
 
 
 class ConfirmCustomerIn(BaseModel):
@@ -215,5 +217,5 @@ class ConfirmCustomerOut(BaseModel):
 
 class CommandResultOut(BaseModel):
     ok: bool
-    work_item_id: int
+    work_item_id: BigIntIdOut
     detail: str = ""

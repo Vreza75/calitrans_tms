@@ -130,7 +130,7 @@ export class PopupBlockedError extends Error {
 // the Authorization header, never a cookie) - a browser-native navigation
 // can't attach one. So: fetch with the same auth header every other call
 // uses, then open the resulting bytes as a blob URL.
-export async function openAttachment(attachmentRef: string, workItemId: number): Promise<void> {
+export async function openAttachment(attachmentRef: string, workItemId: string): Promise<void> {
   // Must open the tab synchronously, before the `await` below - calling
   // window.open() after an async gap loses the user-gesture context and
   // every major browser silently blocks it as a popup (no error, no
@@ -167,7 +167,7 @@ export async function openAttachment(attachmentRef: string, workItemId: number):
   let blobUrl: string | null = null;
   try {
     const response = await fetch(
-      `${API_BASE_URL}/api/v1/attachments/${encodeURIComponent(attachmentRef)}/content?work_item_id=${workItemId}`,
+      `${API_BASE_URL}/api/v1/attachments/${encodeURIComponent(attachmentRef)}/content?work_item_id=${encodeURIComponent(workItemId)}`,
       { headers },
     );
 

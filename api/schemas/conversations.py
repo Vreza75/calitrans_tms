@@ -4,11 +4,13 @@ from datetime import datetime
 
 from pydantic import BaseModel
 
+from api.schemas.identifiers import BigIntIdOut
+
 from application.work_items.models import ConversationPage
 
 
 class ConversationMessageOut(BaseModel):
-    id: int
+    id: BigIntIdOut
     source_received_at: datetime | None
     email_direction: str
     source_sender: str

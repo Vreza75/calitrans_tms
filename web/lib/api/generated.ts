@@ -752,7 +752,7 @@ export interface components {
             /** Attachment Ref */
             attachment_ref: string;
             /** Source Work Item Id */
-            source_work_item_id?: number | null;
+            source_work_item_id?: string | null;
             /**
              * Source Message Id
              * @default
@@ -793,8 +793,12 @@ export interface components {
         CommandResultOut: {
             /** Ok */
             ok: boolean;
-            /** Work Item Id */
-            work_item_id: number;
+            /**
+             * Work Item Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            work_item_id: string;
             /**
              * Detail
              * @default
@@ -828,8 +832,12 @@ export interface components {
         };
         /** ConversationMessageOut */
         ConversationMessageOut: {
-            /** Id */
-            id: number;
+            /**
+             * Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            id: string;
             /** Source Received At */
             source_received_at: string | null;
             /** Email Direction */
@@ -864,7 +872,7 @@ export interface components {
             /** Ok */
             ok: boolean;
             /** Load Id */
-            load_id: number | null;
+            load_id: string | null;
             /**
              * Review Status
              * @default
@@ -938,8 +946,12 @@ export interface components {
         };
         /** LinkLoadIn */
         LinkLoadIn: {
-            /** Load Id */
-            load_id: number;
+            /**
+             * Load Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            load_id: string;
         };
         /** LoadCommandResultOut */
         LoadCommandResultOut: {
@@ -1406,8 +1418,12 @@ export interface components {
         };
         /** UpdateLoadIn */
         UpdateLoadIn: {
-            /** Load Id */
-            load_id: number;
+            /**
+             * Load Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            load_id: string;
             /** Approved Fields */
             approved_fields: {
                 [key: string]: unknown;
@@ -1423,7 +1439,7 @@ export interface components {
             /** Ok */
             ok: boolean;
             /** Load Id */
-            load_id: number | null;
+            load_id: string | null;
             /**
              * Updated Fields
              * @default []
@@ -1466,8 +1482,12 @@ export interface components {
         };
         /** WorkItemDetailOut */
         WorkItemDetailOut: {
-            /** Id */
-            id: number;
+            /**
+             * Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            id: string;
             /** Source Sender */
             source_sender: string;
             /** Source Subject */
@@ -1483,7 +1503,7 @@ export interface components {
             /** Request Type */
             request_type: string;
             /** Matched Load Id */
-            matched_load_id: number | null;
+            matched_load_id: string | null;
             /** Conversation Key */
             conversation_key: string;
             /** Review Status */
@@ -1518,8 +1538,12 @@ export interface components {
         };
         /** WorkItemSummaryOut */
         WorkItemSummaryOut: {
-            /** Id */
-            id: number;
+            /**
+             * Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            id: string;
             /** Created At */
             created_at: string | null;
             /** Source Received At */
@@ -1541,11 +1565,11 @@ export interface components {
             /** Confidence Score */
             confidence_score: number;
             /** Matched Load Id */
-            matched_load_id: number | null;
+            matched_load_id: string | null;
             /** Conversation Key */
             conversation_key: string;
             /** Case Id */
-            case_id: number | null;
+            case_id: string | null;
             /** Customer */
             customer: string;
             /** Booking Number */
@@ -1774,7 +1798,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };
@@ -1807,7 +1831,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };
@@ -1843,7 +1867,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };
@@ -1876,7 +1900,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };
@@ -1909,7 +1933,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };
@@ -1946,7 +1970,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };
@@ -1983,7 +2007,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };
@@ -2020,7 +2044,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };
@@ -2057,7 +2081,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                work_item_id: number;
+                work_item_id: string;
             };
             cookie?: never;
         };
@@ -2777,7 +2801,7 @@ export interface operations {
     get_attachment_content_api_v1_attachments__attachment_ref__content_get: {
         parameters: {
             query: {
-                work_item_id: number;
+                work_item_id: string;
             };
             header?: {
                 authorization?: string | null;

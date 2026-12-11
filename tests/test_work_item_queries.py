@@ -41,7 +41,7 @@ def test_queue_page_reports_pagination_metadata(monkeypatch):
     monkeypatch.setattr(
         work_item_repo,
         "list_work_items_page",
-        lambda where, params, *, sort_by, sort_direction, page, page_size: pd.DataFrame(rows),
+        lambda where, params, *, sort_by, sort_direction, page, page_size: rows,
     )
 
     page = wiq.get_work_item_queue_page(page=2, page_size=10)
@@ -60,7 +60,7 @@ def test_queue_page_defaults_to_received_desc(monkeypatch):
     def _fake_list(where, params, *, sort_by, sort_direction, page, page_size):
         captured["sort_by"] = sort_by
         captured["sort_direction"] = sort_direction
-        return pd.DataFrame([])
+        return []
 
     monkeypatch.setattr(work_item_repo, "count_work_items", lambda where, params: 0)
     monkeypatch.setattr(work_item_repo, "list_work_items_page", _fake_list)
@@ -76,7 +76,7 @@ def test_queue_page_clamps_requested_page_to_last_valid_page(monkeypatch):
     monkeypatch.setattr(
         work_item_repo,
         "list_work_items_page",
-        lambda where, params, *, sort_by, sort_direction, page, page_size: pd.DataFrame([]),
+        lambda where, params, *, sort_by, sort_direction, page, page_size: [],
     )
 
     page = wiq.get_work_item_queue_page(page=999, page_size=25)
@@ -196,3 +196,65 @@ def test_attachment_ref_is_stable_and_never_the_raw_path() -> None:
     assert ref_a != ref_c
     assert "storage" not in ref_a
     assert ".pdf" not in ref_a
+
+
+# --- WEB-INBOX-01: mixed nullable identifiers/timestamps on one page ---
+
+def _mixed_page_rows():
+    from datetime import datetime, timezone
+
+    # Exact rows, as repositories.work_item_repo.list_work_items_page returns
+    # them (read_records): nullable BIGINT columns hold int or None.
+    stamp = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+    return [
+        {"id": 1, "created_at": stamp, "source_received_at": stamp,
+         "matched_load_id": 9007199254740993, "case_id": None, "confidence_score": 90, "attachment_count": 0},
+        {"id": 2, "created_at": stamp, "source_received_at": None,
+         "matched_load_id": None, "case_id": 9007199254740992, "confidence_score": 0, "attachment_count": 1},
+        {"id": 3, "created_at": stamp, "source_received_at": stamp,
+         "matched_load_id": 7, "case_id": 3, "confidence_score": 50, "attachment_count": 0},
+    ]
+
+
+def test_queue_page_keeps_mixed_bigint_ids_exact(monkeypatch):
+    monkeypatch.setattr(work_item_repo, "count_work_items", lambda where, params: 3)
+    monkeypatch.setattr(work_item_repo, "list_work_items_page", lambda *a, **k: _mixed_page_rows())
+
+    first, second, third = wiq.get_work_item_queue_page().items
+
+    assert (first.matched_load_id, first.case_id) == (9007199254740993, None)
+    assert (second.matched_load_id, second.case_id) == (None, 9007199254740992)
+    assert (third.matched_load_id, third.case_id) == (7, 3)
+    assert second.source_received_at is None and first.source_received_at is not None
+
+
+def test_queue_page_mixed_rows_serialize_through_the_api_schema(monkeypatch):
+    from api.schemas.work_items import WorkItemPageOut
+
+    monkeypatch.setattr(work_item_repo, "count_work_items", lambda where, params: 3)
+    monkeypatch.setattr(work_item_repo, "list_work_items_page", lambda *a, **k: _mixed_page_rows())
+
+    page = WorkItemPageOut.from_domain(wiq.get_work_item_queue_page())
+    body = page.model_dump(mode="json")
+    assert [(i["matched_load_id"], i["case_id"]) for i in body["items"]] == [
+        ("9007199254740993", None), (None, "9007199254740992"), ("7", "3"),
+    ]
+    assert body["items"][1]["source_received_at"] is None
+    assert '"matched_load_id":"9007199254740993"' in page.model_dump_json()
+
+
+@pytest.mark.parametrize("value", [9007199254740992.0, float("nan"), 7.0, True])
+def test_identifiers_refuse_lossy_or_non_integer_values(value):
+    """A float means the ID already went through float64 (2**53 + 1 would
+    arrive as 9007199254740992.0): refuse it instead of casting it back."""
+    with pytest.raises(TypeError):
+        wiq._exact_id(value)
+
+
+def test_identifiers_accept_exact_integers_and_none():
+    import numpy as np
+
+    assert wiq._exact_id(None) is None
+    assert wiq._exact_id(9223372036854775807) == 9223372036854775807
+    assert wiq._exact_id(np.int64(-9223372036854775808)) == -9223372036854775808
+    assert type(wiq._exact_id(np.int64(7))) is int
