@@ -135,6 +135,29 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Review findings reconciled (2026-12-11).** All five findings from the
+review of `6e48119` were still reproducible on `350bee0`, and are now
+closed:
+- **F1:** inline security banners no longer drop raw evidence; unalignable
+  raw evidence makes the labels weak.
+- **F2:** document customer claims are resolved raw-first and must match
+  the authority; document labels are kept beside raw email evidence.
+- **F3:** the ownership check locks the load `FOR NO KEY UPDATE`, so
+  concurrent updates serialize instead of deadlocking.
+- **F4:** labels resolving to more than one identity route to Review with
+  no matched load.
+- **F5:** ownership-lookup outages return `lookup_unavailable`.
+
+Evidence:
+- New tests: 19 (13 fail on `350bee0`).
+- Combined disposable PostgreSQL 16: 457 passed (CASE suites 49).
+- Browser: 5 and 5 passed.
+- Backend: 1,757 passed.
+- Web: vitest 122 passed.
+
+Details: "PR #29: independent review findings reconciled" in
+[PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Master `99e965b` (PR #30) merged into PR #29 (2026-12-11).**
 - *Conflicts:* one textual (this file; both sections kept). The
   confirm-customer route was aligned with master's Web Inbox ID contract

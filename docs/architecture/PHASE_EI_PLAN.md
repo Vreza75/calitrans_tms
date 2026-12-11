@@ -988,6 +988,143 @@ client consumes the route yet (the Web confirmation UI is EI-1A-WEB-01).
   - duplicate React key warnings on the Loads surface with adjacent BIGINT
     fixtures (reported by independent review).
 
+## PR #29: independent review findings reconciled (2026-12-11)
+
+Five findings from the independent review of
+`6e481195d8f879c8ccfa02b41bd4925ef264224c`, re-tested on the
+master-integrated HEAD `350bee054b93dc9e1fdb43dd081662abfdba1367`. Each was
+reproduced through real email ingestion (`sync_operations_email_engine`) and
+the FastAPI commands on disposable PostgreSQL 16 (`en_US.UTF-8`), with
+synthetic records. **All five were still open; all five are now closed.**
+
+| Finding | At `350bee0` | Now |
+|---|---|---|
+| F1 Security banner vs raw evidence | Inline banner: no raw evidence stored; an A label updated B's load (200) | **CLOSED** |
+| F2 Raw email vs document customer claims | Document naming A authorized B's load | **CLOSED** |
+| F3 Concurrent same-load updates | Deadlock; one command 400 `COMMAND_FAILED` | **CLOSED** |
+| F4 Contradictory labels routed as actionable | A+B labels: matched B's load, "Existing Loads", `update_existing_load` offered | **CLOSED** |
+| F5 Ownership lookup outage classification | 400 `COMMAND_FAILED` with the driver message | **CLOSED** |
+
+Here A is `Harbor<U+00A0>Logistics` and B is `Harbor Logistics`, which are
+distinct customer-master records in PostgreSQL.
+
+**F1: security banner interference with raw customer evidence.**
+- `extract_latest_email_body` drops "CAUTION: This email originated from
+  outside…" lines. `latest_message_raw_text` required the latest message
+  to be a contiguous run of body lines, so a banner *inside* it (between
+  lines or after the label) failed alignment and returned `None`.
+- Ingestion then stored no raw evidence, and identity fell back to the
+  normalized labels: the original NBSP substitution.
+- *Fix (two layers):*
+  - Alignment skips security-banner lines, and only those. The pattern is
+    shared with `_drop_security_banners`.
+  - When raw evidence is not stored and the body contains characters
+    normalization changes (non-ASCII whitespace, en/em dash), ingestion
+    sets `parsed_data._customer_raw_evidence_unavailable`. `customer_evidence`
+    then treats email labels as **weak**: a dispatcher confirmation is
+    required, and they never authorize on their own. ASCII-only bodies are
+    unaffected, because their normalized labels equal their raw labels.
+
+**F2: conflicting raw email and document customer claims.**
+- The guard compared only the normalized `approved_fields["Customer"]`.
+  A document's own label `Harbor<NBSP>Logistics` normalizes to
+  "Harbor Logistics", so it passed as B.
+- Separately, `customer_evidence` let ingestion-time raw email evidence
+  replace *every* verified label, including document-source labels.
+- *Fix:*
+  - `require_supplied_customers_match` resolves every supplied customer
+    claim raw-first in PostgreSQL, like email labels: the approved
+    `Customer` plus each verified `Customer` candidate the fields carry.
+    The claims must name exactly the authorizing customer; otherwise
+    `conflicting_customer`, `customer_ambiguous`, `customer_mismatch` or
+    `lookup_unavailable`. Supplied claims can only refuse, never authorize.
+  - Raw email evidence now replaces only `email_subject`/`email_body`
+    labels; other-source labels are kept beside it.
+  - `VERIFIED_CUSTOMER_METHODS` is now public (it was module-private), so
+    the guard uses the same method set.
+
+**F3: concurrent updates to the same load deadlocked.**
+- `load_customer_ownership` share-locked the load (`FOR SHARE`). Two
+  commands on one load both held it, then each needed a stronger lock to
+  write, and PostgreSQL aborted one as a deadlock. It surfaced as a 400.
+  The aborted transaction rolled back in full, so state was not corrupted,
+  but the command failed spuriously and was misreported.
+- *Fix:* the ownership check takes `FOR NO KEY UPDATE`, the lock the
+  following UPDATE needs. The second command waits for the first to commit
+  and then proceeds. Its only caller is the mutation guard.
+
+**F4: contradictory customer labels routed as actionable existing-load
+matches.**
+- At ingestion, `resolve_load_match` ran without a connection and scoped
+  customers by the Python key, which merges A and B. The guard, which
+  resolves labels in PostgreSQL, would refuse, but routing offered the
+  update.
+- *Fix:* after storing raw evidence, ingestion resolves the explicit
+  labels with the guard's own `resolve_label_identity`. On `conflicting`,
+  `ambiguous` or `unavailable` (a failed lookup is never a clean result),
+  it clears `matched_load_id`, routes to "Review", flags review, and
+  records `parsed_data._customer_identity_review`. The manual `link_to_load`
+  stays offered for unmatched items, and the guard refuses it with
+  `conflicting_customer`.
+
+**F5: ownership-lookup outage classification.**
+- `require_load_ownership`'s lookups (`load_customer_ownership`,
+  `resolve_customer_id`, `same_customer_identity`) had no outage handling.
+  A database failure surfaced as 400 `COMMAND_FAILED` carrying the internal
+  message.
+- *Fix:* a failure in any of them raises 409 `lookup_unavailable`, before
+  any write.
+
+**Invariants upheld.**
+- Conflicting customer evidence (email, document or both) cannot
+  authorize.
+- Missing trustworthy evidence (unalignable raw spellings) cannot silently
+  establish authority.
+- Refused commands write nothing (complete snapshots).
+- Concurrent commands on one load serialize.
+- Lookup outages are never no-match results, at the command or at
+  ingestion.
+- The PR #30 exact-ID safeguards and the earlier PR #29 customer-authority
+  protections are unchanged.
+
+**Regressions** (`tests/integration/operations_inbox/test_ei1a_review_findings.py`,
+19, complete snapshots of loads, status events, intakes, drafts, documents,
+communications, domain events, dispatcher actions, customers and users):
+- *F1:* four banner placements (top, between lines, after the label,
+  several), each refusing B's load and updating A's own; forced alignment
+  failure refuses both until confirmation; ASCII-only control.
+- *F2:* email B with document A (`conflicting_customer`); email A with
+  document B (`customer_mismatch`); contradictory labels in one document;
+  two consistent-document controls (agreeing, and a typographic NBSP when
+  only B is mastered); a persisted document label kept beside raw email
+  evidence.
+- *F3:* two concurrent updates held after the ownership check both return
+  200, serialized, with two communication rows.
+- *F4:* A+B labels route to Review with no match and no
+  `update_existing_load`, and the link is refused; a single-label control
+  still routes to the existing load; an identity-lookup outage at
+  ingestion routes to Review.
+- *F5:* an outage in each of the three ownership lookups returns
+  `lookup_unavailable` with zero writes.
+
+| Check | Result |
+|---|---|
+| New regressions at `350bee0` | **13 failed**, 6 passed (the controls, plus a top banner and email-A/document-B, which already behaved) |
+| After the fixes | **19 passed**, four runs |
+| Combined disposable-PostgreSQL certification (both PRs) | **457 passed, 3 deselected**, three runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,757 passed, 494 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+**Still open (unchanged):**
+- EI-1A-WEB-01, the Web confirmation UI (not started, per instruction);
+- the PostgreSQL 17 wrapper;
+- the later-email P3 and the 409 UX P3;
+- the separate items carried from PR #30.
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 **Resolved on master by PR #30 (`99e965b`) and now merged into PR #29.** See
