@@ -135,6 +135,28 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Review round 2: F1, F2 and F4 (2026-12-11).** Review of `5e1c683` kept
+F3 and F5 closed and returned HOLD on F1, F2 and F4. All were reproduced
+through genuine MIME ingestion and are now closed:
+- **F1:** U+200B was deleted from the "raw" spelling, so an A label updated
+  B's load. Original characters are now all kept. Historical records with
+  ambiguous provenance need renewed confirmation, limited to the possible
+  records.
+- **F2:** attachment customer claims were persisted but ignored. They now
+  join the evidence pool; conflicts fail closed with zero writes.
+- **F4:** routing and `allowed_actions` now use the guard's own decision
+  (`email_load_action_state`). `update_existing_load` appears only when
+  authority resolves and owns the load.
+
+Evidence:
+- New tests: 15 (11 fail on `5e1c683`).
+- Combined disposable PostgreSQL 16: 472 passed (CASE suites 49).
+- Browser: 5 and 5 passed.
+- Backend: 1,757 passed.
+- Web: vitest 122 passed.
+
+Details: "PR #29: review round 2" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Review findings reconciled (2026-12-11).** All five findings from the
 review of `6e48119` were still reproducible on `350bee0`, and are now
 closed:

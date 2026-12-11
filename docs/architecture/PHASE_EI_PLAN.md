@@ -838,6 +838,17 @@ decided from it. The parser and the classification text are unchanged.
 7. **The Python key is a superset only.** `customer_identity_key` may
    merge identities PostgreSQL keeps distinct (it may add false rejections,
    never permissions). It must not be used to authorize.
+8. **Provenance decides how far a label can be trusted** (added
+   2026-12-11). A label's original spelling is kept at ingestion, U+200B
+   included. A label whose original spelling was lost cannot authorize on
+   its own; it needs dispatcher confirmation. On a historical record, only
+   normalized text survives, so a label authorizes only if exactly one
+   customer-master record could have produced it.
+9. **Every trustworthy claim joins one decision.** Email labels and
+   document labels from persisted attachments form a single evidence pool.
+   `resolve_customer_authority` decides it for the command guard, Inbox
+   routing and the detail API's `allowed_actions` alike
+   (`email_load_action_state`).
 
 **Regressions** (`test_ei1a_raw_customer_evidence.py`, 19 tests, real email
 ingestion through `sync_operations_email_engine` and the FastAPI commands,
@@ -997,6 +1008,9 @@ reproduced through real email ingestion (`sync_operations_email_engine`) and
 the FastAPI commands on disposable PostgreSQL 16 (`en_US.UTF-8`), with
 synthetic records. **All five were still open; all five are now closed.**
 
+*Round 2 (same day):* review of `5e1c683` confirmed F3 and F5 closed and
+returned F1, F2 and F4 as HOLD. See "PR #29: review round 2" below.
+
 | Finding | At `350bee0` | Now |
 |---|---|---|
 | F1 Security banner vs raw evidence | Inline banner: no raw evidence stored; an A label updated B's load (200) | **CLOSED** |
@@ -1121,6 +1135,177 @@ communications, domain events, dispatcher actions, customers and users):
 
 **Still open (unchanged):**
 - EI-1A-WEB-01, the Web confirmation UI (not started, per instruction);
+- the PostgreSQL 17 wrapper;
+- the later-email P3 and the 409 UX P3;
+- the separate items carried from PR #30.
+
+## PR #29: review round 2, F1, F2 and F4 (2026-12-11)
+
+The independent review of `5e1c68387d3bc0ce1057c2b9ee3e6d7c378c68fd`
+confirmed master integration, F3 (concurrency) and F5 (lookup outages) as
+closed, and returned **HOLD** on F1, F2 and F4.
+
+**Method.** Every reproduction and regression uses **genuine MIME
+ingestion** (`tests/integration/operations_inbox/mime_ingest.py`).
+Production `email_client._fetch_recent_emails` fetches the raw RFC 822
+message from a fake IMAP connection and decodes it with production
+`get_email_body`/`get_email_attachments`; the unchanged
+`sync_operations_email_engine` then ingests it. Only the network is
+replaced. Disposable PostgreSQL 16 (`en_US.UTF-8`), synthetic records.
+
+**Reproduction at `5e1c683`:**
+
+| Case | Result |
+|---|---|
+| F1: label `Harbor<U+200B>Logistics` (A), booking of `HarborLogistics` (B) | Raw evidence stored as `HarborLogistics` (the structure-only pass deleted U+200B). **Update of B's load: 200.** |
+| F1: historical normalized-only record, A (`Harbor<NBSP>Logistics`) and B (`Harbor Logistics`) both mastered | **200.** Authority silently granted on an ambiguous record. |
+| F2: email names B; attachment `delivery_order.txt` names A (NBSP) | Document claim persisted on the attachment and ignored. **Update: 200.** |
+| F2: email names B; attachment names "Globex Freight" | Intake `Customer` became "Globex Freight", yet **update: 200.** |
+| F4: sender-only (weak) evidence with a routed load | `update_existing_load` **exposed** while the command refused (`customer_unconfirmed`). |
+| F4: label A routed to B's load (classifier scopes by normalized labels) | Actionable "Existing Loads" match on a load the authority does not own. |
+
+### One shared evidence-resolution contract
+
+There are no parallel algorithms. The evidence pool and its provenance feed
+`resolve_customer_authority` (the command guard's decision). That decision
+then feeds `email_load_action_state`, which adds load ownership, for
+routing and capability hints.
+
+- **Provenance** (`CustomerEvidence.provenance`, `evidence_provenance`):
+  - `raw`: ingestion stored `_customer_raw_evidence`, or
+    `_customer_raw_evidence_equivalent` (the body has no identity-sensitive
+    character, so normalized spellings are the originals).
+  - `unavailable`: `_customer_raw_evidence_unavailable`. Email labels are
+    weak and need confirmation.
+  - `normalized_only`: a historical record without markers.
+  - `structured`: a legacy caller with no text.
+- **Evidence pool:** email-text candidates, persisted `_field_candidates`,
+  and the document-source `Customer` candidates of every persisted
+  attachment (`attachment_customer_candidates`, under
+  `_operations_attachments` and `_operations_pdf_attachments`).
+- **Label identity** (`resolve_label_identity`):
+  - Labels are resolved raw-first in PostgreSQL, as before. Conflicts and
+    ambiguity decide first, whatever the provenance.
+  - For `normalized_only` evidence, a label that could be normalizer output
+    is checked against every customer-master record sharing its
+    `normalized_label_key`. If more than one could have produced it, the
+    result is `unverifiable` (with the candidate IDs).
+  - A label still containing an identity-sensitive character is evidently
+    original and is not checked.
+- **Authority** (`resolve_customer_authority`): `unverifiable` takes the
+  dispatcher-confirmation path, with basis `customer_provenance_unverified`.
+  `confirm_work_item_customer` accepts only one of the candidate records.
+- **Action state** (`email_load_action_state`): `authorized`, `not_owner`,
+  `needs_confirmation` or `blocked` (`conflicting_customer`,
+  `customer_ambiguous`, `lookup_unavailable`). It uses a non-locking
+  ownership read (`require_load_ownership(..., lock=False)`), so F3's
+  `FOR NO KEY UPDATE` stays on the command path only.
+
+### F1: raw customer provenance (CLOSED)
+
+- `_normalize_structure_only` no longer deletes U+200B. It applies only the
+  `<br>` line change, so raw lines stay aligned and every original
+  character survives.
+- Raw labels carry their normalized spelling (`normalize_label_text` plus
+  the extractor's clean-up) for the certified fallback: a raw spelling
+  naming no master record may fall back to its normalized spelling.
+- `raw_evidence_required` now also flags U+200B.
+- Verified characters: U+200B, U+00A0, U+2007, U+202F and U+2013. In each
+  case the label keeps its own customer, B's load is refused, and A's own
+  load updates.
+- Historical records:
+  - **adequate provenance** (one possible master record) keeps its
+    authority;
+  - **ambiguous provenance** needs renewed dispatcher confirmation, limited
+    to the candidate records, and is never silently authorized.
+- *Behaviour change:* the earlier documented behaviour, that an email-body
+  NBSP label "denotes the regular-space customer", is superseded. On a
+  record without raw provenance, such a label needs confirmation. The test
+  was renamed to
+  `test_historical_email_body_nbsp_label_needs_dispatcher_confirmation`.
+
+### F2: MIME attachment customer conflicts (CLOSED)
+
+- **Trace:** MIME → `get_email_attachments` → `save_operations_attachment`
+  (each attachment's own parse, including document `_field_candidates`
+  with raw values) → `parsed_data._operations_attachments` (persisted) →
+  `merge_saved_attachment_fields` (the document wins the `Customer` field)
+  → the evidence pool (new) → routing, `allowed_actions` and every command.
+- Email and document claims naming different customer-master records are
+  `conflicting_customer`. They route to Review with no match, offer no load
+  action, and update and link are refused with zero writes.
+- Same-customer attachments, and a document label without an email label,
+  authorize as before.
+
+### F4: actionable routing (CLOSED)
+
+- Ingestion routing uses `email_load_action_state`, the guard's own rules:
+  - blocked or not-owner routes to Review with no matched load;
+  - with no classifier match but a resolved authority, ingestion re-runs
+    the exact-identifier match scoped to that customer
+    (`resolve_load_match(..., confirmed_customer=...)`), so a raw-only
+    distinction such as U+200B still routes to the customer's own load.
+- The detail API offers `update_existing_load` only when the authority
+  resolves and owns the matched load.
+  - Blocked evidence offers no load action at all (no `create_load`).
+  - Unconfirmed evidence keeps its routing hint, and offers update only
+    after a valid dispatcher confirmation.
+  - Manual link stays available and is refused by its command when
+    evidence conflicts.
+
+### Test-fixture fix (pre-existing)
+
+The shared `_booking()` helpers generated `GCR-` plus six random hex
+characters. About 1 in 700 had no digit (e.g. `GCR-BDCBAF`), which booking
+validation correctly rejects, so a test intermittently saw
+`insufficient_evidence`. All five copies now end in a digit (0 failures in
+3,000 samples).
+
+### Regressions
+
+`test_ei1a_provenance_attachments_routing.py` (15, genuine MIME, complete
+snapshots):
+- *F1:* five identity-changing characters (own customer kept, other
+  customer refused, own load updated); the U+200B typographic fallback;
+  lost raw spelling never authorizes; an ambiguous historical record needs
+  confirmation limited to its candidates, then updates; a unique historical
+  record keeps authority.
+- *F2:* an attachment naming the NBSP customer or another customer fails
+  closed (routing, actions, update, link); a same-customer attachment and a
+  document-only label authorize.
+- *F4:* unconfirmed evidence offers no update until confirmation; a routed
+  load owned by another customer is not actionable.
+
+Updated:
+- `test_ei1a_review_findings.py`: routing markers use the guard's basis
+  names.
+- `test_ei1a_customer_ownership.py`: the superseded NBSP expectation.
+- A mocked unit-test stub now accepts `lock`.
+
+| Check | Result |
+|---|---|
+| New regressions at `5e1c683` | **11 failed**, 4 passed (the controls) |
+| After the fixes | **15 passed**; with round 1, **34 passed**, four runs |
+| Combined disposable-PostgreSQL certification | **472 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,757 passed, 509 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+**Compatibility.**
+- Confirmations recorded before this change read as stale, because the
+  evidence fingerprint now includes provenance, and records with
+  attachments have new labels (QA data only).
+- Historical records with ambiguous provenance need renewed dispatcher
+  confirmation.
+- HTML-only mail: production `get_email_body` strips tags and does not
+  unescape entities (`&nbsp;` stays literal). That is unchanged and outside
+  this scope.
+
+**Still open (unchanged):**
+- EI-1A-WEB-01 (Web confirmation UI; not started, per instruction);
 - the PostgreSQL 17 wrapper;
 - the later-email P3 and the 409 UX P3;
 - the separate items carried from PR #30.
