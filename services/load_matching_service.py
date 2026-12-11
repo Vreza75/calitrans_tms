@@ -241,7 +241,9 @@ def customer_identity_key(value: Any) -> str:
 # Customer candidates that come from an explicit customer label in the email
 # body or a document. Signature, sender-identity and sender-domain values are
 # weak evidence: anyone can write them, so they never verify identity.
-_VERIFIED_CUSTOMER_METHODS = frozenset({"customer_label", "document_label"})
+VERIFIED_CUSTOMER_METHODS = frozenset({"customer_label", "document_label"})
+# Candidate sources ingestion-time raw customer evidence covers.
+_EMAIL_TEXT_SOURCES = frozenset({"email_subject", "email_body"})
 
 
 @dataclass(frozen=True)
@@ -288,6 +290,8 @@ def customer_evidence(
     claims: dict[tuple, dict] = {}
     verified_names: dict[str, str] = {}
     verified_raw: list[tuple[str, str]] = []
+    other_source_labels: list[tuple[str, str]] = []  # verified labels not from the email text
+    email_label_present = False
     for c in pool:
         if not (isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")):
             continue
@@ -295,12 +299,16 @@ def customer_evidence(
         if not value:
             continue
         source, method = safe_str(c.get("source")), safe_str(c.get("method"))
-        verified = source != "quoted_history" and method in _VERIFIED_CUSTOMER_METHODS
+        verified = source != "quoted_history" and method in VERIFIED_CUSTOMER_METHODS
         if verified:
             verified_names.setdefault(value, safe_str(c["value"]).strip())
             label = (safe_str(c.get("raw_value") or c["value"]).strip(), safe_str(c["value"]).strip())
             if label not in verified_raw:
                 verified_raw.append(label)
+            if source not in _EMAIL_TEXT_SOURCES and label not in other_source_labels:
+                other_source_labels.append(label)
+            if source in _EMAIL_TEXT_SOURCES:
+                email_label_present = True
         claims.setdefault((value, source, method), {
             "value": value, "source": source, "method": method, "verified": verified,
         })
@@ -315,17 +323,27 @@ def customer_evidence(
         (safe_str(c.get("raw_value") or c.get("value")).strip(), safe_str(c.get("value")).strip())
         for c in (parsed.get("_customer_raw_evidence") or [])
         if isinstance(c, dict) and c.get("valid") and c.get("source") != "quoted_history"
-        and c.get("method") in _VERIFIED_CUSTOMER_METHODS and safe_str(c.get("value")).strip()
+        and c.get("method") in VERIFIED_CUSTOMER_METHODS and safe_str(c.get("value")).strip()
     ] if isinstance(parsed.get("_customer_raw_evidence"), list) else []
     if raw_evidence and verified_names:
         # The ingestion-time raw spellings replace the spellings recovered
-        # from the normalized text, which may have lost characters.
-        verified_raw = list(dict.fromkeys(raw_evidence))
+        # from the normalized email text, which may have lost characters.
+        # They cover the email subject and latest body only, so labels from
+        # any other source (e.g. a document) are kept beside them: a
+        # document naming a different customer still conflicts.
+        verified_raw = list(dict.fromkeys([*raw_evidence, *other_source_labels]))
     labels = tuple(verified_raw)
     raw_names = tuple(dict.fromkeys(raw for raw, _ in labels))
 
     if len(verified_names) > 1:
         return CustomerEvidence("conflicting", "", ordered, "", raw_names, labels)
+    if verified_names and email_label_present and parsed.get("_customer_raw_evidence_unavailable"):
+        # The email's raw label spellings could not be kept, and the body
+        # holds characters normalization changes: its labels are not
+        # trustworthy identity evidence. Weak - a dispatcher confirmation is
+        # required; they never authorize on their own.
+        value = next(iter(verified_names))
+        return CustomerEvidence("weak", value, ordered)
     if verified_names:
         value, name = next(iter(verified_names.items()))
         return CustomerEvidence("verified", value, ordered, name, raw_names, labels)
@@ -338,6 +356,18 @@ def customer_evidence(
     if parsed_customer:
         return CustomerEvidence("weak", parsed_customer, ordered)
     return CustomerEvidence("none", "", ordered)
+
+
+# Characters normalization changes (U+00A0 and other non-ASCII whitespace;
+# en/em dash): when one is present, normalized labels may name a different
+# customer-master record than the email did.
+_NORMALIZATION_SENSITIVE = re.compile(r"[^\S \t\n\r\f\v]|[\u2013\u2014]")
+
+
+def raw_evidence_required(raw_body: str | None) -> bool:
+    """Whether customer labels in this body can be trusted only from their
+    raw spellings (see _NORMALIZATION_SENSITIVE)."""
+    return bool(_NORMALIZATION_SENSITIVE.search(raw_body or ""))
 
 
 def raw_customer_label_evidence(subject: str, raw_body: str) -> list[dict] | None:

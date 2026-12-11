@@ -2741,6 +2741,23 @@ def classification_confidence(
     return max(match_confidence, 50)
 
 
+def _email_customer_identity_status(parsed: dict, subject: str, raw_body: str) -> str:
+    """The PostgreSQL label identity of an email's explicit customer labels
+    (application.work_items.email_matching.resolve_label_identity, the
+    command guard's own rule): "none", "resolved", "unmastered",
+    "conflicting", "ambiguous" or "unavailable". A lookup failure is
+    "unavailable", never a clean result."""
+    try:
+        from application.work_items.email_matching import resolve_label_identity
+        from services.load_matching_service import email_customer_evidence
+
+        evidence = email_customer_evidence(dict(parsed), subject, raw_body)
+        with transaction() as conn:
+            return resolve_label_identity(conn, evidence).status
+    except Exception:
+        return "unavailable"
+
+
 def build_operations_email_classification(
     subject: str,
     body: str,
@@ -4413,7 +4430,31 @@ def _prepare_operations_email_record(message: dict, *, pre_saved_attachments: li
         if raw_customer is not None and not segmentation_collapsed:
             parsed["_customer_raw_evidence"] = raw_customer
     except Exception as exc:
+        raw_customer = None
         processing_errors.append(f"raw customer evidence failed: {exc}")
+    if "_customer_raw_evidence" not in parsed:
+        from services.load_matching_service import raw_evidence_required
+
+        if raw_evidence_required(raw_body):
+            # Without the raw spellings, normalized labels must not decide
+            # customer identity (see customer_evidence).
+            parsed["_customer_raw_evidence_unavailable"] = True
+    # An actionable existing-load match needs one customer identity. The
+    # classifier scopes by the Python key, which merges labels PostgreSQL
+    # keeps distinct (e.g. U+00A0); resolve the explicit labels the way the
+    # command guard does and route conflicts, ambiguity or a lookup outage
+    # to review with no matched load (so no load action is offered).
+    if triage.get("matched_load_id") is not None or classification.get("matched_load_id") is not None:
+        identity_status = _email_customer_identity_status(parsed, subject, raw_body)
+        if identity_status in {"conflicting", "ambiguous", "unavailable"}:
+            note = f"Customer labels need review ({identity_status}); no load is matched."
+            triage["matched_load_id"] = None
+            classification["matched_load_id"] = None
+            triage["work_queue"] = "Review"
+            triage["llm_review_required"] = True
+            triage["triage_reason"] = _append_note(triage.get("triage_reason", ""), note)
+            triage["action_required"] = _append_note(triage.get("action_required", ""), note)
+            parsed["_customer_identity_review"] = identity_status
     if processing_errors:
         parsed["_email_sync_errors"] = processing_errors
 

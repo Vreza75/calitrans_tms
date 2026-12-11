@@ -160,16 +160,33 @@ def latest_message_raw_text(body: str | None) -> str | None:
     if not latest or len(raw_lines) != len(normalized_lines):
         return None
     target = [line.strip() for line in latest.splitlines()]
-    for start in range(len(normalized_lines) - len(target) + 1):
-        if [line.strip() for line in normalized_lines[start:start + len(target)]] == target:
-            return "\n".join(raw_lines[start:start + len(target)])
+    for start, first in enumerate(normalized_lines):
+        if first.strip() != target[0]:
+            continue
+        # The latest message is a contiguous run of the body's lines, except
+        # that the extractor drops security-banner lines inside it; skip
+        # those (and only those) so an inline banner cannot defeat alignment.
+        picked, position = [], 0
+        for index in range(start, len(normalized_lines)):
+            if position == len(target):
+                break
+            if normalized_lines[index].strip() == target[position]:
+                picked.append(raw_lines[index])
+                position += 1
+            elif not _SECURITY_BANNER.match(normalized_lines[index]):
+                break
+        if position == len(target):
+            return "\n".join(picked)
     return None
+
+
+_SECURITY_BANNER = re.compile(r"^\s*CAUTION:\s+This email originated from outside", re.I)
 
 
 def _drop_security_banners(text: str) -> str:
     lines = []
     for line in str(text or "").splitlines():
-        if re.match(r"^\s*CAUTION:\s+This email originated from outside", line, re.I):
+        if _SECURITY_BANNER.match(line):
             continue
         lines.append(line)
     return "\n".join(lines).strip()

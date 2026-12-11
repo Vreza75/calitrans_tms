@@ -27,6 +27,7 @@ from application.auth.permissions import ROLE_PERMISSIONS, Permission
 from application.exceptions import ConflictError, NotFoundError
 from repositories import customer_confirmation_repo
 from services.load_matching_service import (
+    VERIFIED_CUSTOMER_METHODS,
     CustomerEvidence,
     customer_identity_key,
     email_customer_evidence,
@@ -167,18 +168,26 @@ def require_load_ownership(conn, authority: CustomerAuthority, load_id: int) -> 
     record). A label with no master record is compared by the PostgreSQL
     identity key. Ambiguous or unresolved ownership is rejected.
     """
-    status, owner_id, stored = customer_confirmation_repo.load_customer_ownership(conn, load_id)
-    expected = authority.customer_id
-    if expected is None:
-        label_status, expected = customer_confirmation_repo.resolve_customer_id(conn, authority.customer)
-        if label_status == "ambiguous":
-            raise ConflictError(review_reason("customer_ambiguous"))
-        if label_status == "unresolved":
-            if status != "resolved" and stored.strip() and customer_confirmation_repo.same_customer_identity(
-                conn, authority.customer, stored,
-            ):
-                return
-            raise ConflictError(review_reason("customer_mismatch"))
+    try:
+        status, owner_id, stored = customer_confirmation_repo.load_customer_ownership(conn, load_id)
+        expected = authority.customer_id
+        label_status = "resolved"
+        if expected is None:
+            label_status, expected = customer_confirmation_repo.resolve_customer_id(conn, authority.customer)
+        same_unmastered = (
+            label_status == "unresolved" and status != "resolved" and bool(stored.strip())
+            and customer_confirmation_repo.same_customer_identity(conn, authority.customer, stored)
+        )
+    except Exception:
+        # An ownership lookup that fails is an outage, never "not the owner"
+        # or a generic command failure (fail closed, like every other lookup).
+        raise ConflictError(review_reason("lookup_unavailable"))
+    if label_status == "ambiguous":
+        raise ConflictError(review_reason("customer_ambiguous"))
+    if label_status == "unresolved":
+        if same_unmastered:
+            return
+        raise ConflictError(review_reason("customer_mismatch"))
     if status == "ambiguous":
         raise ConflictError(review_reason("load_customer_ambiguous"))
     if status == "unresolved":
@@ -231,6 +240,53 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
     return CustomerAuthority(record["company_name"], "server_confirmation", evidence, int(record["id"]))
 
 
+def _supplied_customer_labels(supplied: dict[str, Any]) -> list[tuple[str, str]]:
+    """Every customer the caller's fields claim, as (raw, normalized) pairs:
+    the approved Customer value and each verified Customer candidate the
+    fields carry (a document's own labels, with the raw spelling the
+    extractor kept before normalizing)."""
+    labels: list[tuple[str, str]] = []
+    approved = safe_str(supplied.get("Customer")).strip()
+    if approved:
+        labels.append((approved, approved))
+    candidates = supplied.get("_field_candidates")
+    for c in candidates if isinstance(candidates, list) else []:
+        if not (isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")):
+            continue
+        if c.get("source") == "quoted_history" or c.get("method") not in VERIFIED_CUSTOMER_METHODS:
+            continue
+        value = safe_str(c.get("value")).strip()
+        if value:
+            labels.append((safe_str(c.get("raw_value") or value).strip(), value))
+    return list(dict.fromkeys(labels))
+
+
+def require_supplied_customers_match(conn, authority: CustomerAuthority, supplied: dict[str, Any]) -> None:
+    """Customer claims in the caller's fields (e.g. a document's) must name
+    exactly the authorizing customer. They are resolved raw-first in
+    PostgreSQL like email labels, so a document naming
+    "Harbor<NBSP>Logistics" cannot pass as "Harbor Logistics" just because
+    its normalized value reads that way. Supplied claims can only refuse,
+    never authorize."""
+    labels = _supplied_customer_labels(supplied)
+    if not labels:
+        return
+    try:
+        claimed = _resolve_labels(conn, labels)
+    except Exception:
+        raise ConflictError(review_reason("lookup_unavailable"))
+    if claimed.status == "conflicting":
+        raise ConflictError(review_reason("conflicting_customer"))
+    if claimed.status == "ambiguous":
+        raise ConflictError(review_reason("customer_ambiguous"))
+    if claimed.status == "resolved" and authority.customer_id is not None:
+        matches = claimed.customer_id == authority.customer_id
+    else:
+        matches = authority_matches(conn, authority, claimed.name)
+    if not matches:
+        raise ConflictError(review_reason("customer_mismatch"))
+
+
 def require_email_load_match(
     conn,
     work_item_id: int,
@@ -271,9 +327,7 @@ def require_email_load_match(
         raise ConflictError(review_reason(result.outcome))
     if authorizing is None:
         raise ConflictError(review_reason(basis))
-    approved_customer = safe_str(supplied.get("Customer"))
-    if approved_customer.strip() and not authority_matches(conn, authority, approved_customer):
-        raise ConflictError(review_reason("customer_mismatch"))
+    require_supplied_customers_match(conn, authority, supplied)
 
     if load_id is not None:
         # Customer ownership of the target load is decided by customer-master
