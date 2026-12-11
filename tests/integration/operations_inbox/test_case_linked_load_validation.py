@@ -11,8 +11,10 @@ owner history and events. Only an explicitly missing value
 Every assertion compares complete persisted snapshots (every column of every
 table the command touches) before and after.
 """
+import datetime
 import os
 from decimal import Decimal
+from fractions import Fraction
 from uuid import uuid4
 
 import numpy as np
@@ -158,6 +160,79 @@ def test_invalid_supplied_load_id_is_rejected_with_zero_writes(env, linked_load_
     assert _case(engine, case_id) == ("In Review", "Dispatch", "Normal", TARGET, "original next action")
 
 
+# Temporal and other unsupported scalars, built from the fixture's real
+# ordinary load id: a wrongful conversion would relink the case to that
+# existing load, so the zero-write snapshot catches it. NumPy registers
+# timedelta64 as a signed integer (numbers.Integral), so int() of a
+# nanosecond/month/generic timedelta64 is the bare number.
+UNSUPPORTED_FROM_LOAD = {
+    **{f"timedelta64-{unit}": (lambda n, u=unit: np.timedelta64(n, u))
+       for unit in ("ns", "us", "ms", "s", "m", "h", "D", "W", "M", "Y")},
+    "timedelta64-generic": lambda n: np.timedelta64(n),
+    "timedelta64-negative-ns": lambda n: np.timedelta64(-n, "ns"),
+    "datetime64-ns": lambda n: np.datetime64(n, "ns"),
+    "datetime64-s": lambda n: np.datetime64(n, "s"),
+    "datetime64-D": lambda n: np.datetime64(n, "D"),
+    "pandas-timedelta": lambda n: pd.Timedelta(n),
+    "pandas-timestamp": lambda n: pd.Timestamp(n),
+    "python-timedelta": lambda n: datetime.timedelta(microseconds=n),
+    "decimal": lambda n: Decimal(n),
+    "fraction": lambda n: Fraction(n, 1),
+    "complex": lambda n: complex(n, 0),
+    "bytes": lambda n: str(n).encode(),
+    "numpy-bool": lambda n: np.bool_(bool(n)),
+    "numpy-array": lambda n: np.array([n]),
+    "numpy-0d-array": lambda n: np.array(n),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(UNSUPPORTED_FROM_LOAD))
+def test_temporal_and_unsupported_scalars_never_relink_an_existing_load(env, kind):
+    from services.operations_case_service import InvalidIdentifierError
+
+    engine, case_id, intake_id, tables, ordinary = env
+    value = UNSUPPORTED_FROM_LOAD[kind](ordinary)
+    before = _snapshot(engine, tables)
+    with pytest.raises(InvalidIdentifierError):
+        _update(case_id, linked_load_id=value)
+    # No relink, unlink, case note, owner history, events or intake change.
+    assert _snapshot(engine, tables) == before
+    assert _case(engine, case_id) == ("In Review", "Dispatch", "Normal", TARGET, "original next action")
+    assert _intake_load(engine, intake_id) == TARGET
+
+
+INTEGER_CONTROLS = {
+    "python-int": int,
+    "numpy-int16": np.int16,
+    "numpy-int32": np.int32,
+    "numpy-int64": np.int64,
+    "numpy-uint32": np.uint32,
+    "numpy-uint64": np.uint64,
+    "integer-text": str,
+}
+
+
+@pytest.mark.parametrize("kind", sorted(INTEGER_CONTROLS))
+def test_python_and_numpy_integer_controls_link_exactly(env, kind):
+    engine, case_id, intake_id, tables, ordinary = env
+    _update(case_id, linked_load_id=INTEGER_CONTROLS[kind](ordinary))
+    assert _case(engine, case_id) == ("Closed", "Billing", "High", ordinary, "changed next action")
+    assert _intake_load(engine, intake_id) == ordinary
+
+
+@pytest.mark.parametrize("value, expected", [
+    pytest.param(np.int64(BIGINT_MAX), BIGINT_MAX, id="numpy-int64-max"),
+    pytest.param(np.int64(BIGINT_MIN), BIGINT_MIN, id="numpy-int64-min"),
+    pytest.param(BIGINT_MAX, BIGINT_MAX, id="python-int-max"),
+    pytest.param(str(BIGINT_MIN), BIGINT_MIN, id="text-min"),
+])
+def test_exact_bigint_boundaries(env, value, expected):
+    engine, case_id, intake_id, tables, _ = env
+    _update(case_id, linked_load_id=value)
+    assert _case(engine, case_id)[3] == expected
+    assert _intake_load(engine, intake_id) == expected
+
+
 @pytest.mark.parametrize("linked_load_id, expected", [
     pytest.param(str(NEIGHBOUR), NEIGHBOUR, id="adjacent-bigint-text"),
     pytest.param(NEIGHBOUR, NEIGHBOUR, id="adjacent-bigint-int"),
@@ -213,6 +288,8 @@ OMITTED = object()
     pytest.param(np.datetime64("NaT"), id="numpy-datetime64-nat"),
     pytest.param(np.datetime64("NaT", "ns"), id="numpy-datetime64-ns-nat"),
     pytest.param(np.timedelta64("NaT"), id="numpy-timedelta64-nat"),
+    pytest.param(np.timedelta64("NaT", "ns"), id="numpy-timedelta64-ns-nat"),
+    pytest.param(np.datetime64("NaT", "D"), id="numpy-datetime64-day-nat"),
     pytest.param(pd.NaT, id="pandas-nat"),
     pytest.param(Decimal("NaN"), id="decimal-nan"),
 ])
