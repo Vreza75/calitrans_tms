@@ -7,6 +7,7 @@ from datetime import date
 from typing import Any
 
 import pandas as pd
+from pandas.api.types import is_scalar
 from sqlalchemy import text as sa_text
 from sqlalchemy.engine import Connection
 
@@ -957,8 +958,12 @@ _JS_SAFE_FLOAT_INTEGER = 2**53 - 1
 def _supplied_bigint_id(value, *, field: str) -> int | None:
     """Classify an identifier supplied to a business command.
 
-    - explicitly missing (None, NaN/NA/NaT, blank text) -> None: the
-      caller's intentional "no value" (for linked_load_id, an unlink);
+    - explicitly missing -> None: the caller's intentional "no value" (for
+      linked_load_id, an unlink). Missing is a *scalar* that pandas treats
+      as missing - None, pd.NA, pd.NaT, any NumPy/Python float NaN
+      (float16/32/64/longdouble), NumPy datetime64/timedelta64 NaT,
+      Decimal("NaN") - the same scalars int_or_none reads as missing - or
+      blank text;
     - a valid BIGINT (int, NumPy int, integer text, or an integral float
       small enough to be exact) -> that exact int;
     - anything else (malformed, oversized, out of range, bool, a float that
@@ -967,7 +972,9 @@ def _supplied_bigint_id(value, *, field: str) -> int | None:
     int_or_none stays non-throwing for legacy readers. A command must not use
     it here: it reads an invalid value as None, and None is an instruction
     (unlink), so "9223372036854775808" silently unlinked the case."""
-    if value is None or value is pd.NA or value is pd.NaT:
+    # Scalars only: pd.isna on a list/array returns an array, whose truth
+    # value is ambiguous; array-likes fall through to rejection below.
+    if is_scalar(value) and pd.isna(value):
         return None
     if isinstance(value, bool):
         raise InvalidIdentifierError(f"{field} must be an integer identifier, not a boolean")

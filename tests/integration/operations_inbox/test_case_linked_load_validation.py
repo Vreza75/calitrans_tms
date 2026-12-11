@@ -12,6 +12,7 @@ Every assertion compares complete persisted snapshots (every column of every
 table the command touches) before and after.
 """
 import os
+from decimal import Decimal
 from uuid import uuid4
 
 import numpy as np
@@ -122,6 +123,26 @@ INVALID = [
     pytest.param(float("inf"), id="infinite-float"),
     pytest.param(float(NEIGHBOUR), id="lossy-float-above-2^53"),
     pytest.param([NEIGHBOUR], id="list"),
+    # Negative scalar/array controls next to the missing-value set: text that
+    # spells a missing value, non-missing NumPy/pandas scalars, array-likes
+    # (never truth-tested), and float32 (rejected even when integral).
+    pytest.param("nan", id="text-nan"),
+    pytest.param("NaT", id="text-NaT"),
+    pytest.param("None", id="text-None"),
+    pytest.param(np.float32("inf"), id="numpy-float32-inf"),
+    pytest.param(np.float64("-inf"), id="numpy-float64-neg-inf"),
+    pytest.param(np.float64(7.5), id="numpy-float64-fractional"),
+    pytest.param(np.float32(12.0), id="numpy-float32-integral"),
+    pytest.param(np.bool_(True), id="numpy-bool"),
+    pytest.param(np.uint64(2**64 - 1), id="numpy-uint64-oversized"),
+    pytest.param(np.datetime64("2026-01-01"), id="numpy-datetime64-value"),
+    pytest.param(pd.Timestamp("2026-01-01"), id="pandas-timestamp-value"),
+    pytest.param(Decimal("7"), id="decimal-value"),
+    pytest.param(np.array([np.nan]), id="numpy-array-of-nan"),
+    pytest.param(np.array(np.nan), id="numpy-0d-array-nan"),
+    pytest.param([np.nan], id="list-of-nan"),
+    pytest.param((None,), id="tuple-of-none"),
+    pytest.param(pd.Series([np.nan]), id="pandas-series-of-nan"),
 ]
 
 
@@ -143,15 +164,19 @@ def test_invalid_supplied_load_id_is_rejected_with_zero_writes(env, linked_load_
     pytest.param(np.int64(NEIGHBOUR), NEIGHBOUR, id="adjacent-bigint-numpy"),
     pytest.param(str(BIGINT_MAX), BIGINT_MAX, id="bigint-max-text"),
     pytest.param(BIGINT_MIN, BIGINT_MIN, id="bigint-min-int"),
+    pytest.param(np.uint64(BIGINT_MAX), BIGINT_MAX, id="bigint-max-numpy-uint64"),
     pytest.param(ORDINARY, ORDINARY, id="ordinary-int"),
     pytest.param("padded-text", ORDINARY, id="ordinary-padded-text"),
     pytest.param("exact-float", ORDINARY, id="ordinary-exact-float"),
+    pytest.param("numpy-int64", ORDINARY, id="ordinary-numpy-int64"),
+    pytest.param("numpy-float64", ORDINARY, id="ordinary-numpy-exact-float64"),
 ])
 def test_valid_load_id_links_exactly_and_atomically(env, linked_load_id, expected):
     engine, case_id, intake_id, tables, ordinary = env
     if expected == ORDINARY:
         linked_load_id = {ORDINARY: ordinary, "padded-text": f"  00{ordinary} ",
-                          "exact-float": float(ordinary)}[linked_load_id]
+                          "exact-float": float(ordinary), "numpy-int64": np.int64(ordinary),
+                          "numpy-float64": np.float64(ordinary)}[linked_load_id]
         expected = ordinary
     before = _snapshot(engine, tables)
     _update(case_id, linked_load_id=linked_load_id)
@@ -179,13 +204,32 @@ OMITTED = object()
     pytest.param("   ", id="whitespace-text"),
     pytest.param(float("nan"), id="nan"),
     pytest.param(pd.NA, id="pandas-na"),
+    # Every scalar pandas treats as missing - the set int_or_none and the
+    # previous HEAD unlinked on.
+    pytest.param(np.float16("nan"), id="numpy-float16-nan"),
+    pytest.param(np.float32("nan"), id="numpy-float32-nan"),
+    pytest.param(np.float64("nan"), id="numpy-float64-nan"),
+    pytest.param(np.longdouble("nan"), id="numpy-longdouble-nan"),
+    pytest.param(np.datetime64("NaT"), id="numpy-datetime64-nat"),
+    pytest.param(np.datetime64("NaT", "ns"), id="numpy-datetime64-ns-nat"),
+    pytest.param(np.timedelta64("NaT"), id="numpy-timedelta64-nat"),
+    pytest.param(pd.NaT, id="pandas-nat"),
+    pytest.param(Decimal("NaN"), id="decimal-nan"),
 ])
 def test_explicitly_missing_load_id_keeps_the_intentional_unlink(env, missing):
     engine, case_id, intake_id, tables, _ = env
+    before = _snapshot(engine, tables)
     if missing is OMITTED:
         _update(case_id)
     else:
         _update(case_id, linked_load_id=missing)
+    after = _snapshot(engine, tables)
+
+    # Complete snapshot: only the case and its note/history/events change;
+    # the intake row, loads and communications are byte-identical.
+    changed = {t for t in tables if before[t] != after[t]}
+    assert changed == {"operations_cases", "operations_case_notes", "operations_case_owner_history",
+                       "operations_case_events"}
 
     assert _case(engine, case_id) == ("Closed", "Billing", "High", None, "changed next action")
     # Unchanged pre-existing behavior: the intake keeps its match (coalesce).
