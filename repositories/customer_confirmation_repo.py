@@ -72,8 +72,13 @@ def resolve_customer_id(conn, name: str | None) -> tuple[str, int | None]:
 def load_customer_ownership(conn, load_id: int) -> tuple[str, int | None, str]:
     """(status, customer-master ID, stored name) for a load's customer.
     Loads store only a customer name, so ownership is resolved uniquely
-    against the customer master; the load row is share-locked."""
-    stored = conn.execute(text("select customer from loads where id = :id for share"),
+    against the customer master.
+
+    Only mutation guards call this, so the load row is locked FOR NO KEY
+    UPDATE - the lock the following UPDATE needs. A FOR SHARE lock here let
+    two concurrent commands on one load both hold it and then deadlock when
+    each upgraded to write; now the second waits for the first to commit."""
+    stored = conn.execute(text("select customer from loads where id = :id for no key update"),
                           {"id": int(load_id)}).scalar_one_or_none()
     status, customer_id = resolve_customer_id(conn, stored)
     return status, customer_id, stored or ""
