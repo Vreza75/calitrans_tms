@@ -219,7 +219,7 @@ def test_dispatcher_role_can_create_load(configured_client: TestClient, monkeypa
         headers={"Authorization": f"Bearer {DISPATCHER_TOKEN}"},
     )
     assert r.status_code == 200
-    assert r.json()["load_id"] == 42
+    assert r.json()["load_id"] == "42"  # BIGINT ids are decimal strings in JSON
 
 
 def test_dispatcher_role_can_update_load(configured_client: TestClient, monkeypatch) -> None:
@@ -240,7 +240,7 @@ def test_dispatcher_role_can_update_load(configured_client: TestClient, monkeypa
         headers={"Authorization": f"Bearer {DISPATCHER_TOKEN}"},
     )
     assert r.status_code == 200
-    assert r.json()["load_id"] == 7
+    assert r.json()["load_id"] == "7"
 
 
 def test_dispatcher_role_can_link_load(configured_client: TestClient, monkeypatch) -> None:

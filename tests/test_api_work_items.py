@@ -150,7 +150,7 @@ def test_get_work_item_detail_returns_200_for_existing_item(client: TestClient, 
 
     assert r.status_code == 200
     body = r.json()
-    assert body["id"] == 1
+    assert body["id"] == "1"  # BIGINT ids are decimal strings in JSON
     assert body["allowed_actions"] == ["create_load", "close_work_item"]
 
 
@@ -326,7 +326,7 @@ def test_update_load_route_exists_and_calls_shared_command(client: TestClient, m
     )
 
     assert r.status_code == 200
-    assert r.json()["load_id"] == 42
+    assert r.json()["load_id"] == "42"
     assert r.json()["updated_fields"] == ["Delivery Need Date"]
 
 

@@ -54,8 +54,20 @@ describe("openAttachment", () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
 
-    await expect(openAttachment("ref-1", 42)).rejects.toBeInstanceOf(PopupBlockedError);
+    await expect(openAttachment("ref-1", "42")).rejects.toBeInstanceOf(PopupBlockedError);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("binds the exact BIGINT work_item_id string, never a rounded number", async () => {
+    vi.spyOn(window, "open").mockReturnValue(fakeTab() as unknown as Window);
+    const fetchSpy = vi.fn().mockResolvedValue(fakeResponse({ contentType: "application/pdf" }));
+    vi.stubGlobal("fetch", fetchSpy);
+
+    await openAttachment("ref-1", "9007199254740995");
+
+    expect(fetchSpy.mock.calls[0][0]).toBe(
+      "http://localhost:8000/api/v1/attachments/ref-1/content?work_item_id=9007199254740995",
+    );
   });
 
   it("sends the bearer token, the absolute cross-origin URL, and the work_item_id binding on success", async () => {
@@ -64,7 +76,7 @@ describe("openAttachment", () => {
     const fetchSpy = vi.fn().mockResolvedValue(fakeResponse({ contentType: "application/pdf" }));
     vi.stubGlobal("fetch", fetchSpy);
 
-    await openAttachment("ref/with space", 42);
+    await openAttachment("ref/with space", "42");
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const [url, requestInit] = fetchSpy.mock.calls[0];
@@ -80,7 +92,7 @@ describe("openAttachment", () => {
     const networkError = new TypeError("Failed to fetch");
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(networkError));
 
-    await expect(openAttachment("ref-1", 42)).rejects.toBe(networkError);
+    await expect(openAttachment("ref-1", "42")).rejects.toBe(networkError);
     expect(tab.close).toHaveBeenCalledTimes(1);
     expect(URL.revokeObjectURL).not.toHaveBeenCalled(); // no blob was ever created
   });
@@ -93,7 +105,7 @@ describe("openAttachment", () => {
       vi.fn().mockResolvedValue(fakeResponse({ ok: false, status: 404, json: async () => ({ error: { message: "not found" } }) })),
     );
 
-    await expect(openAttachment("ref-1", 42)).rejects.toMatchObject({ status: 404 });
+    await expect(openAttachment("ref-1", "42")).rejects.toMatchObject({ status: 404 });
     expect(tab.close).toHaveBeenCalledTimes(1);
   });
 
@@ -108,7 +120,7 @@ describe("openAttachment", () => {
       ),
     );
 
-    await expect(openAttachment("ref-1", 42)).rejects.toBe(bodyError);
+    await expect(openAttachment("ref-1", "42")).rejects.toBe(bodyError);
     expect(tab.close).toHaveBeenCalledTimes(1);
     expect(URL.revokeObjectURL).not.toHaveBeenCalled(); // blob never got created, nothing to revoke
   });
@@ -123,7 +135,7 @@ describe("openAttachment", () => {
     vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(fakeResponse({ contentType: "application/pdf" })));
 
-    await expect(openAttachment("ref-1", 42)).rejects.toThrow("tab was closed by the user");
+    await expect(openAttachment("ref-1", "42")).rejects.toThrow("tab was closed by the user");
     expect(tab.close).toHaveBeenCalledTimes(1);
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
   });
@@ -134,7 +146,7 @@ describe("openAttachment", () => {
     vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(fakeResponse({ contentType: "application/pdf" })));
 
-    await openAttachment("ref-1", 42);
+    await openAttachment("ref-1", "42");
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
 
     vi.advanceTimersByTime(30_000);
@@ -152,7 +164,7 @@ describe("openAttachment", () => {
         vi.stubGlobal("fetch", vi.fn().mockResolvedValue(fakeResponse({ contentType: hostileType, blob: async () => rawBlob })));
         const createObjectURL = URL.createObjectURL as unknown as ReturnType<typeof vi.fn>;
 
-        await openAttachment("ref-1", 42);
+        await openAttachment("ref-1", "42");
 
         const blobPassed = createObjectURL.mock.calls[0][0] as Blob;
         expect(blobPassed.type).toBe("application/octet-stream");
@@ -168,7 +180,7 @@ describe("openAttachment", () => {
         vi.stubGlobal("fetch", vi.fn().mockResolvedValue(fakeResponse({ contentType: safeType, blob: async () => rawBlob })));
         const createObjectURL = URL.createObjectURL as unknown as ReturnType<typeof vi.fn>;
 
-        await openAttachment("ref-1", 42);
+        await openAttachment("ref-1", "42");
 
         const blobPassed = createObjectURL.mock.calls[0][0] as Blob;
         expect(blobPassed).toBe(rawBlob); // same-type fast path: passed through, not rebuilt
@@ -185,7 +197,7 @@ describe("openAttachment", () => {
       );
       const createObjectURL = URL.createObjectURL as unknown as ReturnType<typeof vi.fn>;
 
-      await openAttachment("ref-1", 42);
+      await openAttachment("ref-1", "42");
 
       const blobPassed = createObjectURL.mock.calls[0][0] as Blob;
       expect(blobPassed.type).toBe("application/octet-stream");

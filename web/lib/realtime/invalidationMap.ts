@@ -6,6 +6,7 @@
 // that event_type.
 import type { QueryClient } from "@tanstack/react-query";
 
+import { parseEntityId } from "@/lib/api/identifiers";
 import { inboxKeys, loadKeys } from "@/lib/api/queryKeys";
 import type { RealtimeDomainEvent } from "@/lib/realtime/types";
 
@@ -24,7 +25,11 @@ export function invalidateForEvent(queryClient: QueryClient, eventType: string, 
 
   if (INBOX_EVENT_TYPES.has(eventType)) {
     queryClient.invalidateQueries({ queryKey: inboxKeys.lists() });
-    queryClient.invalidateQueries({ queryKey: inboxKeys.detail(event.aggregate_id) });
+    // The canonical id is the cache identity the Inbox page uses (?id= goes
+    // through parseEntityId too), so both name the same detail entry.
+    queryClient.invalidateQueries({
+      queryKey: inboxKeys.detail(parseEntityId(event.aggregate_id) ?? event.aggregate_id),
+    });
     queryClient.invalidateQueries({ queryKey: [...inboxKeys.all, "counts"] });
     return;
   }

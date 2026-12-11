@@ -13,6 +13,7 @@ import {
 } from "@/lib/api/useInbox";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { ApiError, openAttachment } from "@/lib/api/client";
+import { type EntityId, parseEntityId } from "@/lib/api/identifiers";
 
 const WORK_ITEM_MANAGE = "work_item:manage";
 
@@ -29,7 +30,7 @@ function actionErrorMessage(error: unknown): string {
   return "Unable to complete this action.";
 }
 
-export function WorkItemDetail({ workItemId }: { workItemId: number }) {
+export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
   const { hasPermission } = useAuth();
   const canManage = hasPermission(WORK_ITEM_MANAGE);
 
@@ -52,6 +53,10 @@ export function WorkItemDetail({ workItemId }: { workItemId: number }) {
   if (isError || !detail) return <p role="alert" className="field-error">This work item is no longer available.</p>;
 
   const pending = createLoad.isPending || updateLoad.isPending || linkLoad.isPending || closeItem.isPending;
+  // Load ids stay exact decimal strings end to end (no Number()): the typed
+  // value if any, otherwise the server's matched_load_id string.
+  const updateTarget = parseEntityId(updateLoadId || detail.matched_load_id);
+  const linkTarget = parseEntityId(linkLoadId);
   const anyActionError = createLoad.error ?? updateLoad.error ?? linkLoad.error ?? closeItem.error ?? attachmentError;
 
   async function handleOpenAttachment(attachmentRef: string) {
@@ -167,9 +172,11 @@ export function WorkItemDetail({ workItemId }: { workItemId: number }) {
           {detail.allowed_actions.includes("update_existing_load") && (
             <span className="inbox-actions__group">
               <input
-                type="number"
+                type="text"
+                inputMode="numeric"
+                aria-label="Load ID to update"
                 placeholder="Load ID"
-                value={updateLoadId || String(detail.matched_load_id ?? "")}
+                value={updateLoadId || (detail.matched_load_id ?? "")}
                 onChange={(event) => setUpdateLoadId(event.target.value)}
               />
               <label>
@@ -182,10 +189,11 @@ export function WorkItemDetail({ workItemId }: { workItemId: number }) {
               </label>
               <button
                 type="button"
-                disabled={!canManage || pending || !updateLoadId && !detail.matched_load_id}
+                disabled={!canManage || pending || updateTarget === null}
                 onClick={() =>
+                  updateTarget !== null &&
                   updateLoad.mutate({
-                    load_id: Number(updateLoadId || detail.matched_load_id),
+                    load_id: updateTarget,
                     approved_fields: detail.parsed_data,
                     fill_blank_only: fillBlankOnly,
                   })
@@ -199,15 +207,17 @@ export function WorkItemDetail({ workItemId }: { workItemId: number }) {
           {detail.allowed_actions.includes("link_to_load") && (
             <span className="inbox-actions__group">
               <input
-                type="number"
+                type="text"
+                inputMode="numeric"
+                aria-label="Load ID to link"
                 placeholder="Load ID"
                 value={linkLoadId}
                 onChange={(event) => setLinkLoadId(event.target.value)}
               />
               <button
                 type="button"
-                disabled={!canManage || pending || !linkLoadId}
-                onClick={() => linkLoad.mutate({ load_id: Number(linkLoadId) })}
+                disabled={!canManage || pending || linkTarget === null}
+                onClick={() => linkTarget !== null && linkLoad.mutate({ load_id: linkTarget })}
               >
                 Link
               </button>

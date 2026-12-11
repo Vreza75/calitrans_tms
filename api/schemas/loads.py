@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from api.schemas.identifiers import BigIntIdIn, BigIntIdOut
 from api.schemas.pagination import PageOut
 from application.loads.models import (
     LoadCommunication,
@@ -69,19 +70,19 @@ class CreateLoadIn(BaseModel):
 
 class CreateLoadOut(BaseModel):
     ok: bool
-    load_id: int | None
+    load_id: BigIntIdOut | None
     review_status: str = ""
 
 
 class UpdateLoadIn(BaseModel):
-    load_id: int
+    load_id: BigIntIdIn
     approved_fields: dict[str, Any]
     fill_blank_only: bool = True
 
 
 class UpdateLoadOut(BaseModel):
     ok: bool
-    load_id: int | None
+    load_id: BigIntIdOut | None
     updated_fields: list[str] = []
     skipped_fields: list[str] = []
 

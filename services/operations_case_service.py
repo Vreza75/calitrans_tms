@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import math
+import numbers
 import re
 from datetime import date
 from typing import Any
 
+import numpy as np
 import pandas as pd
+from pandas.api.types import is_scalar
 from sqlalchemy import text as sa_text
 from sqlalchemy.engine import Connection
 
@@ -59,6 +63,14 @@ OPERATIONS_SLA_RESOLUTION_HOURS = 48
 _SCHEMA_READY = False
 
 
+_INTEGER_TEXT = re.compile(r"([+-]?)([0-9]+)")
+_BIGINT_MIN, _BIGINT_MAX = -(2**63), 2**63 - 1
+
+
+def _bigint_or_none(number: int) -> int | None:
+    return number if _BIGINT_MIN <= number <= _BIGINT_MAX else None
+
+
 def int_or_none(value: Any) -> int | None:
     if value is None:
         return None
@@ -69,12 +81,30 @@ def int_or_none(value: Any) -> int | None:
     except Exception:
         pass
 
+    # Identifiers are PostgreSQL BIGINT: an exact integer or integer text is
+    # converted exactly - never through float, which rounds above 2**53
+    # (9007199254740995 would become load 9007199254740996). Other inputs
+    # keep the legacy float path ("7.0" -> 7). Anything outside signed
+    # BIGINT, or unparseable, is None - this helper never raises.
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return _bigint_or_none(int(value))
+
     value_text = safe_str(value)
     if not value_text:
         return None
 
+    integer_text = _INTEGER_TEXT.fullmatch(value_text)
+    if integer_text:
+        sign, digits = integer_text.groups()
+        significant = digits.lstrip("0") or "0"
+        # Over 19 significant digits is beyond BIGINT: reject before int(),
+        # which raises ValueError past Python's 4300-digit limit.
+        if len(significant) > 19:
+            return None
+        return _bigint_or_none(int(sign + significant))
+
     try:
-        return int(float(value_text))
+        return _bigint_or_none(int(float(value_text)))
     except Exception:
         return None
 
@@ -918,6 +948,70 @@ def set_operations_case_status(case_id, status: str, next_action: str = "") -> N
     _update_operations_case_sla(case_id)
 
 
+class InvalidIdentifierError(ValueError):
+    """A business command received an identifier that is present but is not
+    an exact PostgreSQL BIGINT."""
+
+
+_JS_SAFE_FLOAT_INTEGER = 2**53 - 1
+
+
+def _supplied_bigint_id(value, *, field: str) -> int | None:
+    """Classify an identifier supplied to a business command.
+
+    - explicitly missing -> None: the caller's intentional "no value" (for
+      linked_load_id, an unlink). Missing is a *scalar* that pandas treats
+      as missing - None, pd.NA, pd.NaT, any NumPy/Python float NaN
+      (float16/32/64/longdouble), NumPy datetime64/timedelta64 NaT,
+      Decimal("NaN") - the same scalars int_or_none reads as missing - or
+      blank text (a non-missing datetime64/timedelta64 is rejected below);
+    - a valid BIGINT (int, NumPy int, integer text, or an integral float
+      small enough to be exact) -> that exact int;
+    - anything else (malformed, oversized, out of range, bool, a float that
+      may already be rounded) -> InvalidIdentifierError.
+
+    int_or_none stays non-throwing for legacy readers. A command must not use
+    it here: it reads an invalid value as None, and None is an instruction
+    (unlink), so "9223372036854775808" silently unlinked the case."""
+    # Scalars only: pd.isna on a list/array returns an array, whose truth
+    # value is ambiguous; array-likes fall through to rejection below.
+    if is_scalar(value) and pd.isna(value):
+        return None
+    # Dates and durations are never identifiers. NumPy registers timedelta64
+    # as a signed integer (numbers.Integral), so this must precede the
+    # integral branch: int(np.timedelta64(7, "ns")) is 7, which would link
+    # load 7. Their NaT is missing and was handled above.
+    if isinstance(value, (np.datetime64, np.timedelta64)):
+        raise InvalidIdentifierError(f"{field} must be an integer identifier, not a date or duration")
+    if isinstance(value, bool):
+        raise InvalidIdentifierError(f"{field} must be an integer identifier, not a boolean")
+    if isinstance(value, numbers.Integral):
+        number = int(value)
+    elif isinstance(value, float):
+        if math.isnan(value):
+            return None
+        if not value.is_integer() or abs(value) > _JS_SAFE_FLOAT_INTEGER:
+            raise InvalidIdentifierError(f"{field} must be an exact integer identifier")
+        number = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        match = _INTEGER_TEXT.fullmatch(text)
+        if not match:
+            raise InvalidIdentifierError(f"{field} must be an integer identifier")
+        sign, digits = match.groups()
+        significant = digits.lstrip("0") or "0"
+        if len(significant) > 19:  # beyond BIGINT; never reaches int()'s digit limit
+            raise InvalidIdentifierError(f"{field} is outside the PostgreSQL BIGINT range")
+        number = int(sign + significant)
+    else:
+        raise InvalidIdentifierError(f"{field} must be an integer identifier")
+    if not _BIGINT_MIN <= number <= _BIGINT_MAX:
+        raise InvalidIdentifierError(f"{field} is outside the PostgreSQL BIGINT range")
+    return number
+
+
 def update_operations_case(
     *,
     case_id,
@@ -943,7 +1037,9 @@ def update_operations_case(
     case_id = _int_or_none(case_id)
     if case_id is None:
         return
-    linked_load_id = _int_or_none(linked_load_id)
+    # Before any write: an invalid supplied load id is an error, never an
+    # unlink. Only an explicitly missing value (None/NaN/blank) unlinks.
+    linked_load_id = _supplied_bigint_id(linked_load_id, field="linked_load_id")
 
     update_sql = sa_text(
         """

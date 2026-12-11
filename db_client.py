@@ -427,6 +427,18 @@ def read_df(sql: str, params: dict[str, Any] | None = None) -> pd.DataFrame:
         return pd.read_sql(text(sql), conn, params=params or {})
 
 
+def read_records(sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Rows as plain dicts holding the driver's exact Python values (int,
+    datetime, None, ...).
+
+    Use instead of read_df() when identifiers must stay exact: pandas
+    promotes a nullable BIGINT column that mixes NULL and values to float64,
+    which rounds integers above 2**53 (9007199254740993 becomes
+    9007199254740992, another record's ID)."""
+    with get_engine(get_secret("DATABASE_URL")).connect() as conn:
+        return [dict(row) for row in conn.execute(text(sql), params or {}).mappings().all()]
+
+
 def execute(sql: str, params: dict[str, Any] | None = None) -> None:
     with get_engine(get_secret("DATABASE_URL")).begin() as conn:
         conn.execute(text(sql), params or {})
