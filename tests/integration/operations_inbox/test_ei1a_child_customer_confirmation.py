@@ -68,7 +68,7 @@ class Booking:
         from services.email_parser import parse_email_text
 
         self.engine = engine
-        self.booking = f"GCR-{uuid4().hex[:6].upper()}"
+        self.booking = f"GCR-{uuid4().hex[:5].upper()}{uuid4().int % 10}"
         self.quantity = quantity
         self.body = f"New booking for {quantity} containers.\n{body_extra}Booking Number: {self.booking}\n"
         parsed = parse_email_text(f"New Booking {self.booking}", self.body, SENDER)

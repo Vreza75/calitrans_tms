@@ -101,7 +101,7 @@ def _authorized_email(conn, subject: str, booking: str, extra: dict | None = Non
 def _loads(conn, *ids: int) -> list[str]:
     bookings = []
     for load_id in ids:
-        booking = f"GCR-{uuid4().hex[:6].upper()}"
+        booking = f"GCR-{uuid4().hex[:5].upper()}{uuid4().int % 10}"
         conn.execute(text("insert into loads (id, booking_number, customer, status) values (:i, :b, :c, 'New')"),
                      {"i": load_id, "b": booking, "c": SHIPPER})
         bookings.append(booking)

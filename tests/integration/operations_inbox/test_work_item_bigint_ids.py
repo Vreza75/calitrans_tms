@@ -77,7 +77,7 @@ SHIPPER = "Synthetic BIGINT Shipper"
 
 
 def _booking():
-    return f"GCR-{uuid4().hex[:6].upper()}"
+    return f"GCR-{uuid4().hex[:5].upper()}{uuid4().int % 10}"
 
 
 def _authorized_intake(engine, tag, booking, *, load=None, approved=None):

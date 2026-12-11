@@ -130,7 +130,7 @@ def env(monkeypatch):
 
 
 def _booking():
-    return f"GCR-{uuid4().hex[:6].upper()}"
+    return f"GCR-{uuid4().hex[:5].upper()}{uuid4().int % 10}"
 
 
 def _weak_update(booking):
