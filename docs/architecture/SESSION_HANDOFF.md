@@ -101,6 +101,21 @@ Evidence:
 - Backend: 1,746 passed.
 - Web: vitest 122 passed.
 
+**NumPy missing values (2026-12-11).** Review of `64eca7e` returned HOLD.
+
+- **Defect:** `np.float32("nan")` and `np.datetime64("NaT")` raised
+  `InvalidIdentifierError` where `3d7e459` unlinked.
+- **Fix:** missing is now any scalar for which `pd.isna` is true (the same
+  set as `int_or_none`); array-likes are still rejected. All other rules
+  are unchanged.
+
+Evidence:
+- Snapshot tests: 60 (7 fail on `64eca7e`).
+- Disposable PostgreSQL 16: 271 passed (CASE suites 49).
+- Browser: 5 passed.
+- Backend: 1,746 passed.
+- Web: vitest 122 passed.
+
 See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-PREREQ-01

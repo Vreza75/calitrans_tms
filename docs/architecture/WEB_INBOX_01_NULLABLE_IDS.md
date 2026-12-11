@@ -387,8 +387,14 @@ oversized text to that pre-existing class.
 **Fix at the business-command boundary** (`services/operations_case_service.py`):
 - `_supplied_bigint_id(value, field=...)` classifies a supplied
   identifier:
-  - **explicitly missing** (`None`, NaN/NA/NaT, blank text) → `None`,
-    which keeps the intentional unlink;
+  - **explicitly missing** → `None`, which keeps the intentional unlink.
+    Missing means blank text, or any *scalar* pandas treats as missing:
+    `None`, `pd.NA`, `pd.NaT`, Python and NumPy float NaN (float16, 32, 64,
+    longdouble), NumPy `datetime64`/`timedelta64` NaT, and `Decimal("NaN")`.
+    That is the same set `int_or_none` reads as missing. Text such as
+    `"nan"` is not missing; it is malformed. Array-likes are never
+    truth-tested; they are rejected. (Corrected 2026-12-11; see the
+    follow-up below.)
   - **valid** (int, NumPy int, integer text, or an integral float of at
     most 2^53 − 1) → the exact int;
   - **anything else** (malformed, oversized, out of range, bool, a
@@ -451,6 +457,68 @@ file's sequence-generated insert collided with it
 (`test_movement_approval`, `loads_pkey`). The fixture now creates the
 ordinary load through the sequence; explicit IDs are only BIGINT values
 the sequence never reaches.
+
+### Follow-up: NumPy missing values (2026-12-11)
+
+Independent review of `64eca7e6aee2cb86d64a144dc677631c6634364e` closed the
+invalid-to-unlink regression but returned HOLD on one compatibility
+finding. `_supplied_bigint_id` recognised missing values by identity
+(`None`, `pd.NA`, `pd.NaT`) and Python `float` NaN only.
+
+**Reproduction** (real `update_operations_case`, disposable PostgreSQL,
+complete snapshots):
+
+| Value | Previous HEAD `3d7e459` | Reviewed `64eca7e` |
+|---|---|---|
+| `np.float32("nan")` | intentional unlink (case link cleared, intake match kept) | `InvalidIdentifierError`, zero writes |
+| `np.datetime64("NaT")` | intentional unlink | `InvalidIdentifierError`, zero writes |
+
+**Fix (missing-value classification only).** The first check is now
+`is_scalar(value) and pd.isna(value)`. Every scalar pandas treats as
+missing becomes `None` (unlink), consistent with `int_or_none`.
+`is_scalar` runs first, so lists, tuples, NumPy arrays (including 0-d) and
+`Series` never reach `pd.isna`'s array result or an ambiguous truth test;
+they are still rejected.
+
+Everything else is unchanged:
+- strict rejection of malformed, oversized, fractional, infinite, boolean
+  (including `np.bool_`) and precision-unsafe values;
+- exact signed BIGINT handling;
+- `int_or_none`, the Web API contract, and the atomic update with
+  zero-write rejection.
+
+*Deliberately unchanged:* non-missing `np.float32` values (even integral
+ones like `np.float32(12.0)`) and `Decimal` values stay rejected, as in
+`64eca7e`. No in-repo caller supplies them, and float32 is exact only up
+to 2^24.
+
+**Regressions** (`test_case_linked_load_validation.py`, now 60, complete
+snapshots):
+- *Missing (15, unlink):* omitted, `None`, blank, whitespace, NaN,
+  `pd.NA`, NumPy float16/32/64/longdouble NaN, `datetime64` NaT (generic
+  and ns), `timedelta64` NaT, `pd.NaT`, `Decimal("NaN")`. Each must change
+  only the case, note, history and event tables; `order_intake`, `loads`
+  and `load_communications` are byte-identical.
+- *Negative controls (17 new, zero writes):* `"nan"`, `"NaT"`, `"None"`,
+  NumPy ±inf, `np.float64(7.5)`, `np.float32(12.0)`, `np.bool_(True)`,
+  `np.uint64(2**64 - 1)`, `np.datetime64("2026-01-01")`, `pd.Timestamp`,
+  `Decimal("7")`, an array of NaN, a 0-d NaN array, a list of NaN, a tuple
+  of `None`, and a `Series` of NaN.
+- *Positive controls (3 new, exact link):* `np.uint64(BIGINT_MAX)`,
+  `np.int64` and `np.float64` ordinary IDs.
+
+| Check | Result |
+|---|---|
+| Regression file at `64eca7e` | **7 failed**, 53 passed (float16/32/longdouble NaN, the three NumPy NaT forms, `Decimal("NaN")`) |
+| After the fix | **60 passed** |
+| Focused service tests | **135 passed** |
+| All disposable-PostgreSQL suites on this branch | **271 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser | **5 passed** |
+| Authentication, session and permission tests | **256 passed, 1 skipped** |
+| Full backend | **1,746 passed, 308 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; no client drift |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon (runs used PostgreSQL 16, `en_US.UTF-8`) |
 
 ## Pre-existing: `1e309` returns HTTP 500 (not fixed here)
 
