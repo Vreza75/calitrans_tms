@@ -61,12 +61,45 @@ def api(monkeypatch):
         yield engine, client, {"Authorization": "Bearer " + login.json()["token"]}
 
 
-def _load(engine, load_id):
+def _load(engine, load_id, customer="Synthetic", booking=None):
     with engine.begin() as conn:
         conn.execute(text(
-            "insert into loads (id, booking_number, customer, status) values (:i, :b, 'Synthetic', 'New')"
-        ), {"i": load_id, "b": f"BK-{uuid4().hex[:8]}"})
+            "insert into loads (id, booking_number, customer, status) values (:i, :b, :c, 'New')"
+        ), {"i": load_id, "b": booking or f"BK-{uuid4().hex[:8]}", "c": customer})
     return load_id
+
+
+# EI-1A (PR #29) authorizes an email load action only with verified customer
+# evidence (a customer-master record, the customer labelled in the email, a
+# load owned by that customer) and an exact operational identifier naming
+# the load. Target and neighbour share the owner; each has its own booking.
+SHIPPER = "Synthetic BIGINT Shipper"
+
+
+def _booking():
+    return f"GCR-{uuid4().hex[:6].upper()}"
+
+
+def _authorized_intake(engine, tag, booking, *, load=None, approved=None):
+    from services.email_parser import parse_email_text
+
+    body = (f"Customer: {SHIPPER}\nBooking Number: {booking}\n"
+            + "".join(f"{k}: {v}\n" for k, v in (approved or {}).items()))
+    # Fixed subject: a random hex tag can be extracted as a reference number,
+    # an identifier the load lacks (intermittent conflicting_identifiers).
+    subject = "Delivery update"
+    parsed = parse_email_text(subject, body, "dispatch@shipper.example")
+    with engine.begin() as conn:
+        conn.execute(text("insert into customers (company_name) select :n where not exists "
+                          "(select 1 from customers where company_name = :n)"), {"n": SHIPPER})
+        return conn.execute(text("""
+            insert into order_intake (source, source_subject, source_sender, raw_text, parsed_data, intake_status,
+                                      review_status, request_type, matched_load_id, conversation_key)
+            values ('operations_email', :subject, 'dispatch@shipper.example', :body, cast(:parsed as jsonb),
+                    'Synced', 'Open', 'Booking Update', :load, :tag)
+            returning id
+        """), {"subject": subject, "body": body, "parsed": json.dumps(parsed, default=str),
+               "load": load, "tag": tag}).scalar_one()
 
 
 def _case(engine, case_id, tag):
@@ -282,19 +315,19 @@ def _load_state(engine, *loads):
 
 
 def _snapshot(engine):
+    """Complete rows of every table an email load action can write."""
     with engine.connect() as conn:
-        return tuple(conn.execute(text(sql)).all() for sql in (
-            "select id, warehouse, updated_at from loads order by id",
-            "select id, load_id from load_communications order by id",
-            "select id, matched_load_id, review_status from order_intake order by id",
+        return tuple(conn.execute(text(f"select * from {table} order by id")).all() for table in (
+            "loads", "load_communications", "order_intake", "operations_cases", "dispatcher_actions",
         ))
 
 
 def test_update_load_changes_only_the_exact_large_target(api):
     engine, client, headers = api
     tag = f"BI-U-{uuid4().hex[:6]}"
-    _load(engine, TARGET), _load(engine, NEIGHBOUR)
-    intake = _intake(engine, tag, load=TARGET, parsed={"Warehouse": f"{tag}-WH"})
+    target_booking = _booking()
+    _load(engine, TARGET, SHIPPER, target_booking), _load(engine, NEIGHBOUR, SHIPPER, _booking())
+    intake = _authorized_intake(engine, tag, target_booking, load=TARGET, approved={"Warehouse": f"{tag}-WH"})
 
     response = client.post(f"/api/v1/work-items/{intake}/update-load", headers=headers,
                            json={"load_id": str(TARGET), "approved_fields": {"Warehouse": f"{tag}-WH"}})
@@ -325,8 +358,9 @@ def test_rounded_or_invalid_load_id_is_refused_with_zero_writes(api, load_id):
 def test_link_load_binds_the_exact_large_id(api):
     engine, client, headers = api
     tag = f"BI-K-{uuid4().hex[:6]}"
-    _load(engine, TARGET), _load(engine, NEIGHBOUR)
-    intake = _intake(engine, tag)
+    target_booking = _booking()
+    _load(engine, TARGET, SHIPPER, target_booking), _load(engine, NEIGHBOUR, SHIPPER, _booking())
+    intake = _authorized_intake(engine, tag, target_booking)
     response = client.post(f"/api/v1/work-items/{intake}/link-load", headers=headers, json={"load_id": str(TARGET)})
     assert response.status_code == 200, response.text
     assert _id(json.loads(response.text)["work_item_id"]) == intake
@@ -341,3 +375,20 @@ def test_out_of_range_path_ids_are_refused_before_postgresql(api, raw):
     for path in (f"/api/v1/work-items/{raw}", f"/api/v1/work-items/{raw}/conversation"):
         response = client.get(path, headers=headers)
         assert response.status_code == 422, (path, response.text)
+
+
+def test_exact_but_wrong_target_is_refused_by_the_email_load_guard(api):
+    """PR #30 delivers the exact id; PR #29 then requires it to be the load
+    the email names. The neighbour (same owner, different booking) is
+    refused with zero writes for update and link alike."""
+    engine, client, headers = api
+    tag = f"BI-W-{uuid4().hex[:6]}"
+    target_booking = _booking()
+    _load(engine, TARGET, SHIPPER, target_booking), _load(engine, NEIGHBOUR, SHIPPER, _booking())
+    intake = _authorized_intake(engine, tag, target_booking, load=TARGET, approved={"Warehouse": f"{tag}-WH"})
+    before = _snapshot(engine)
+    for path, body in (("update-load", {"load_id": str(NEIGHBOUR), "approved_fields": {"Warehouse": f"{tag}-WH"}}),
+                       ("link-load", {"load_id": str(NEIGHBOUR)})):
+        response = client.post(f"/api/v1/work-items/{intake}/{path}", headers=headers, json=body)
+        assert response.status_code == 409, (path, response.text)
+    assert _snapshot(engine) == before

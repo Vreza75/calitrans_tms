@@ -117,6 +117,29 @@ function hasField(body: string, field: string, value: string | null): boolean {
   return new RegExp(`"${field}":\\s*${literal}(?=[,}])`).test(body);
 }
 
+// Record matching response bodies from the start of a test. Registering
+// waitForResponse just before an action races responses that are already
+// under way (the search had rendered while the wait timed out); reading a
+// body later can fail once Chromium discards it. Each body is read as it
+// arrives; tests then wait for the UI and assert on the recorded raw body.
+function recordBodies(page: Page, match: (r: Response) => boolean): string[] {
+  const bodies: string[] = [];
+  page.on("response", async (r) => {
+    if (!match(r) || r.status() !== 200) return;
+    try {
+      bodies.push(await r.text());
+    } catch {
+      // superseded request; a later response carries the body
+    }
+  });
+  return bodies;
+}
+
+async function recordedBody(bodies: string[], needle: string): Promise<string> {
+  await expect.poll(() => bodies.some((b) => b.includes(needle)), { message: `response containing ${needle}` }).toBe(true);
+  return bodies.filter((b) => b.includes(needle)).pop() as string;
+}
+
 test("BIGINT matched-load and case IDs reach the browser exactly", async ({ page }) => {
   const bigEmail = `web-inbox-big-${randomBytes(4).toString("hex")}@example.invalid`;
   seed("user", bigEmail, password);
@@ -127,15 +150,15 @@ test("BIGINT matched-load and case IDs reach the browser exactly", async ({ page
   await page.getByLabel("Password").fill(password);
   await page.getByRole("button", { name: "Sign In" }).click();
   await expect(page).not.toHaveURL(/\/login/);
+  const listBodies = recordBodies(page, isListResponse);
+  const detailBodies = recordBodies(page, (r) => data.rows.some((row) => isDetailResponse(r, row.intake)));
   await page.goto("/app/inbox");
   await expect(page.getByRole("heading", { name: "Operations Inbox" })).toBeVisible();
 
   await page.getByPlaceholder("Search subject, sender, booking, container, reference...").fill(data.tag);
-  const listed = page.waitForResponse(isListResponse);
   await page.getByRole("button", { name: "Search", exact: true }).click();
-  const list = await listed;
-  expect(list.status()).toBe(200);
-  const listBody = await list.text();
+  await expect(page.getByText(`${data.tag} item 00`)).toBeVisible();
+  const listBody = await recordedBody(listBodies, data.tag);
   for (const row of data.rows) {
     // Each item's literal digits, keyed to its own intake id.
     const item = listBody.match(new RegExp(`\\{"id":"${row.intake}",[^{}]*\\}`));
@@ -147,12 +170,10 @@ test("BIGINT matched-load and case IDs reach the browser exactly", async ({ page
   expect(listBody).not.toMatch(/"(id|matched_load_id|case_id)":\s*-?\d/); // never a JSON number
 
   for (const [index, row] of data.rows.entries()) {
-    const detail = page.waitForResponse((r) => isDetailResponse(r, row.intake));
     await page.getByText(`${data.tag} item ${String(index).padStart(2, "0")}`).click();
     await expect(page).toHaveURL(new RegExp(`[?&]id=${row.intake}(?:&|$)`));
-    const response = await detail;
-    expect(response.status()).toBe(200);
-    expect(hasField(await response.text(), "matched_load_id", row.load)).toBe(true);
+    const detailBody = await recordedBody(detailBodies, `"id":"${row.intake}"`);
+    expect(hasField(detailBody, "matched_load_id", row.load)).toBe(true);
     // Rendered exactly, including 2**53 + 1, which a JavaScript number
     // cannot hold: the client keeps the decimal string.
     if (row.load === null) {
@@ -264,12 +285,10 @@ test("URL id -0 navigates to the canonical work item 0; non-canonical ids reques
   await page.getByRole("button", { name: "Sign In" }).click();
   await expect(page).not.toHaveURL(/\/login/);
 
-  const detail = page.waitForResponse((r) => isDetailResponse(r, "0"));
+  const zeroBodies = recordBodies(page, (r) => isDetailResponse(r, "0"));
   await page.goto("/app/inbox?id=-0");
-  const response = await detail;
-  expect(response.status()).toBe(200);
-  expect(hasField(await response.text(), "id", "0")).toBe(true);
   await expect(page.getByRole("heading", { name: `${data.tag} zero` })).toBeVisible();
+  expect(hasField(await recordedBody(zeroBodies, '"id":"0"'), "id", "0")).toBe(true);
 
   // A non-canonical id selects nothing and sends no detail request.
   for (const raw of ["%2B7", "007", "1e3", "99999999999999999999"]) {

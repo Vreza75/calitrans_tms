@@ -74,11 +74,13 @@ def test_email_commands_fail_closed_and_authorized_controls_persist(monkeypatch)
 
         created = client.post(f"/api/v1/work-items/{item}/create-load", json=body, headers=headers)
         assert created.status_code == 200, created.text
-        load_id = created.json()["load_id"]
+        # Web Inbox contract (PR #30): identifiers are decimal strings in JSON.
+        assert isinstance(created.json()["load_id"], str)
+        load_id = int(created.json()["load_id"])
         after_create = snapshot()
         assert len(after_create[0]) == len(before[0]) + 1
         retry = client.post(f"/api/v1/work-items/{item}/create-load", json=body, headers=headers)
-        assert retry.status_code == 200 and retry.json()["load_id"] == load_id
+        assert retry.status_code == 200 and retry.json()["load_id"] == str(load_id)
         assert snapshot() == after_create
 
         # A mutation needs verified customer evidence: the update email
