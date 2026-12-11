@@ -80,6 +80,27 @@ Other results:
 Documented separately, not fixed: the pre-existing `1e309` HTTP 500 in the
 shared 422 envelope (reproduces on `566abb0`).
 
+**Invalid identifier became an unlink (2026-12-11).** Review of `3d7e459`
+returned HOLD.
+
+- **Defect:** `update_operations_case(linked_load_id="9223372036854775808")`
+  committed a closed, reassigned and unlinked case with a note, history
+  and events. On `566abb0`, PostgreSQL rejected the value and rolled back.
+- **Fix:** `_supplied_bigint_id` at the command boundary.
+  - Explicitly missing (None/NaN/blank) still unlinks.
+  - Valid values are exact.
+  - Anything else raises `InvalidIdentifierError` before any write.
+  - `int_or_none` stays non-throwing for readers.
+- **Other helper call sites:** inspected, all no-op or `coalesce` on
+  `None`.
+
+Evidence:
+- New snapshot tests: 31 (11 fail on `3d7e459`, 11 on `566abb0`).
+- Disposable PostgreSQL 16: 242 passed (CASE suites 49).
+- Browser: 5 passed.
+- Backend: 1,746 passed.
+- Web: vitest 122 passed.
+
 See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-PREREQ-01

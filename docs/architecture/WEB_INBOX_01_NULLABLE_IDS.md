@@ -187,6 +187,10 @@ and attachments routers.
   - Integer text with more than 19 significant digits, and any result
     outside signed BIGINT, is `None`.
   - Other inputs keep the legacy float path (`"7.0"` → 7, NaN → None).
+  - `int_or_none` is for readers. A business command that writes an
+    identifier where `None` means something (unlink, clear) must classify
+    it with a command-boundary check instead (see *Review: invalid
+    identifier became an unlink*).
 - **Client.**
   - `web/lib/api/identifiers.ts` (`EntityId`, `parseEntityId`) validates
     the decimal form without numeric conversion. No `Number()`,
@@ -352,6 +356,101 @@ tools.
 | Full backend | n/a | **1,746 passed, 248 skipped** |
 | Web | n/a | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
 | PostgreSQL 17 wrapper | n/a | exit 1, no Docker daemon (runs used PostgreSQL 16, `en_US.UTF-8`) |
+
+## Review: invalid identifier became an unlink (2026-12-11)
+
+Independent review of `3d7e459eacb0f9dee7a33652246352ec9fdc0f93` returned
+HOLD on one confirmed shared-service write regression.
+
+**Reproduction** (disposable PostgreSQL 16, synthetic case linked to load
+2^53 + 3, complete before/after snapshots). The call was
+`update_operations_case(linked_load_id="9223372036854775808", status="Closed", ...)`:
+
+| | Result |
+|---|---|
+| Reviewed `3d7e459` | Returned normally. The case was closed, reassigned to Billing and **unlinked** (`linked_load_id` NULL), with 1 note, 1 owner-history row and 2 event rows committed. |
+| Base `566abb0` | `DataError: bigint out of range`. Rolled back, nothing changed. |
+
+Cause:
+- `update_operations_case` converted `linked_load_id` with the non-throwing
+  `int_or_none`.
+- After `1b3c11f`, out-of-range text returns `None`.
+- `None` is an instruction here: `linked_load_id = NULL`, an intentional
+  unlink.
+
+So an invalid supplied value became a valid-looking business change. The
+same command on `566abb0` already silently unlinked on malformed input
+(`"abc"`, `"0x2a"`, `True`, a 5,000-digit string), and rounded
+`"-9223372036854775809"` onto an existing load. The regression added
+oversized text to that pre-existing class.
+
+**Fix at the business-command boundary** (`services/operations_case_service.py`):
+- `_supplied_bigint_id(value, field=...)` classifies a supplied
+  identifier:
+  - **explicitly missing** (`None`, NaN/NA/NaT, blank text) → `None`,
+    which keeps the intentional unlink;
+  - **valid** (int, NumPy int, integer text, or an integral float of at
+    most 2^53 − 1) → the exact int;
+  - **anything else** (malformed, oversized, out of range, bool, a
+    fractional, infinite or possibly-rounded float) → `InvalidIdentifierError`
+    (a `ValueError`).
+- `update_operations_case` runs it before opening the transaction, so a
+  rejected update writes nothing.
+- `int_or_none` stays non-throwing for readers. `case_id` keeps its
+  existing behaviour: an unusable case id is a no-op with no writes.
+- The atomic case update, status note, owner history, events, SLA and
+  intake sync are unchanged. The Web Inbox string-ID contract and the
+  earlier identifier and realtime fixes are untouched.
+
+**Other mutation call sites of the four helpers** (inspected, unchanged):
+
+| Site | Why safe |
+|---|---|
+| `case_id`/`load_id` guards in the case, inbox, matching and attachment services (`x = int_or_none(x); if x is None: return`) | An invalid value is a no-op: no write. |
+| `get_or_create_operations_case` (`linked_load_id`) | Writes `coalesce(:linked_load_id, linked_load_id)`: `None` never unlinks. Input is the internal matcher's integer. |
+| `update_load_from_inbox_item` (`load_id`) | `None` returns "Missing matched load id" before any write. The API boundary has already validated the ID. |
+| `update_load_from_operations_parsed`, attachment linking (`load_id`) | Return before any write when `None`. |
+| `_prepare_operations_email_record` (`matched_load_id`) | Internal classification metadata only. |
+| Streamlit `ops._int_or_none(...)` | Convert values read from records, then skip when `None`. |
+
+**Regressions** (`tests/integration/operations_inbox/test_case_linked_load_validation.py`,
+31, complete snapshots of `operations_cases`, `operations_case_notes`,
+`operations_case_owner_history`, `operations_case_events`, `order_intake`,
+`loads`, `load_communications` and `domain_events` when present):
+- **15 invalid supplied values** are rejected with zero persisted business,
+  note, audit or event writes: oversized and undersized text and ints, a
+  5,000-digit string, malformed, decimal, float and exponent text, hex,
+  bool, fractional and infinite floats, a lossy float above 2^53, a list.
+- **8 valid values** link exactly and atomically (case, note and intake
+  sync together; loads and communications untouched): adjacent BIGINT
+  2^53 + 4 as text, int and NumPy; BIGINT max text; BIGINT min; an
+  ordinary sequence-generated ID as int, padded text and exact float.
+- **6 explicitly missing values** (omitted, `None`, blank, whitespace, NaN,
+  `pd.NA`) keep the intentional unlink. The intake keeps its match
+  (`coalesce`), unchanged.
+- A foreign-key failure inside the command rolls back everything.
+- An unusable `case_id` is still a no-op.
+
+| Check | Result |
+|---|---|
+| New regression file at `3d7e459` | **11 failed**, 20 passed. `"1.5"`, `"7.0"`, `"1e3"` and `7.5` passed only because truncation hit nonexistent loads. |
+| New regression file at `566abb0` | **11 failed**, 20 passed (the pre-existing unlink and rounding cases above) |
+| After the fix | **31 passed** |
+| Focused service tests (transaction boundary, identifier properties, helper exactness, API identifiers) | **135 passed** |
+| All disposable-PostgreSQL suites on this branch | **242 passed, 3 deselected**, three runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser | **5 passed** |
+| Authentication, session and permission tests | **256 passed, 1 skipped** |
+| Full backend | **1,746 passed, 279 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; no client drift |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon (runs used PostgreSQL 16, `en_US.UTF-8`) |
+
+*Test-isolation note.* The first draft of the new file seeded an ordinary
+load with explicit ID 42 without advancing the `loads` sequence. A later
+file's sequence-generated insert collided with it
+(`test_movement_approval`, `loads_pkey`). The fixture now creates the
+ordinary load through the sequence; explicit IDs are only BIGINT values
+the sequence never reaches.
 
 ## Pre-existing: `1e309` returns HTTP 500 (not fixed here)
 
