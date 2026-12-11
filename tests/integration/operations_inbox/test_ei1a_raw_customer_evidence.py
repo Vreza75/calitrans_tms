@@ -42,7 +42,7 @@ NO_BREAK = {"NBSP": " ", "FIGURE SPACE": " ", "NARROW NBSP": " "}
 _LETTERS = str.maketrans("0123456789", "ghijklmnop")
 
 
-def ingest(env, tmp_path, body, *, subject=None):
+def ingest(env, tmp_path, body, *, subject=None, require_raw_evidence=True):
     """One real inbound email through the sync engine; returns the intake id."""
     from services import email_client, operations_inbox_service
 
@@ -67,9 +67,10 @@ def ingest(env, tmp_path, body, *, subject=None):
                                       {"s": subject}).one()
     # raw_text is the normalized classification text; the email's original
     # customer-label spellings are kept separately for identity decisions.
-    labels = [line.split(":", 1)[1].strip() for line in body.splitlines() if line.startswith("Customer:")]
-    stored = [c["raw_value"] for c in parsed.get("_customer_raw_evidence") or []]
-    assert all(label in stored for label in labels), (labels, stored)
+    if require_raw_evidence:
+        labels = [line.split(":", 1)[1].strip() for line in body.splitlines() if line.startswith("Customer:")]
+        stored = [c["raw_value"] for c in parsed.get("_customer_raw_evidence") or []]
+        assert all(label in stored for label in labels), (labels, stored)
     return intake
 
 
