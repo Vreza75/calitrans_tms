@@ -100,6 +100,10 @@ def confirm_work_item_customer(
         # be that same customer-master record (decided from the raw label).
         if label.status in {"resolved", "unmastered"} and label.customer_id != int(record["id"]):
             raise ConflictError(review_reason("customer_evidence_mismatch"))
+        # A historical normalized-only label that several master records
+        # could have produced: the dispatcher may confirm one of them only.
+        if label.status == "unverifiable" and int(record["id"]) not in label.candidate_ids:
+            raise ConflictError(review_reason("customer_evidence_mismatch"))
         customer = record["company_name"]
         normalized = customer_key(customer)
 

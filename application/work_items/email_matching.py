@@ -28,6 +28,7 @@ from application.exceptions import ConflictError, NotFoundError
 from repositories import customer_confirmation_repo
 from services.load_matching_service import (
     VERIFIED_CUSTOMER_METHODS,
+    raw_evidence_required,
     CustomerEvidence,
     customer_identity_key,
     email_customer_evidence,
@@ -58,6 +59,7 @@ def evidence_fingerprint(row, evidence: CustomerEvidence) -> str:
         "status": evidence.status,
         "claims": list(evidence.claims),
         "labels": [list(label) for label in evidence.verified_labels],
+        "provenance": evidence.provenance,
     }, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -100,12 +102,15 @@ class LabelIdentity:
 
     status: "none" (no verified label), "resolved" (customer_id and its
     canonical name), "unmastered" (a label naming no customer-master record;
-    name is the normalized spelling), "conflicting", "ambiguous" or
-    "unavailable" (the customer-master lookup failed; callers fail closed).
+    name is the normalized spelling), "conflicting", "ambiguous",
+    "unavailable" (the customer-master lookup failed; callers fail closed)
+    or "unverifiable" (historical normalized-only labels that more than one
+    master record could have produced; candidate_ids lists them).
     """
     status: str
     customer_id: int | None = None
     name: str | None = None
+    candidate_ids: tuple[int, ...] = ()
 
 
 def resolve_label_identity(conn, evidence: CustomerEvidence) -> LabelIdentity:
@@ -125,7 +130,24 @@ def resolve_label_identity(conn, evidence: CustomerEvidence) -> LabelIdentity:
     if evidence.status != "verified" or not evidence.verified_labels:
         return LabelIdentity("none")
     try:
-        return _resolve_labels(conn, evidence.verified_labels)
+        resolved = _resolve_labels(conn, evidence.verified_labels)
+        # Explicit contradictions decide first, whatever the provenance.
+        if resolved.status in {"conflicting", "ambiguous"} or evidence.provenance != "normalized_only":
+            return resolved
+        # Historical record: only normalized text survives, so the original
+        # spelling cannot be verified. Accept it only if exactly one master
+        # record could have produced it; otherwise it is unverifiable and
+        # needs a dispatcher confirmation (restricted to those records). A
+        # recorded label still containing an identity-sensitive character
+        # (U+00A0, U+200B, ...) cannot be normalizer output, so its original
+        # spelling is evident; only labels that could be normalized output
+        # need the collision check.
+        per_label = [customer_confirmation_repo.normalization_collision_ids(conn, normalized)
+                     for raw, normalized in evidence.verified_labels if not raw_evidence_required(raw)]
+        if any(len(ids) > 1 for ids in per_label):
+            candidates = sorted({customer_id for ids in per_label for customer_id in ids})
+            return LabelIdentity("unverifiable", candidate_ids=tuple(candidates))
+        return resolved
     except Exception:
         # Same fail-closed rule as the exact-identifier lookup: an outage is
         # never read as "no master record".
@@ -159,7 +181,7 @@ def labels_conflict(conn, evidence: CustomerEvidence) -> bool:
     return resolve_label_identity(conn, evidence).status == "conflicting"
 
 
-def require_load_ownership(conn, authority: CustomerAuthority, load_id: int) -> None:
+def require_load_ownership(conn, authority: CustomerAuthority, load_id: int, *, lock: bool = True) -> None:
     """The target load must belong to the authorizing customer.
 
     Loads store only a customer name, so its owner is resolved uniquely
@@ -169,7 +191,7 @@ def require_load_ownership(conn, authority: CustomerAuthority, load_id: int) -> 
     identity key. Ambiguous or unresolved ownership is rejected.
     """
     try:
-        status, owner_id, stored = customer_confirmation_repo.load_customer_ownership(conn, load_id)
+        status, owner_id, stored = customer_confirmation_repo.load_customer_ownership(conn, load_id, lock=lock)
         expected = authority.customer_id
         label_status = "resolved"
         if expected is None:
@@ -221,11 +243,17 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
         return CustomerAuthority(label.name, "verified_label", evidence, label.customer_id)
     if label.status == "unmastered":
         return CustomerAuthority(label.name, "verified_label", evidence)
+    # none, weak, unavailable-provenance or unverifiable (a historical
+    # normalized-only label more than one master record could have
+    # produced): only a dispatcher confirmation can authorize.
+    unconfirmed = "customer_provenance_unverified" if label.status == "unverifiable" else "customer_unconfirmed"
+    if row.get("id") is None:  # being ingested: no confirmation can exist yet
+        return CustomerAuthority(None, unconfirmed, evidence)
     confirmation = customer_confirmation_repo.latest_confirmation(conn, int(row["id"]))
     if confirmation is None or not _confirmation_role_authorized(confirmation.get("role")):
         # Only confirm_work_item_customer writes these rows, and it requires
         # WORK_ITEM_MANAGE; a row whose recorded role lacks it is ignored.
-        return CustomerAuthority(None, "customer_unconfirmed", evidence)
+        return CustomerAuthority(None, unconfirmed, evidence)
     if confirmation.get("evidence_fingerprint") != evidence_fingerprint(row, evidence):
         return CustomerAuthority(None, "customer_confirmation_stale", evidence)
     # The stable customer-master ID is the authority: resolve by ID only,
@@ -238,6 +266,34 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
     if record is None:
         return CustomerAuthority(None, "customer_confirmation_stale", evidence)
     return CustomerAuthority(record["company_name"], "server_confirmation", evidence, int(record["id"]))
+
+
+BLOCKING_AUTHORITY_BASES = frozenset({"conflicting_customer", "customer_ambiguous", "lookup_unavailable"})
+
+
+def email_load_action_state(conn, row, load_id: int | None = None) -> tuple[str, str]:
+    """(state, basis) of an email load action, decided by the command
+    guard's own rules - resolve_customer_authority and
+    require_load_ownership - for read paths (Inbox routing at ingestion and
+    the detail API's capability hints). Never locks or writes.
+
+    state: "authorized" (authority resolves and, for a load, owns it),
+    "not_owner" (authority resolves but the load belongs to another
+    customer), "needs_confirmation" (only a dispatcher confirmation can
+    authorize) or "blocked" (contradictory or ambiguous evidence, or a
+    lookup outage). Commands still re-check under lock."""
+    authority = resolve_customer_authority(conn, row)
+    if authority.basis in BLOCKING_AUTHORITY_BASES:
+        return "blocked", authority.basis
+    if authority.customer is None:
+        return "needs_confirmation", authority.basis
+    if load_id is not None:
+        try:
+            require_load_ownership(conn, authority, load_id, lock=False)
+        except ConflictError as exc:
+            reason = str(exc)
+            return ("blocked", "lookup_unavailable") if "lookup_unavailable" in reason else ("not_owner", reason)
+    return "authorized", authority.basis
 
 
 def _supplied_customer_labels(supplied: dict[str, Any]) -> list[tuple[str, str]]:

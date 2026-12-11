@@ -6,6 +6,8 @@ action type, so a row here is authoritative server state, never client input.
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 from typing import Any
 
 from sqlalchemy import text
@@ -69,7 +71,7 @@ def resolve_customer_id(conn, name: str | None) -> tuple[str, int | None]:
     return "resolved", int(matches[0]["id"])
 
 
-def load_customer_ownership(conn, load_id: int) -> tuple[str, int | None, str]:
+def load_customer_ownership(conn, load_id: int, *, lock: bool = True) -> tuple[str, int | None, str]:
     """(status, customer-master ID, stored name) for a load's customer.
     Loads store only a customer name, so ownership is resolved uniquely
     against the customer master.
@@ -78,10 +80,34 @@ def load_customer_ownership(conn, load_id: int) -> tuple[str, int | None, str]:
     UPDATE - the lock the following UPDATE needs. A FOR SHARE lock here let
     two concurrent commands on one load both hold it and then deadlock when
     each upgraded to write; now the second waits for the first to commit."""
-    stored = conn.execute(text("select customer from loads where id = :id for no key update"),
+    # lock=False only for read paths (routing and capability hints) that
+    # never write the load.
+    stored = conn.execute(text("select customer from loads where id = :id" + (" for no key update" if lock else "")),
                           {"id": int(load_id)}).scalar_one_or_none()
     status, customer_id = resolve_customer_id(conn, stored)
     return status, customer_id, stored or ""
+
+
+def normalization_collision_ids(conn, name: str) -> list[int]:
+    """IDs of customer-master records that ingestion normalization makes
+    indistinguishable from ``name`` (same normalized_label_key). Prefiltered
+    in PostgreSQL by the record's ASCII letters and digits after NFC and
+    U+200B removal - normalization only rewrites or removes non-alphanumeric
+    characters, so records sharing the key share that sequence - then
+    decided by the exact Python key. More than one ID means normalized text
+    alone cannot say which customer an email named."""
+    from services.load_matching_service import normalized_label_key
+
+    key = normalized_label_key(name)
+    if not key:
+        return []
+    ascii_alnum = re.sub(r"[^A-Za-z0-9]", "", unicodedata.normalize("NFC", (name or "").replace("\u200b", ""))).upper()
+    rows = conn.execute(text("""
+        select id, company_name from customers
+        where upper(regexp_replace(normalize(replace(company_name, U&'\\200B', ''), NFC), '[^A-Za-z0-9]', '', 'g'))
+              = :ascii_alnum
+    """), {"ascii_alnum": ascii_alnum}).all()
+    return sorted(int(row.id) for row in rows if normalized_label_key(row.company_name) == key)
 
 
 def same_customer_identity(conn, first: str, second: str) -> bool:

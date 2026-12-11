@@ -12,8 +12,8 @@ import pandas as pd
 from sqlalchemy import text
 
 from db_client import read_df
-from services.email_parser import extract_latest_email_body
-from services.operations_field_service import extract_operational_fields
+from services.email_parser import extract_latest_email_body, normalize_label_text
+from services.operations_field_service import _clean, extract_operational_fields
 from utils.text_helpers import safe_str
 
 
@@ -273,6 +273,50 @@ class CustomerEvidence:
     # (captured at ingestion from the email's original characters) when
     # present, otherwise from the candidate's raw_value/value.
     verified_labels: tuple[tuple[str, str], ...] = ()
+    # Where the email's label spellings come from (see evidence_provenance):
+    # "raw" (original characters kept at ingestion, or provably unchanged
+    # by normalization), "unavailable" (lost; labels are weak),
+    # "normalized_only" (historical record: only normalized text exists),
+    # or "structured" (no email text; legacy structured callers).
+    provenance: str = "raw"
+
+
+def normalized_label_key(name: Any) -> str:
+    """The key under which ingestion normalization makes two customer labels
+    indistinguishable: _normalize_text's character rewriting (U+00A0,
+    en/em dash, U+200B), the extractor's clean-up, then the Python identity
+    key. Distinct customer-master records sharing this key cannot be told
+    apart from normalized text alone."""
+    return customer_identity_key(_clean(normalize_label_text(safe_str(name))))
+
+
+def evidence_provenance(parsed: dict | None) -> str:
+    """Provenance of an email intake's customer-label spellings (see
+    CustomerEvidence.provenance), from the markers ingestion records."""
+    parsed = parsed or {}
+    if isinstance(parsed.get("_customer_raw_evidence"), list) or parsed.get("_customer_raw_evidence_equivalent"):
+        return "raw"
+    if parsed.get("_customer_raw_evidence_unavailable"):
+        return "unavailable"
+    return "normalized_only"
+
+
+def attachment_customer_candidates(parsed: dict | None) -> list[dict]:
+    """Customer candidates extracted from the intake's persisted attachments
+    (each saved attachment keeps its own parse, with document-source
+    candidates and the raw spelling the extractor kept). They join the same
+    evidence pool as the email's labels, so a document naming a different
+    customer conflicts with the email."""
+    candidates: list[dict] = []
+    for key in ("_operations_attachments", "_operations_pdf_attachments"):
+        attachments = (parsed or {}).get(key)
+        for attachment in attachments if isinstance(attachments, list) else []:
+            attachment_parsed = attachment.get("parsed_data") if isinstance(attachment, dict) else None
+            found = attachment_parsed.get("_field_candidates") if isinstance(attachment_parsed, dict) else None
+            for candidate in found if isinstance(found, list) else []:
+                if isinstance(candidate, dict) and candidate.get("field") == "Customer" and candidate not in candidates:
+                    candidates.append(candidate)
+    return candidates
 
 
 def customer_evidence(
@@ -286,7 +330,9 @@ def customer_evidence(
     parsed = parsed or {}
     parsed_customer = customer_identity_key(parsed.get("Customer"))
     persisted = parsed.get("_field_candidates")
-    pool = [*(evidence or []), *(persisted if isinstance(persisted, list) else [])]
+    provenance = evidence_provenance(parsed)
+    pool = [*(evidence or []), *(persisted if isinstance(persisted, list) else []),
+            *attachment_customer_candidates(parsed)]
     claims: dict[tuple, dict] = {}
     verified_names: dict[str, str] = {}
     verified_raw: list[tuple[str, str]] = []
@@ -336,22 +382,22 @@ def customer_evidence(
     raw_names = tuple(dict.fromkeys(raw for raw, _ in labels))
 
     if len(verified_names) > 1:
-        return CustomerEvidence("conflicting", "", ordered, "", raw_names, labels)
+        return CustomerEvidence("conflicting", "", ordered, "", raw_names, labels, provenance)
     if verified_names and email_label_present and parsed.get("_customer_raw_evidence_unavailable"):
         # The email's raw label spellings could not be kept, and the body
         # holds characters normalization changes: its labels are not
         # trustworthy identity evidence. Weak - a dispatcher confirmation is
         # required; they never authorize on their own.
         value = next(iter(verified_names))
-        return CustomerEvidence("weak", value, ordered)
+        return CustomerEvidence("weak", value, ordered, provenance=provenance)
     if verified_names:
         value, name = next(iter(verified_names.items()))
-        return CustomerEvidence("verified", value, ordered, name, raw_names, labels)
+        return CustomerEvidence("verified", value, ordered, name, raw_names, labels, provenance)
     if not has_text and not isinstance(persisted, list):
         name = safe_str(parsed.get("Customer")).strip()
         return CustomerEvidence(
             "verified" if parsed_customer else "none", parsed_customer, ordered, name,
-            (name,) if name else (), ((name, name),) if name else (),
+            (name,) if name else (), ((name, name),) if name else (), "structured",
         )
     if parsed_customer:
         return CustomerEvidence("weak", parsed_customer, ordered)
@@ -359,9 +405,9 @@ def customer_evidence(
 
 
 # Characters normalization changes (U+00A0 and other non-ASCII whitespace;
-# en/em dash): when one is present, normalized labels may name a different
-# customer-master record than the email did.
-_NORMALIZATION_SENSITIVE = re.compile(r"[^\S \t\n\r\f\v]|[\u2013\u2014]")
+# en/em dash; U+200B zero width space): when one is present, normalized
+# labels may name a different customer-master record than the email did.
+_NORMALIZATION_SENSITIVE = re.compile(r"[^\S \t\n\r\f\v]|[\u2013\u2014\u200b]")
 
 
 def raw_evidence_required(raw_body: str | None) -> bool:
@@ -382,8 +428,12 @@ def raw_customer_label_evidence(subject: str, raw_body: str) -> list[dict] | Non
     if raw_latest is None:
         return None
     extracted = extract_operational_fields(subject=subject or "", newest_message=raw_latest)
+    # value is the label as normalized text would spell it (the fallback the
+    # identity rule may use when the raw spelling names no master record);
+    # raw_value is the original spelling.
     return [
-        {"field": "Customer", "value": c.get("value"), "raw_value": c.get("raw_value") or c.get("value"),
+        {"field": "Customer", "value": _clean(normalize_label_text(c.get("raw_value") or c.get("value"))),
+         "raw_value": c.get("raw_value") or c.get("value"),
          "source": c.get("source"), "method": c.get("method"), "valid": bool(c.get("valid"))}
         for c in extracted["candidates"] if c.get("field") == "Customer"
     ]

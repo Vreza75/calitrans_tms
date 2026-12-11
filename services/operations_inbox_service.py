@@ -2741,21 +2741,40 @@ def classification_confidence(
     return max(match_confidence, 50)
 
 
-def _email_customer_identity_status(parsed: dict, subject: str, raw_body: str) -> str:
-    """The PostgreSQL label identity of an email's explicit customer labels
-    (application.work_items.email_matching.resolve_label_identity, the
-    command guard's own rule): "none", "resolved", "unmastered",
-    "conflicting", "ambiguous" or "unavailable". A lookup failure is
-    "unavailable", never a clean result."""
-    try:
-        from application.work_items.email_matching import resolve_label_identity
-        from services.load_matching_service import email_customer_evidence
+def _email_load_routing(
+    parsed: dict, subject: str, latest_body: str, routed_load_id: int | None, tokens: dict,
+) -> tuple[int | None, str | None, str | None]:
+    """(load id, state, basis) for routing an email being ingested, by the
+    command guard's own rules (application.work_items.email_matching):
 
-        evidence = email_customer_evidence(dict(parsed), subject, raw_body)
+    - the classifier's routed load, if any, is judged by
+      email_load_action_state (customer authority plus load ownership);
+    - with no routed load but a resolved authority, the exact-identifier
+      match is re-run in that customer's scope (resolve_load_match with
+      confirmed_customer, as the guard calls it), because the classifier
+      scopes by normalized labels and cannot see a raw-only distinction.
+
+    A lookup failure is ("blocked", "lookup_unavailable"), never clean."""
+    try:
+        from application.work_items.email_matching import email_load_action_state, resolve_customer_authority
+        from services.load_matching_service import resolve_load_match
+
+        # Exactly the row the guard will later read (raw_text = latest_body).
+        row = {"id": None, "parsed_data": dict(parsed), "source_subject": subject, "raw_text": latest_body}
         with transaction() as conn:
-            return resolve_label_identity(conn, evidence).status
+            if routed_load_id is None:
+                authority = resolve_customer_authority(conn, row)
+                if authority.customer is None:
+                    return None, None, None
+                match = resolve_load_match(tokens, dict(parsed), subject, latest_body, conn=conn,
+                                           confirmed_customer=authority.customer)
+                if match.outcome != "unique_match":
+                    return None, None, None
+                routed_load_id = match.load_id
+            state, basis = email_load_action_state(conn, row, routed_load_id)
+            return routed_load_id, state, basis
     except Exception:
-        return "unavailable"
+        return routed_load_id, "blocked", "lookup_unavailable"
 
 
 def build_operations_email_classification(
@@ -4439,15 +4458,28 @@ def _prepare_operations_email_record(message: dict, *, pre_saved_attachments: li
             # Without the raw spellings, normalized labels must not decide
             # customer identity (see customer_evidence).
             parsed["_customer_raw_evidence_unavailable"] = True
-    # An actionable existing-load match needs one customer identity. The
-    # classifier scopes by the Python key, which merges labels PostgreSQL
-    # keeps distinct (e.g. U+00A0); resolve the explicit labels the way the
-    # command guard does and route conflicts, ambiguity or a lookup outage
-    # to review with no matched load (so no load action is offered).
-    if triage.get("matched_load_id") is not None or classification.get("matched_load_id") is not None:
-        identity_status = _email_customer_identity_status(parsed, subject, raw_body)
-        if identity_status in {"conflicting", "ambiguous", "unavailable"}:
-            note = f"Customer labels need review ({identity_status}); no load is matched."
+        else:
+            # No identity-sensitive character in the body: the normalized
+            # labels are the original spellings.
+            parsed["_customer_raw_evidence_equivalent"] = True
+    # An actionable existing-load match needs one customer identity, decided
+    # by the command guard's own resolve_customer_authority over the same
+    # evidence (email labels with provenance, attachment claims). Conflicts,
+    # ambiguity or a lookup outage route to review with no matched load.
+    # (Unconfirmed authority keeps its routing hint; the detail API offers
+    # update_existing_load only once authority resolves.)
+    routed_load_id = int_or_none(triage.get("matched_load_id"))
+    if routed_load_id is None:
+        routed_load_id = int_or_none(classification.get("matched_load_id"))
+    routed_load_id, action_state, identity_status = _email_load_routing(
+        parsed, subject, latest_body, routed_load_id, classification.get("tokens") or {},
+    )
+    if routed_load_id is not None and action_state == "authorized":
+        triage["matched_load_id"] = routed_load_id
+        classification["matched_load_id"] = routed_load_id
+    if routed_load_id is not None:
+        if action_state in {"blocked", "not_owner"}:
+            note = f"Customer evidence needs review ({identity_status}); no load is matched."
             triage["matched_load_id"] = None
             classification["matched_load_id"] = None
             triage["work_queue"] = "Review"

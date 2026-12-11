@@ -141,12 +141,19 @@ def _normalize_text(text: str) -> str:
 
 
 def _normalize_structure_only(text: str) -> str:
-    """_normalize_text without its 1:1 character maps (U+00A0 -> space,
-    en/em dash -> "-"): the same line structure, the original characters.
-    Keep in step with _normalize_text."""
-    normalized = str(text or "").replace("\u200b", "")
-    normalized = re.sub(r"<br\s*/?>", "\n", normalized, flags=re.I)
-    return normalized
+    """_normalize_text without any character rewriting: only its line
+    structure change (<br> -> newline) is applied, so the original
+    characters survive - including U+00A0, en/em dashes and U+200B (zero
+    width space), each of which can distinguish customer-master records.
+    None of the dropped steps changes the line count, so lines stay aligned
+    with _normalize_text. Keep in step with _normalize_text."""
+    return re.sub(r"<br\s*/?>", "\n", str(text or ""), flags=re.I)
+
+
+def normalize_label_text(value: str | None) -> str:
+    """The character rewriting _normalize_text applies, for a single label
+    (U+00A0 -> space, en/em dash -> "-", U+200B removed)."""
+    return _normalize_text(str(value or ""))
 
 
 def latest_message_raw_text(body: str | None) -> str | None:
