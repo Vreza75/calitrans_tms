@@ -170,16 +170,20 @@ def test_nbsp_and_regular_space_labels_are_conflicting(env):
     env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": NBSP_A}), 409, "conflicting_customer")
 
 
-def test_email_body_nbsp_label_is_canonicalized_by_the_parser(env):
-    """Documented pre-existing behaviour: the canonical email extractor maps
-    U+00A0 to a space (HTML &nbsp;), so an email-body label typed with NBSP
-    denotes the regular-space customer and is checked as that identity."""
+def test_historical_email_body_nbsp_label_needs_dispatcher_confirmation(env):
+    """A record without ingestion-time raw evidence (historical): the email
+    extractor reads the label only after normalization (U+00A0 -> space), so
+    "Harbor Logistics" could have named either master record. It no longer
+    silently denotes the regular-space customer (2026-12-11, F1): neither
+    load is updatable until a dispatcher confirms the customer."""
     env.customer(NBSP_A)
     env.customer(SPACE_B)
     booking = _booking()
     load_a = env.load(booking, NBSP_A)
     intake = env.intake(f"Customer: {NBSP_A}\n" + _weak_update(booking))
-    env.blocked(lambda: _update(env, intake, load_a), 409, "customer_mismatch")
+    env.blocked(lambda: _update(env, intake, load_a), 409, "customer_provenance_unverified")
+    assert env.post(intake, "confirm-customer", {"customer": NBSP_A}).status_code == 200
+    assert _update(env, intake, load_a).status_code == 200
 
 
 def test_stale_confirmation_is_rejected_and_reconfirmation_restores_same_id_updates(env):

@@ -266,7 +266,8 @@ def test_f4_labels_naming_two_master_customers_route_to_review(env, tmp_path):
     matched, queue, actions = _routing(env, intake)
     assert (matched, queue) == (None, "Review")
     assert "update_existing_load" not in actions
-    assert _parsed(env, intake)["_customer_identity_review"] == "conflicting"
+    # The marker records the command guard's own basis (one shared decision).
+    assert _parsed(env, intake)["_customer_identity_review"] == "conflicting_customer"
     # The manual link stays offered for an unmatched item, and the guard refuses it.
     _refused(env, lambda: env.post(intake, "link-load", {"load_id": load_b}), "conflicting_customer")
 
@@ -293,7 +294,7 @@ def test_f4_identity_lookup_outage_at_ingestion_routes_to_review(env, tmp_path, 
     intake = ingest(env, tmp_path, f"Please update the delivery.\nCustomer: {SPACE_B}\nBooking Number: {booking}\n")
     matched, queue, actions = _routing(env, intake)
     assert (matched, queue) == (None, "Review") and "update_existing_load" not in actions
-    assert _parsed(env, intake)["_customer_identity_review"] == "unavailable"
+    assert _parsed(env, intake)["_customer_identity_review"] == "lookup_unavailable"
 
 
 # --- F5: ownership-lookup outage classification -----------------------------
