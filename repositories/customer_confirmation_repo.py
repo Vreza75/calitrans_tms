@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import unicodedata
 from typing import Any
 
@@ -30,32 +31,46 @@ def _identity_key_sql(expression: str) -> str:
     )
 
 
-# Advisory-lock class shared with database/customer_identity_lock_migration.sql.
-CUSTOMER_IDENTITY_LOCK_CLASS = 742101
+# Customer-master identity lock, shared with
+# database/customer_master_lock_migration.sql (class, key).
+CUSTOMER_MASTER_LOCK = (742101, 0)
+# Bounded wait for the lock before a retryable failure.
+CUSTOMER_MASTER_LOCK_WAIT_SECONDS = 5.0
 
 
-def lock_customer_identities(conn, names) -> None:
-    """Take, until the transaction ends, a SHARED advisory lock on the
-    customer-identity key group of each name (customer_identity_lock_key:
-    every customer-master name that identity matching or ingestion
-    normalization can treat as the same customer shares a key).
+class CustomerMasterBusy(RuntimeError):
+    """The customer-master lock could not be taken within the bounded wait.
+    Retryable: nothing was written."""
 
-    Customer-master inserts, renames and deletes take the EXCLUSIVE lock on
-    their old and new keys (trigger customers_identity_lock), so once these
-    are held no record can enter, leave or change within the groups this
-    decision reads until it commits, and a write already in flight is
-    waited for: the decision then sees its committed result. Only those
-    key groups are serialized - never the table. Locks are taken in key
-    order; shared locks never conflict with each other. Fails (and the
-    caller fails closed) if the migration is missing."""
-    names = sorted({safe_str(name) for name in names or () if safe_str(name).strip()})
-    if not names:
-        return
-    conn.execute(text("""
-        select count(pg_advisory_xact_lock_shared(:class, key))
-        from (select distinct customer_identity_lock_key(name) as key
-              from unnest(cast(:names as text[])) as name order by 1) ordered
-    """), {"class": CUSTOMER_IDENTITY_LOCK_CLASS, "names": names})
+
+def _take_customer_master_lock(conn, function: str, wait_seconds: float | None) -> None:
+    deadline = time.monotonic() + (CUSTOMER_MASTER_LOCK_WAIT_SECONDS if wait_seconds is None else wait_seconds)
+    while True:
+        if conn.execute(text(f"select {function}(:class, :key)"),
+                        {"class": CUSTOMER_MASTER_LOCK[0], "key": CUSTOMER_MASTER_LOCK[1]}).scalar_one():
+            return
+        if time.monotonic() >= deadline:
+            raise CustomerMasterBusy("customer master is busy; retry")
+        time.sleep(0.05)
+
+
+def lock_customer_master_shared(conn, wait_seconds: float | None = None) -> None:
+    """For an Inbox customer-authority decision: hold the customer-master
+    lock SHARED until the transaction ends. Take it right after the intake
+    row lock and before any load or customer row lock. Decisions never
+    block each other; customer-identity writes (INSERT, rename, DELETE,
+    TRUNCATE) cannot run while it is held, and a write in flight is waited
+    for (bounded) and then seen. Raises CustomerMasterBusy."""
+    _take_customer_master_lock(conn, "pg_try_advisory_xact_lock_shared", wait_seconds)
+
+
+def lock_customer_master_for_write(conn, wait_seconds: float | None = None) -> None:
+    """For a customer-master writer: take the lock EXCLUSIVE as the first
+    statement of its transaction, waiting (bounded) for in-flight Inbox
+    decisions. Without it, the customers_master_write_guard trigger fails
+    the write at once (SQLSTATE 55P03) while a decision holds the lock.
+    Raises CustomerMasterBusy."""
+    _take_customer_master_lock(conn, "pg_try_advisory_xact_lock", wait_seconds)
 
 
 def find_customer_matches(conn, customer: str) -> list:

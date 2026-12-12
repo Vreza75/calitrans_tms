@@ -27,37 +27,40 @@ ACCOUNTING = AuthenticatedActor(actor="accountant@calitranscorp.com", role=Role.
 def test_dispatcher_cannot_edit_master_data_and_nothing_is_mutated():
     from application.admin.commands import upsert_customer
 
-    with mock.patch("db_client.execute") as execute:
+    with mock.patch("db_client.transaction") as transaction:
         with pytest.raises(AuthorizationError):
             upsert_customer(actor=DISPATCHER, company_name="Acme")
-    execute.assert_not_called()
+    transaction.assert_not_called()
 
 
 def test_accounting_cannot_edit_master_data():
     from application.admin.commands import upsert_customer
 
-    with mock.patch("db_client.execute") as execute:
+    with mock.patch("db_client.transaction") as transaction:
         with pytest.raises(AuthorizationError):
             upsert_customer(actor=ACCOUNTING, company_name="Acme")
-    execute.assert_not_called()
+    transaction.assert_not_called()
 
 
 @pytest.mark.parametrize("actor", [MANAGER, ADMIN], ids=lambda a: a.role.value)
 def test_manager_and_admin_can_edit_master_data(actor):
     from application.admin.commands import upsert_customer
 
-    with mock.patch("db_client.execute") as execute:
+    with mock.patch("db_client.transaction") as transaction, \
+            mock.patch("repositories.customer_confirmation_repo.lock_customer_master_for_write") as lock:
         upsert_customer(actor=actor, company_name="Acme")
-    execute.assert_called_once()
+    conn = transaction.return_value.__enter__.return_value
+    lock.assert_called_once_with(conn)            # the write lock comes first
+    conn.execute.assert_called_once()
 
 
 def test_upsert_customer_requires_company_name():
     from application.admin.commands import upsert_customer
 
-    with mock.patch("db_client.execute") as execute:
+    with mock.patch("db_client.transaction") as transaction:
         with pytest.raises(ValidationError):
             upsert_customer(actor=ADMIN, company_name="   ")
-    execute.assert_not_called()
+    transaction.assert_not_called()
 
 
 def test_create_driver_denied_for_dispatcher_zero_mutation():

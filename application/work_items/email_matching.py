@@ -142,10 +142,6 @@ def resolve_label_identity(conn, evidence: CustomerEvidence) -> LabelIdentity:
     trusted = (*evidence.document_labels, *(evidence.email_labels if email_trusted else ()))
     unreliable = (*(() if email_trusted else evidence.email_labels), *evidence.unverified_document_labels)
     try:
-        # Freeze the customer-master key groups this decision reads (raw
-        # resolution, normalization candidates) until the transaction ends.
-        customer_confirmation_repo.lock_customer_identities(
-            conn, [spelling for label in evidence.verified_labels for spelling in label])
         if trusted:
             resolved = _resolve_labels(conn, trusted)
             if resolved.status != "resolved" or not unreliable:
@@ -238,11 +234,6 @@ def require_load_ownership(conn, authority: CustomerAuthority, load_id: int, *, 
     """
     try:
         status, owner_id, stored = customer_confirmation_repo.load_customer_ownership(conn, load_id, lock=lock)
-        if stored.strip():
-            # The load is locked (command path); freeze its owner's key group
-            # and re-resolve inside it.
-            customer_confirmation_repo.lock_customer_identities(conn, [stored, authority.customer])
-            status, owner_id = customer_confirmation_repo.resolve_customer_id(conn, stored)
         expected = authority.customer_id
         label_status = "resolved"
         if expected is None:
@@ -301,8 +292,6 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
         return CustomerAuthority(None, unconfirmed, evidence)
     try:
         confirmation = customer_confirmation_repo.latest_confirmation(conn, int(row["id"]))
-        if confirmation is not None:
-            customer_confirmation_repo.lock_customer_identities(conn, [confirmation.get("customer")])
     except Exception:
         return CustomerAuthority(None, "lookup_unavailable", evidence)
     if confirmation is None or not _confirmation_role_authorized(confirmation.get("role")):
@@ -319,10 +308,6 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
         return CustomerAuthority(None, "customer_unconfirmed", evidence)
     try:
         record = customer_confirmation_repo.get_customer(conn, customer_id)  # row locked FOR SHARE
-        if record is not None:
-            # The record's current key group too (it may differ from the
-            # name stored with the confirmation).
-            customer_confirmation_repo.lock_customer_identities(conn, [record["company_name"]])
     except Exception:
         return CustomerAuthority(None, "lookup_unavailable", evidence)
     if record is None or confirmation_ineligibility(label, int(record["id"])) is not None:
@@ -410,7 +395,6 @@ def require_supplied_customers_match(conn, authority: CustomerAuthority, supplie
     if not labels:
         return
     try:
-        customer_confirmation_repo.lock_customer_identities(conn, [s for label in labels for s in label])
         claimed = _resolve_labels(conn, labels)
     except Exception:
         raise ConflictError(review_reason("lookup_unavailable"))
@@ -449,8 +433,24 @@ def require_email_load_match(
         raise NotFoundError(f"Work item {work_item_id} not found.")
     if row["source"] not in EMAIL_INTAKE_SOURCES:
         return None
-
+    lock_customer_master(conn)
     return _email_load_decision(conn, row, supplied=approved_fields or {}, load_id=load_id, lock=True)
+
+
+def lock_customer_master(conn) -> None:
+    """Hold the customer-master identity lock SHARED for this command's
+    transaction (repositories.customer_confirmation_repo
+    .lock_customer_master_shared): right after the intake row lock, before
+    any load or customer row lock, so customer INSERT, rename, DELETE and
+    TRUNCATE cannot change the decision before it commits. A write in
+    flight is waited for (bounded); then the action fails as retryable
+    customer_master_busy with zero writes."""
+    try:
+        customer_confirmation_repo.lock_customer_master_shared(conn)
+    except customer_confirmation_repo.CustomerMasterBusy as exc:
+        raise ConflictError("Customer master is being changed; retry the action (customer_master_busy).") from exc
+    except Exception as exc:
+        raise ConflictError(review_reason("lookup_unavailable")) from exc
 
 
 def _email_load_decision(conn, row, *, supplied: dict[str, Any], load_id: int | None, lock: bool) -> str:

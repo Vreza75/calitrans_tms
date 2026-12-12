@@ -22,6 +22,7 @@ from application.exceptions import AuthorizationError, ConflictError, NotFoundEr
 from application.work_items.email_matching import (
     EMAIL_INTAKE_SOURCES,
     confirmation_ineligibility,
+    lock_customer_master,
     evidence_fingerprint,
     resolve_label_identity,
     customer_key,
@@ -81,6 +82,10 @@ def confirm_work_item_customer(
         if not account or not account["is_active"] or not _role_can_confirm(account["role"]):
             raise AuthorizationError("Your account is not currently authorized to confirm customers.")
 
+        # Customer-master identity is frozen from here to commit: the
+        # eligibility decided below is still true when the confirmation
+        # commits (no INSERT, rename, DELETE or TRUNCATE in between).
+        lock_customer_master(conn)
         evidence = email_customer_evidence(
             dict(row["parsed_data"] or {}), row["source_subject"] or "", row["raw_text"] or "",
         )
@@ -93,10 +98,6 @@ def confirm_work_item_customer(
 
         # P2-01: customer-master identity is decided in PostgreSQL only; the
         # stable ID is the authority and its canonical name is persisted.
-        # resolve_label_identity above froze the evidence's customer-master
-        # key groups; freeze the typed name's too, so the record chosen here
-        # cannot be renamed, deleted or joined by another until commit.
-        customer_confirmation_repo.lock_customer_identities(conn, [typed])
         matches = customer_confirmation_repo.find_customer_matches(conn, typed)
         if len(matches) != 1:
             raise ConflictError(review_reason("customer_not_found" if not matches else "customer_ambiguous"))
