@@ -136,3 +136,50 @@ def test_preview_one_character_short_of_the_limit_is_complete():
     legacy = _attachment(_label("Harbor Logistics", "document"), version=None, preview=preview)
     evidence = customer_evidence({"_operations_attachments": legacy}, [], has_text=True)
     assert evidence.document_labels == ((NBSP_A, "Harbor Logistics"),)
+
+
+# --- Round 6: completeness is judged on the stored preview, untrimmed -----
+
+def _preview_of(length, last=""):
+    head = f"DELIVERY ORDER\nCustomer: {NBSP_A}\n"
+    return head + "x" * (length - len(head) - len(last)) + last
+
+
+@pytest.mark.parametrize("length, last, complete", [
+    (1799, "", True),
+    (1799, "\n", True),          # a complete text may end in a newline
+    (1800, "", False),
+    (1800, "\n", False),         # trimming used to make this 1,799: complete
+    (1800, " ", False),
+    (1800, "\t \n", False),
+    (1801, "", False),           # longer than any stored preview: never complete
+])
+def test_preview_completeness_boundaries(length, last, complete):
+    preview = _preview_of(length, last)
+    assert len(preview) == length
+    legacy = _attachment(_label("Harbor Logistics", "document"), version=None, preview=preview)
+    evidence = customer_evidence({"_operations_attachments": legacy}, [], has_text=True)
+    if complete:
+        assert evidence.document_labels == ((NBSP_A, "Harbor Logistics"),)
+    else:
+        assert evidence.document_labels == ()
+        assert evidence.unverified_document_labels == (("Harbor Logistics", "Harbor Logistics"),)
+
+
+def test_label_truncated_at_the_boundary_is_never_read():
+    from services.load_matching_service import ATTACHMENT_PREVIEW_CHARS
+
+    cut = "Customer: Harbor Log"
+    preview = "DELIVERY ORDER\n" + "x" * (ATTACHMENT_PREVIEW_CHARS - 16 - len(cut)) + "\n" + cut
+    assert len(preview) == ATTACHMENT_PREVIEW_CHARS
+    legacy = _attachment(version=None, preview=preview)          # older code stored no claim
+    evidence = customer_evidence({"_operations_attachments": legacy}, [], has_text=True)
+    assert evidence.document_labels == () and evidence.unverified_document_labels == ()
+    assert evidence.status != "verified"
+
+
+def test_non_string_preview_is_missing_evidence():
+    legacy = _attachment(_label("Harbor Logistics", "document"), version=None, preview=None)
+    legacy[0]["text_preview"] = ["not", "text"]
+    evidence = customer_evidence({"_operations_attachments": legacy}, [], has_text=True)
+    assert evidence.document_labels == ()

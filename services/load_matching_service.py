@@ -387,12 +387,16 @@ def _attachment_customer_candidates(attachment: dict) -> list[dict]:
                  if isinstance(c, dict) and c.get("field") == "Customer"]
     if _provenance_version(attachment, "customer_provenance_version") >= CUSTOMER_PROVENANCE_VERSION:
         return [{**c, "_document_trusted": True} for c in persisted]
-    preview = safe_str(attachment.get("text_preview"))
-    revalidated = []
     # text_preview is attachment_text[:ATTACHMENT_PREVIEW_CHARS]: only a
     # shorter preview is provably the complete text. A full-length one may
     # hide claims beyond it or cut a label at its end, so it proves nothing
     # about the document's identity: its persisted claims stay unverified.
+    # Completeness is judged on the stored value exactly as persisted:
+    # trimming first (safe_str) would turn a full-length preview ending in
+    # whitespace or a newline into a "complete" shorter one.
+    stored = attachment.get("text_preview")
+    preview = stored if isinstance(stored, str) else ""
+    revalidated = []
     if preview.strip() and len(preview) < ATTACHMENT_PREVIEW_CHARS:
         revalidated = [
             {**c, "source": "document", "_document_trusted": True}
