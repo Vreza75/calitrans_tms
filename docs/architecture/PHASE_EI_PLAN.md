@@ -855,12 +855,16 @@ decided from it. The parser and the classification text are unchanged.
    are trusted per attachment (current contract version, or revalidated
    against the attachment's persisted source text).
 11. **Customer-master changes are serialized with customer authority**
-   (round 5). Every decision takes transaction-scoped shared advisory
-   locks on the customer-identity key groups it reads
-   (`lock_customer_identities`). Every customer-master insert, rename or
-   delete takes the exclusive lock on its old and new keys, through the
-   `customers_identity_lock` trigger. Only a historical attachment preview
-   shorter than 1,800 characters is complete source evidence.
+   (round 6 design, replacing round 5).
+   - Every Inbox command decision holds one customer-master advisory lock
+     SHARED, from right after its intake row lock to commit
+     (`lock_customer_master`).
+   - Customer-identity writes need it EXCLUSIVE. A statement trigger only
+     tries the lock and never waits (SQLSTATE 55P03, retryable).
+     Application writers wait for it, bounded, before their first row
+     lock.
+   - Only a historical attachment preview whose stored, untrimmed value is
+     shorter than 1,800 characters is complete source evidence.
 10. **Confirmations are revalidated at every command** (round 4). The
    confirmed record must still exist and still be a customer the current
    evidence could denote (`confirmation_ineligibility`, shared by the
@@ -1041,6 +1045,10 @@ open. See "PR #29: review round 4" below.
 *Round 5 (2026-12-12):* review of `c2ff6c4` returned HOLD on F1
 (customer-master TOCTOU) and F2 (historical attachment preview). See
 "PR #29: review round 5" below.
+*Round 6 (2026-12-12):* review of `16327cd` returned HOLD on F1 (round-5
+lock deadlock), F2 (preview trimmed before the completeness check) and the
+migration. See "PR #29: review round 6" below. The round-6 design
+**replaces** the round-5 migration and needs owner approval.
 
 | Finding | At `350bee0` | Now |
 |---|---|---|
@@ -1676,8 +1684,12 @@ The new tests fail **8 of 18** at `c2ff6c4`.
 - **Fail closed if the migration is missing.** Without the migration, the
   key function does not exist and decisions fail as `lookup_unavailable`.
 
-**Database change** (`database/customer_identity_lock_migration.sql`, added
-to `MIGRATION_ORDER` after `schema.sql`):
+**Database change: superseded in round 6.** The round-5 migration below
+deadlocked and is replaced by `customer_master_lock_migration.sql` (see
+round 6). Its original disclosure is kept for history.
+
+**Round-5 database change** (`database/customer_identity_lock_migration.sql`,
+since removed):
 - *Purpose:* the serialization described above.
 - *SQL:* one SQL function, one trigger function, one trigger; idempotent
   (`create or replace`, `drop trigger if exists`).
@@ -1758,6 +1770,178 @@ F3 locking and atomicity, F4 stale-match protection, F5 lookup handling,
 actor authorization, movement idempotency and the PR #30 exact-ID
 safeguards are unchanged, and their suites are part of the combined
 certification.
+
+## PR #29: review round 6, lock architecture and preview completeness (2026-12-12)
+
+Review of `16327cdfd0107c2454eed1aa8a36b71199dbb559`: **F1 open, F2 open,
+migration HOLD, EI-1A technical HOLD.**
+
+### Reproduction at `16327cd`
+
+| Case | Result |
+|---|---|
+| F1: legacy label, B confirmed. The update holds its per-name shared advisory lock; a customer-only `update customers set company_name = 'Bravo Freight' where id = B` starts | **Deadlock.** PostgreSQL locks the target row *before* a BEFORE ROW trigger runs. So the writer held B's row and waited in the trigger for the exclusive advisory lock, while the command held the shared advisory lock and waited for B's row (`get_customer ... FOR SHARE`). PostgreSQL aborted the writer (`40P01 deadlock detected`); the command returned 200. Reordering locks inside a row trigger cannot fix this, because the row lock always comes first. |
+| F2: a historical (`8f8cc42`) document whose 1,800-character preview ends in `\n`, or in a space | `safe_str` trimmed the stored preview to 1,799 characters before the completeness check, so a partial preview counted as complete. **Update: 200** (with "Harbor Logistics" beyond the preview). |
+
+Of the new boundary regressions, 4 genuine-MIME and 3 unit tests fail at
+`16327cd`. The concurrency probes target the new lock interface and do not
+run there; the deadlock above is the reproduction.
+
+### F1: lock architecture
+
+Customer-master write paths found:
+- `application.admin.commands.upsert_customer`, the live admin page:
+  `insert ... on conflict (company_name) do update` of contact columns;
+- `pages_app/admin.py::_upsert_customer`, the same SQL on the legacy page,
+  which is not routed;
+- `scripts/sample_data.py` (synthetic data).
+
+The application never renames or deletes customers; those happen only
+through SQL or the database console.
+
+| Option | Assessment |
+|---|---|
+| Round 5: per-name advisory lock taken in a BEFORE ROW trigger | **Rejected.** It deadlocks, as reproduced: the row lock precedes the trigger. |
+| 1. Advisory lock taken by every writer before its writes | Correct ordering, but enforced only by convention. A writer that forgets races silently. |
+| 2. Statement-level BEFORE trigger that *waits* for an exclusive lock | Fires before the statement's row locks, but a writer that already holds a `loads` row (loads-before-customers) still closes a cycle with a command waiting for that row. A statement trigger also cannot see which names change, so the lock must be global. |
+| 3. SERIALIZABLE transactions with bounded retry | SSI only protects transactions that all run SERIALIZABLE. The application's writers and commands run READ COMMITTED (`db_client`), so the change would be broad. Rejected. |
+| **Chosen: 1 + 2 combined, with a try-only trigger** | One global advisory lock (class 742101, key 0). Commands take it SHARED, waiting up to 5 s and otherwise failing with a retryable 409 `customer_master_busy`. A statement-level BEFORE trigger (INSERT, UPDATE OF company_name, DELETE, TRUNCATE) **only tries** it EXCLUSIVE and raises 55P03 if any decision holds it. Application writers take it EXCLUSIVE first, waiting up to 5 s. |
+
+**Why there is no cycle.** A process can only be part of a deadlock while
+it is waiting for something.
+- The trigger never waits.
+- A cooperative writer waits only at its first statement, while it holds
+  no row locks.
+- A command waits for the advisory lock while holding only its intake row
+  (and draft or account rows). Customer writers never touch those.
+- Every lock a command waits for after taking the advisory lock (load row,
+  customer rows) is held by transactions that either never wait (writers
+  whose trigger fails) or never need a command's locks.
+
+**Phantoms and group changes** (inserts, renames into or out of a group,
+deletes, truncate) are all covered, because the lock is global. Updates of
+other columns (contact, email, phone) are not affected.
+
+**Scope of serialization.** Customer-identity writes and Inbox command
+decisions exclude each other for the length of a command transaction
+(milliseconds). Commands never block each other, and read paths (detail
+view, ingestion routing) take no lock. This fits a single-dispatcher
+operation; per-name granularity would need application-computed keys that
+the trigger can only check, not take.
+
+**Code:**
+- `database/customer_master_lock_migration.sql`. It has a new name so a
+  database that applied the round-5 file still runs it, and it drops the
+  round-5 objects.
+- `customer_confirmation_repo.lock_customer_master_shared` and
+  `lock_customer_master_for_write` (bounded polling with
+  `pg_try_advisory_xact_lock*`; `CustomerMasterBusy`).
+- `email_matching.lock_customer_master`, called in
+  `require_email_load_match` right after the intake row lock, and in
+  `confirm_work_item_customer` after the intake and account locks. It
+  covers update, link, create, document update and confirm.
+- `application.admin.commands.upsert_customer`: one transaction, write
+  lock first. A busy lock gives a `ConflictError`.
+- The round-5 per-name calls are removed.
+
+**Deadlock handling.** A deadlock is a controlled, retryable failure (40P01
+rolls back), never a success. No probe deadlocks.
+
+### F2: preview completeness
+
+`text_preview` is compared to the limit exactly as stored (a string,
+untrimmed) before any transformation:
+- shorter than 1,800 characters: complete;
+- 1,800 or longer (including a trailing newline or space, and anything over
+  the limit): partial, so its claims stay unverified and nothing is read
+  from it;
+- a value that is not a string: no evidence.
+
+Current-version attachments are parsed in full and unchanged. Complete
+historical documents keep their workflow.
+
+### Migration safety: `database/customer_master_lock_migration.sql`
+
+- **Purpose:** serialize customer-identity writes with Inbox customer
+  decisions, without wait cycles.
+- **SQL:** one trigger function `customer_master_write_guard()` and one
+  statement trigger `customers_master_write_guard`. The migration also drops
+  the round-5 objects if present. It is idempotent.
+- **Database impact:** no table, column, index or data change. Customer
+  INSERT, UPDATE OF company_name, DELETE and TRUNCATE statements try one
+  advisory lock (microseconds).
+- **Existing data:** unchanged.
+- **Behaviour change for writers:**
+  - Under contention, a customer write outside the application fails at
+    once with SQLSTATE 55P03 (retry it). The admin page waits up to 5 s,
+    then asks the user to save again.
+  - Renames and deletes run through SQL should begin with
+    `select pg_advisory_xact_lock(742101, 0);` to wait instead.
+- **Deployment:** apply the migration (`scripts/run_migrations.py`)
+  *before* deploying this code. Without the trigger, Inbox commands still
+  take their shared lock, but customer writes are not serialized. Nothing
+  fails closed in that case, so the order matters.
+- **Rollback:**
+  `drop trigger if exists customers_master_write_guard on customers;
+  drop function if exists customer_master_write_guard();`, then delete the
+  file's row from `schema_migrations` if it is ever to be re-applied.
+  Rolling back only the code is safe; rolling back only the migration
+  leaves the race of round 5 open. Neither affects data.
+- **Files:**
+  - the migration, `scripts/run_migrations.py` and
+    `tests/test_migration_runner.py`;
+  - `repositories/customer_confirmation_repo.py`,
+    `application/work_items/email_matching.py`,
+    `application/work_items/customer_confirmation.py` and
+    `application/admin/commands.py`;
+  - the tests.
+- **Test plan:** combined disposable certification (applies every
+  migration; the runner test covers idempotency) and the concurrency probes
+  below.
+- **Owner approval required:** this replaces the round-5 migration design.
+  PR #29 stays a draft.
+
+### Regressions
+
+`test_ei1a_round5_customer_master_concurrency.py` (now 9 deterministic
+probes). Each write is classified as committed, busy, lock_timeout or
+deadlock, and a deadlock is a failure:
+- customer-only rename, delete and phantom insert during a validated update
+  and link: busy at once (non-cooperative), busy after a bounded wait
+  (cooperative). The command commits; an exact retry succeeds; the rename
+  then commits and the confirmation becomes stale;
+- renames into and out of the label's group, a phantom insert and a delete
+  during a validated confirmation: busy;
+- a rename during a validated create: busy;
+- a loads-before-customers writer, both interleavings (the command holding
+  the lock, or the writer holding the load row): the writer is busy and
+  rolls back, and the command returns 200;
+- a customers-then-loads cooperative writer in flight: the command waits,
+  then is stale with zero writes;
+- a long writer: the command fails with a retryable 409
+  `customer_master_busy`, zero writes, and a retry succeeds;
+- an admin `upsert_customer` during an Inbox command: it waits, then saves.
+
+`test_ei1a_round5_historical_attachment_preview.py` (now 17): adds a
+1,800-character preview ending in newline or space (both revisions, with a
+claim beyond it or a single claim) and a complete 1,799-character preview.
+
+`test_ei1a_customer_provenance.py` (now 30): boundaries 1,799, 1,800 and
+1,801; trailing newline, space and mixed whitespace; a truncated label; a
+preview that is not a string.
+
+`test_phase5b_command_authorization.py`: the admin customer write takes the
+lock first.
+
+| Check | Result |
+|---|---|
+| Combined disposable-PostgreSQL certification | **524 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,787 passed, 561 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
 
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 

@@ -135,15 +135,34 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Review round 6: lock architecture and preview completeness
+(2026-12-12).** Review of `16327cd` returned HOLD on F1, F2 and the
+migration.
+- **F1:** the round-5 row trigger deadlocked a customer-only rename against
+  an update (the row lock precedes a BEFORE ROW trigger). It is replaced by
+  `customer_master_lock_migration.sql`. Inbox commands hold one global
+  advisory lock SHARED from right after the intake lock; a statement
+  trigger only *tries* it EXCLUSIVE (55P03, retryable); the admin writer
+  waits for it first. There is no wait cycle.
+- **F2:** preview completeness is judged on the stored, untrimmed value.
+
+The new migration replaces the round-5 one and **needs owner approval**.
+Apply it before deploying this code. PR #29 stays a draft.
+
+Evidence:
+- Combined certification: 524 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,787 passed.
+
+Details: "PR #29: review round 6" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Review round 5: customer-master TOCTOU and historical previews
 (2026-12-12).** Review of `c2ff6c4` returned HOLD on F1 and F2. Both are
 reproduced and now closed:
 - **F1:** an in-flight customer rename made a stale candidate set authorize
   a now-ineligible customer (200). Inbox decisions now take shared advisory
   locks per customer-identity key group, and customer-master writes take
-  exclusive ones through a trigger (new migration
-  `customer_identity_lock_migration.sql`; apply it before deploying this
-  code).
+  exclusive ones through a trigger (round-5 migration, superseded in round 6).
 - **F2:** a full-length (1,800-character) historical preview no longer
   proves a document's identity; only a complete preview revalidates.
 
