@@ -135,6 +135,27 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Review round 4: F1 and F2 with confirmation freshness (2026-12-12).**
+Review of `241e9e7` closed F4 and kept F1 and F2 open. Both were reproduced
+with records written by the actual older ingestion code (`8f8cc42`,
+`5e1c683`) in the same disposable database, and are now closed:
+- **F1:** a historical email label never authorizes, whatever the current
+  number of matching customer-master records; it only limits confirmation.
+  Confirmations are revalidated against the current evidence at every
+  command (`confirmation_ineligibility`); a renamed-away or deleted
+  customer is `customer_confirmation_stale`.
+- **F2:** provenance is kept per source. Attachments are trusted per
+  attachment (current version, or revalidated against their persisted
+  `text_preview`), so unreliable email labels cannot override them.
+
+Evidence:
+- New tests: 15 (11 fail on `241e9e7`).
+- Combined certification: 498 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,776 passed.
+
+Details: "PR #29: review round 4" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Review round 3: F1, F2 and F4 (2026-12-12).** Review of `c6f8cb0`
 returned HOLD on F1, F2 and F4. All were reproduced with records written by
 earlier revisions (git worktrees ingesting genuine MIME into the same

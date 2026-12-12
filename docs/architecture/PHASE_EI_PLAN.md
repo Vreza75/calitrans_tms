@@ -848,7 +848,17 @@ decided from it. The parser and the classification text are unchanged.
    (`_customer_provenance_version`, `CUSTOMER_PROVENANCE_VERSION`); older
    markers are revalidated, never trusted. Losing the email's raw spelling
    downgrades only the email labels: document labels still decide, and the
-   downgraded labels still limit confirmation.
+   downgraded labels still limit confirmation. *Round 4:* provenance is
+   kept per evidence source. An email label without established original
+   spelling never establishes identity, however many customer-master
+   records match it today; it only limits confirmation. Document labels
+   are trusted per attachment (current contract version, or revalidated
+   against the attachment's persisted source text).
+10. **Confirmations are revalidated at every command** (round 4). The
+   confirmed record must still exist and still be a customer the current
+   evidence could denote (`confirmation_ineligibility`, shared by the
+   confirm command and `resolve_customer_authority`). Otherwise the
+   confirmation is `customer_confirmation_stale`.
 9. **Every trustworthy claim joins one decision.** Email labels and
    document labels from persisted attachments form a single evidence pool.
    `resolve_customer_authority` decides it for the command guard, Inbox
@@ -1019,6 +1029,8 @@ synthetic records. **All five were still open; all five are now closed.**
 returned F1, F2 and F4 as HOLD. See "PR #29: review round 2" below.
 *Round 3 (2026-12-12):* review of `c6f8cb0` again returned F1, F2 and F4 as
 HOLD. See "PR #29: review round 3" below.
+*Round 4 (2026-12-12):* review of `241e9e7` closed F4 and kept F1 and F2
+open. See "PR #29: review round 4" below.
 
 | Finding | At `350bee0` | Now |
 |---|---|---|
@@ -1460,6 +1472,141 @@ Updated tests:
 F3 locking and atomicity, F5 lookup-outage handling, current-actor
 authorization, movement idempotency and the PR #30 exact-ID safeguards are
 unchanged; their suites are part of the combined certification.
+
+## PR #29: review round 4, F1 and F2 with confirmation freshness (2026-12-12)
+
+Review of `241e9e757886b9ff53a86ce56359e23f748663e0`:
+- **Closed:** master integration, F3, F4 (stale-match validation) and F5.
+- **Still open (P2):** F1 and F2, including confirmation freshness.
+
+**Method.** Historical records are written by the actual older ingestion
+code into the same disposable database (`legacy_ingest.py`), from two
+revisions:
+- `8f8cc42`, the parent of `a827826`: no raw provenance at all, and
+  document candidates stored normalized with no `raw_value`;
+- `5e1c683`: an unversioned raw marker that lost U+200B.
+
+Current records use `mime_ingest.py`.
+
+**Reproduction at `241e9e7`:**
+
+| Case | Result |
+|---|---|
+| F1 rename (both revisions): label `Harbor<U+200B>Logistics`; A `Harbor<U+200B>Logistics` and B `HarborLogistics` mastered, so 409 at first; then A renamed to "Atlas Corp" | One matching record left, so the label was promoted. **Update of B's load: 200**, and `update_existing_load` offered. |
+| F1 freshness: three candidate records; B confirmed; B (and its load) renamed to "Bravo Freight" | The confirmation was not revalidated. **Update: 200.** |
+| F2 attachment-only (`8f8cc42`): document "Harbor<NBSP>Logistics" stored as "Harbor Logistics" | **Confirming B ("Harbor Logistics"): 200; update of B's load: 200.** |
+| F2, unreliable email label plus document (`8f8cc42`) | **Confirming B: 200.** |
+
+### F1: historical customer authority (CLOSED)
+
+- **No authority from the current number of matches.** An email label
+  without established original spelling (provenance `normalized_only`,
+  `legacy` or `unavailable`) is never identity evidence, even when exactly
+  one customer-master record matches it today.
+  - It resolves to `unverifiable` with the records it could be now
+    (`customer_provenance_unverified`).
+  - Renames, additions and deletions change only who may be confirmed,
+    never who is authorized.
+  - The collision-count authority of rounds 2 and 3 is removed.
+- **Independent evidence still decides.** A trusted label establishes
+  identity: an email label of current raw provenance, or a document label
+  (see F2).
+- **Confirmation freshness** (`confirmation_ineligibility`, one function).
+  The confirm command and `resolve_customer_authority` (every business
+  command, read paths included) both check the confirmed record against
+  the current evidence:
+  - a trusted label requires that same record;
+  - an unverified label requires one of its current candidates.
+
+  A deleted or no-longer-eligible record makes the confirmation
+  `customer_confirmation_stale`, with zero writes. Once the record is
+  eligible again, the confirmation authorizes again. Exact retries of a
+  valid command succeed.
+- **Current records are unaffected.** Their raw labels decide as before;
+  the same email from a historical revision needs confirmation.
+- **Behaviour change:** every historical email record whose label alone
+  used to authorize (one matching record, or an unversioned marker) now
+  needs dispatcher confirmation. This supersedes the round-2 and round-3
+  "one possible customer keeps authority" rule; those tests now assert
+  confirmation followed by success.
+- **Unmastered customers:** a historical label naming no master record
+  cannot be confirmed until the record exists.
+
+### F2: attachment authority (CLOSED)
+
+- **Provenance per evidence source.** `CustomerEvidence` keeps three sets
+  of labels apart: `email_labels` (with the email's provenance),
+  `document_labels` (trusted) and `unverified_document_labels`.
+  `resolve_label_identity` decides identity from the trusted labels alone.
+  - Unreliable email labels and unverified document labels can neither
+    downgrade, discard nor override a trusted claim.
+  - They must still be able to denote it (fail closed otherwise).
+  - Without any trusted claim, they only limit confirmation.
+- **Document provenance per attachment** (`attachment_customer_candidates`):
+  - Attachments saved now carry `customer_provenance_version`, and their
+    candidates keep the document's characters (`raw_value`).
+  - Attachments saved by earlier revisions are revalidated against the
+    original source text persisted with them (`text_preview`, the first
+    1,800 characters). The labels re-extracted from it are trusted.
+  - Persisted candidates the preview does not cover stay unverified.
+  - Without a preview, candidates stay unverified.
+  - Only attachments carry document candidates in production; the intake's
+    top-level `_field_candidates` come from the email.
+- **Results:**
+  - Document claims constrain confirmation (unrelated customers are
+    refused with `customer_evidence_mismatch`), routing and commands.
+  - Python-key contradictions between email and document fail closed as
+    `conflicting_customer`, with zero writes.
+  - Attachment-only and same-customer workflows work for both current and
+    historical records.
+
+### Shared contract and fixtures
+
+- **One provenance recorder.** `record_customer_provenance` in
+  `load_matching_service` is now the single writer of the email markers,
+  and ingestion calls it.
+- **Test fixtures.** Seeders that insert email intakes directly now call it,
+  so they represent current-code records (EI-1A commands, movement
+  integration, remediation, BIGINT, and both browser seeders). Seeders
+  meant as historical records keep no markers.
+- **Attachment fixtures.** Ownership and findings tests that seeded
+  document candidates at the intake's top level now seed them on an
+  attachment, which is where production stores them.
+
+### Regressions
+
+`test_ei1a_round4_historical_authority.py` (15 tests, cross-revision,
+complete snapshots):
+- rename never promotes (both revisions);
+- additions and deletions never promote (both revisions);
+- confirmation revalidated at every command (rename away gives stale,
+  rename back works again, exact retry);
+- deleted confirmed customer;
+- current records beside historical ones, with an exact retry;
+- historical attachment-only claim decides identity (both revisions);
+- an unreliable email label cannot override the document (both revisions);
+- conflicting email and document identities fail closed (both revisions);
+- an unverifiable historical document only constrains confirmation;
+- current attachment-only and same-customer workflows.
+
+`tests/test_ei1a_customer_provenance.py`: 19 unit tests (4 added).
+
+| Check | Result |
+|---|---|
+| New regressions at `241e9e7` | **11 failed**, 4 passed |
+| After the fixes | **15 passed**; unit tests **19 passed** |
+| Combined disposable-PostgreSQL certification | **498 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,776 passed, 535 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+F3 locking, F4 stale-match protection, F5 lookup handling, actor
+authorization, movement idempotency and the PR #30 exact-ID safeguards are
+unchanged, and their suites are part of the combined certification. There
+is no schema change.
 
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
