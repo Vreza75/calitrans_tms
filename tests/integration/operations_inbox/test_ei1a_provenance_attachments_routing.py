@@ -164,10 +164,18 @@ def test_f1_ambiguous_historical_record_requires_renewed_confirmation(env):
         assert conn.execute(text("select count(*) from customers where id = :i"), {"i": b_id}).scalar_one() == 1
 
 
-def test_f1_historical_record_with_one_possible_customer_keeps_authority(env):
+def test_f1_historical_record_with_one_possible_customer_needs_confirmation(env):
+    """Superseded in review round 4: one matching customer-master record
+    today proves nothing about the original spelling (a rename, addition or
+    deletion changes the count), so a historical label never authorizes on
+    its own. After confirmation the workflow continues."""
     env.customer(B)
     load_b = env.load(_booking(), B)
     intake = _historical(env, B, load_b)
+    _, _, _, actions = _state(env, intake)
+    assert "update_existing_load" not in actions
+    _refused(env, lambda: _update(env, intake, load_b), "customer_provenance_unverified")
+    assert env.post(intake, "confirm-customer", {"customer": B}).status_code == 200
     _, _, _, actions = _state(env, intake)
     assert "update_existing_load" in actions
     assert _update(env, intake, load_b).status_code == 200

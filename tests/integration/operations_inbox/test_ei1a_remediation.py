@@ -10,6 +10,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import event, text
 
+from services.load_matching_service import record_customer_provenance
+
 from application.auth.models import AuthenticatedActor, Role
 from application.exceptions import ConflictError
 from db_client import get_engine
@@ -52,6 +54,9 @@ def snapshot(engine):
 
 
 def _email_intake(engine, subject, body, parsed, request_type="Booking Update"):
+    # A current-code email record: the provenance markers ingestion writes.
+    parsed = dict(parsed)
+    record_customer_provenance(parsed, subject, body)
     with engine.begin() as conn:
         return conn.execute(text("""
             insert into order_intake (source, source_subject, raw_text, parsed_data, intake_status, request_type)

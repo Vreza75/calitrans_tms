@@ -14,6 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, text
 
+from services.load_matching_service import record_customer_provenance
+
 from api.main import app
 from application.auth.models import AuthenticatedActor, Role
 from application.auth.password import hash_password
@@ -79,14 +81,16 @@ class Booking:
 def _make(engine, *, booking=None, body=None, parsed_extra=None):
     booking = booking or f"EI-{uuid4().hex[:8].upper()}"
     parsed = {"Customer": CUSTOMER, "Booking Number": booking, "TYPE": "Export", **(parsed_extra or {})}
+    body = body or f"New booking\nBooking Number: {booking}\nCustomer: {CUSTOMER}\n"
+    # A current-code email record: the provenance markers ingestion writes.
+    record_customer_provenance(parsed, "New Booking", body)
     with engine.begin() as conn:
         intake = conn.execute(text("""
             insert into order_intake (source, source_subject, raw_text, parsed_data, intake_status,
                                       request_type, conversation_key)
             values ('operations_email', 'New Booking', :body, cast(:parsed as jsonb), 'Synced',
                     'New Booking', :b) returning id
-        """), {"body": body or f"New booking\nBooking Number: {booking}\nCustomer: {CUSTOMER}\n",
-               "parsed": json.dumps(parsed), "b": booking}).scalar_one()
+        """), {"body": body, "parsed": json.dumps(parsed), "b": booking}).scalar_one()
         conn.execute(text("""
             insert into order_intake_drafts (conversation_key, created_from_intake_id, last_intake_id,
                 container_qty, dispatcher_confirmed_at, customer, booking_number, service_flow, container_size,
@@ -279,12 +283,15 @@ def test_concurrent_single_and_child_approval_leave_exactly_one_mode(booking):
 
 def _follow_up(engine, booking, body=None):
     parsed = {"Customer": CUSTOMER, "Booking Number": booking}
+    body = body or f"Booking Number: {booking}\nWarehouse: Other Dock"
+    # A current-code email record: the provenance markers ingestion writes.
+    record_customer_provenance(parsed, "Re: booking", body)
     with engine.begin() as conn:
         return conn.execute(text("""
             insert into order_intake (source, source_subject, raw_text, parsed_data, intake_status, request_type)
             values ('operations_email', 'Re: booking', :body, cast(:p as jsonb), 'Synced', 'Booking Update')
             returning id
-        """), {"body": body or f"Booking Number: {booking}\nWarehouse: Other Dock", "p": json.dumps(parsed)}).scalar_one()
+        """), {"body": body, "p": json.dumps(parsed)}).scalar_one()
 
 
 def test_follow_up_update_and_explicit_link_to_one_child_are_ambiguous(booking, api):

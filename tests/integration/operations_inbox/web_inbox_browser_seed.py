@@ -95,7 +95,11 @@ def _authorized_email(conn, subject: str, booking: str, extra: dict | None = Non
                       "(select 1 from customers where company_name = :n)"), {"n": SHIPPER})
     body = f"Customer: {SHIPPER}\nBooking Number: {booking}\n" + "".join(
         f"{key}: {value}\n" for key, value in (extra or {}).items())
-    return body, json.dumps(parse_email_text(subject, body, SENDER), default=str)
+    from services.load_matching_service import record_customer_provenance
+
+    parsed = parse_email_text(subject, body, SENDER)
+    record_customer_provenance(parsed, subject, body)  # a current-code email record
+    return body, json.dumps(parsed, default=str)
 
 
 def _loads(conn, *ids: int) -> list[str]:

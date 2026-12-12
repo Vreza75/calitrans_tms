@@ -102,14 +102,21 @@ def test_f1_legacy_marker_with_normalized_name_cannot_authorize_wrong_customer(e
     assert _update(env, legacy, load_b).status_code == 200
 
 
-def test_f1_legacy_marker_with_one_possible_customer_keeps_its_workflow(env):
+def test_f1_legacy_marker_with_one_possible_customer_continues_after_confirmation(env):
+    """Round 4: a legacy label never authorizes on its own, even when one
+    customer-master record matches it today; confirmation restores the
+    workflow."""
     env.customer(SPACE_B)
     booking = _booking()
     load_b = env.load(booking, SPACE_B)
     legacy = _legacy(ROUND_1_HEAD, env, _email(booking, SPACE_B))
-    matched, _, parsed, actions = _state(env, legacy)
+    _, _, parsed, actions = _state(env, legacy)
     assert isinstance(parsed.get("_customer_raw_evidence"), list) and "_customer_provenance_version" not in parsed
-    assert matched == load_b and "update_existing_load" in actions
+    assert "update_existing_load" not in actions
+    _refused(env, lambda: _update(env, legacy, load_b), "customer_provenance_unverified")
+    assert _confirm(env, legacy, SPACE_B).status_code == 200
+    _, _, _, actions = _state(env, legacy)
+    assert "update_existing_load" in actions
     assert _update(env, legacy, load_b).status_code == 200
 
 

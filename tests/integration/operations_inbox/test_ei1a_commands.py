@@ -7,6 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, text
 
+from services.load_matching_service import record_customer_provenance
+
 from api.main import app
 from application.auth.password import hash_password
 from db_client import get_engine
@@ -37,11 +39,13 @@ def test_email_commands_fail_closed_and_authorized_controls_persist(monkeypatch)
         fields = {"Booking Number": "QA-EI1A-123", "Customer": "Synthetic EI Shipper"}
 
         def intake(raw_text):
+            parsed = dict(fields)
+            record_customer_provenance(parsed, "", raw_text)  # current-code email record
             with engine.begin() as conn:
                 return conn.execute(text("""
                     insert into order_intake (source, raw_text, parsed_data, intake_status)
                     values ('operations_email', :body, cast(:parsed as jsonb), 'Needs Review') returning id
-                """), {"body": raw_text, "parsed": json.dumps(fields)}).scalar_one()
+                """), {"body": raw_text, "parsed": json.dumps(parsed)}).scalar_one()
 
         def snapshot():
             with engine.connect() as conn:

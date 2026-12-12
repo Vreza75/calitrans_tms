@@ -89,6 +89,10 @@ def _authorized_intake(engine, tag, booking, *, load=None, approved=None):
     # an identifier the load lacks (intermittent conflicting_identifiers).
     subject = "Delivery update"
     parsed = parse_email_text(subject, body, "dispatch@shipper.example")
+    # A current-code email record: the provenance markers ingestion writes.
+    from services.load_matching_service import record_customer_provenance
+
+    record_customer_provenance(parsed, subject, body)
     with engine.begin() as conn:
         conn.execute(text("insert into customers (company_name) select :n where not exists "
                           "(select 1 from customers where company_name = :n)"), {"n": SHIPPER})

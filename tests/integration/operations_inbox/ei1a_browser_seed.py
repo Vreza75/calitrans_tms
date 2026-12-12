@@ -32,7 +32,10 @@ TABLES = ("loads", "status_events", "order_intake", "order_intake_drafts",
 
 
 def _intake(conn, *, booking, body, request_type, matched=None, subject="Synthetic EI email"):
+    from services.load_matching_service import record_customer_provenance
+
     parsed = {"Customer": CUSTOMER, "Booking Number": booking, "TYPE": "Export"}
+    record_customer_provenance(parsed, subject, body)  # a current-code email record
     return conn.execute(text("""
         insert into order_intake (source, source_subject, raw_text, parsed_data, intake_status,
                                   request_type, matched_load_id, conversation_key)

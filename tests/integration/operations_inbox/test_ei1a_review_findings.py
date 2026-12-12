@@ -195,13 +195,17 @@ def test_f2_persisted_document_label_is_kept_beside_raw_email_evidence(env, tmp_
 
     booking, load_b, _ = _two_customers(env)
     intake = ingest(env, tmp_path, f"Please update the delivery.\nCustomer: {SPACE_B}\nBooking Number: {booking}\n")
+    from services.load_matching_service import CUSTOMER_PROVENANCE_VERSION
+
     document_candidate = {"field": "Customer", "value": SPACE_B, "raw_value": A, "source": "document",
                           "method": "document_label", "valid": True}
+    attachment = {"filename": "delivery_order.txt", "customer_provenance_version": CUSTOMER_PROVENANCE_VERSION,
+                  "parsed_data": {"_field_candidates": [document_candidate]}}
     with env.engine.begin() as conn:
         conn.execute(text("""
-            update order_intake set parsed_data = jsonb_set(parsed_data, '{_field_candidates}',
-                coalesce(parsed_data->'_field_candidates', '[]'::jsonb) || cast(:c as jsonb)) where id = :i
-        """), {"c": json.dumps([document_candidate]), "i": intake})
+            update order_intake set parsed_data = jsonb_set(parsed_data, '{_operations_attachments}',
+                coalesce(parsed_data->'_operations_attachments', '[]'::jsonb) || cast(:c as jsonb)) where id = :i
+        """), {"c": json.dumps([attachment]), "i": intake})
     _refused(env, lambda: _update(env, intake, load_b), "conflicting_customer")
 
 

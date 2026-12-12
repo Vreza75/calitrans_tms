@@ -126,17 +126,23 @@ def test_missing_or_unresolved_load_ownership_is_rejected(env, load_customer):
 # --- Verified labels, conflicting labels, stale confirmations, outage ---
 
 def _document_labeled_intake(env, booking, *names):
-    """An intake whose persisted evidence carries document-label customer
-    candidates with their raw values (document extraction keeps them as
-    written; the email-body extractor canonicalizes NBSP to a space)."""
+    """An intake with a persisted attachment, saved under the current
+    customer-provenance contract, whose document-label customer candidates
+    keep their raw values (document extraction keeps them as written; the
+    email-body extractor canonicalizes NBSP to a space). Production stores
+    document candidates only on the attachment (round 4)."""
+    from services.load_matching_service import CUSTOMER_PROVENANCE_VERSION
+
     intake = env.intake(_weak_update(booking))
     candidates = [{"field": "Customer", "value": n, "source": "document", "method": "document_label", "valid": True}
                   for n in names]
+    attachment = {"filename": "delivery_order.txt", "customer_provenance_version": CUSTOMER_PROVENANCE_VERSION,
+                  "parsed_data": {"_field_candidates": candidates}}
     with env.engine.begin() as conn:
         conn.execute(text("""
-            update order_intake set parsed_data = jsonb_set(parsed_data, '{_field_candidates}',
-                coalesce(parsed_data->'_field_candidates', '[]'::jsonb) || cast(:c as jsonb)) where id=:i
-        """), {"c": json.dumps(candidates), "i": intake})
+            update order_intake set parsed_data = jsonb_set(parsed_data, '{_operations_attachments}',
+                coalesce(parsed_data->'_operations_attachments', '[]'::jsonb) || cast(:c as jsonb)) where id=:i
+        """), {"c": json.dumps([attachment]), "i": intake})
     return intake
 
 
