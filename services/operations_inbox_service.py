@@ -4444,37 +4444,12 @@ def _prepare_operations_email_record(message: dict, *, pre_saved_attachments: li
         processing_errors.append(f"triage failed: {exc}")
 
     parsed["_fast_triage"] = triage
-    # Raw customer-label evidence from the email's original characters,
-    # kept separate from the normalized classification text (raw_text and
-    # parsed fields are normalized; e.g. U+00A0 -> space). Classification
-    # strips underscore keys; only the authoritative customer-identity path
-    # reads this.
-    try:
-        from services.load_matching_service import raw_customer_label_evidence
+    # Customer-label provenance from the email's original characters, under
+    # the current versioned contract (see record_customer_provenance).
+    from services.load_matching_service import record_customer_provenance
 
-        raw_customer = raw_customer_label_evidence(subject, raw_body)
-        if raw_customer is not None and not segmentation_collapsed:
-            parsed["_customer_raw_evidence"] = raw_customer
-    except Exception as exc:
-        raw_customer = None
-        processing_errors.append(f"raw customer evidence failed: {exc}")
-    if "_customer_raw_evidence" not in parsed:
-        from services.load_matching_service import raw_evidence_required
-
-        if raw_evidence_required(raw_body):
-            # Without the raw spellings, normalized labels must not decide
-            # customer identity (see customer_evidence).
-            parsed["_customer_raw_evidence_unavailable"] = True
-        else:
-            # No identity-sensitive character in the body: the normalized
-            # labels are the original spellings.
-            parsed["_customer_raw_evidence_equivalent"] = True
-    # The markers above follow the current provenance contract; markers
-    # without this version are revalidated, never trusted (see
-    # load_matching_service.CUSTOMER_PROVENANCE_VERSION).
-    from services.load_matching_service import CUSTOMER_PROVENANCE_VERSION
-
-    parsed["_customer_provenance_version"] = CUSTOMER_PROVENANCE_VERSION
+    processing_errors.extend(record_customer_provenance(
+        parsed, subject, raw_body, segmentation_collapsed=segmentation_collapsed))
     # An actionable existing-load match needs one customer identity, decided
     # by the command guard's own resolve_customer_authority over the same
     # evidence (email labels with provenance, attachment claims). Conflicts,

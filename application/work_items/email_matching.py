@@ -29,7 +29,7 @@ from application.exceptions import ConflictError, NotFoundError
 from repositories import customer_confirmation_repo
 from services.load_matching_service import (
     VERIFIED_CUSTOMER_METHODS,
-    raw_evidence_required,
+    TRUSTED_EMAIL_PROVENANCE,
     CustomerEvidence,
     customer_identity_key,
     email_customer_evidence,
@@ -128,43 +128,63 @@ def resolve_label_identity(conn, evidence: CustomerEvidence) -> LabelIdentity:
     """
     if evidence.status == "conflicting":
         return LabelIdentity("conflicting")
-    if evidence.status == "weak" and evidence.provenance == "unavailable" and evidence.verified_labels:
-        # Email labels whose raw spelling was lost: never an identity, but
-        # they limit confirmation to the master records they could be.
-        try:
-            return LabelIdentity("unverifiable", candidate_ids=_collision_candidates(conn, evidence.verified_labels))
-        except Exception:
-            return LabelIdentity("unavailable")
-    if evidence.status != "verified" or not evidence.verified_labels:
+    if evidence.status not in {"verified", "weak"} or not evidence.verified_labels:
         return LabelIdentity("none")
+    # Provenance is decided per evidence source. Document labels are
+    # trustworthy when their attachment's spelling is established (saved
+    # under the current contract, or revalidated against its persisted
+    # source text; see attachment_customer_candidates). Email labels are
+    # trustworthy only when their original spelling is established
+    # (TRUSTED_EMAIL_PROVENANCE); a historical normalized-only record, a
+    # marker written under an older provenance contract, or a lost raw
+    # spelling is never identity evidence on its own.
+    email_trusted = evidence.provenance in TRUSTED_EMAIL_PROVENANCE
+    trusted = (*evidence.document_labels, *(evidence.email_labels if email_trusted else ()))
+    unreliable = (*(() if email_trusted else evidence.email_labels), *evidence.unverified_document_labels)
     try:
-        resolved = _resolve_labels(conn, evidence.verified_labels)
-        # Explicit contradictions decide first, whatever the provenance.
-        if resolved.status in {"conflicting", "ambiguous"} or evidence.provenance not in {"normalized_only", "legacy"}:
+        if trusted:
+            resolved = _resolve_labels(conn, trusted)
+            if resolved.status != "resolved" or not unreliable:
+                return resolved
+            # An unreliable email label can neither override nor discard
+            # the trusted identity, but it must be able to denote it.
+            if resolved.customer_id not in _collision_candidates(conn, unreliable):
+                return LabelIdentity("conflicting")
             return resolved
-        # Historical record (only normalized text survives) or a marker
-        # written under an older provenance contract (its "raw" spellings
-        # may already be normalized): the original spelling cannot be
-        # verified. Accept it only if exactly one master record could have
-        # produced it; otherwise it is unverifiable and needs a dispatcher
-        # confirmation (restricted to those records). In a historical
-        # record, a label still containing an identity-sensitive character
-        # (U+00A0, U+200B, ...) cannot be normalizer output, so its original
-        # spelling is evident. A legacy marker gets no such exemption: older
-        # capture dropped some of those characters but not others.
-        exempt = evidence.provenance == "normalized_only"
-        labels = [(raw, normalized) for raw, normalized in evidence.verified_labels
-                  if not (exempt and raw_evidence_required(raw))]
-        per_label = [customer_confirmation_repo.normalization_collision_ids(conn, normalized or raw)
-                     for raw, normalized in labels]
-        if any(len(ids) > 1 for ids in per_label):
-            candidates = sorted({customer_id for ids in per_label for customer_id in ids})
-            return LabelIdentity("unverifiable", candidate_ids=tuple(candidates))
-        return resolved
+        if unreliable:
+            # Never an identity, however many customer-master records match
+            # today: renames, additions and deletions must not promote it.
+            # It limits confirmation to the records it could be now
+            # (re-checked at every command, see confirmation_ineligibility).
+            return LabelIdentity("unverifiable", candidate_ids=_collision_candidates(conn, unreliable))
+        return LabelIdentity("none")
     except Exception:
         # Same fail-closed rule as the exact-identifier lookup: an outage is
         # never read as "no master record".
         return LabelIdentity("unavailable")
+
+
+def confirmation_ineligibility(label: LabelIdentity, customer_id: int) -> str | None:
+    """Why customer-master record ``customer_id`` may not be the confirmed
+    customer for evidence that resolved to ``label``, or None if it may.
+    Shared by confirm_work_item_customer (when recording) and
+    resolve_customer_authority (at every business command, against the
+    current customer master), so a confirmation that was valid when made
+    stops authorizing once its customer is no longer eligible."""
+    if label.status == "conflicting":
+        return "conflicting_customer"
+    if label.status == "ambiguous":
+        return "customer_ambiguous"
+    if label.status == "unavailable":
+        return "lookup_unavailable"
+    # An explicit trustworthy label already names an identity: the
+    # confirmation must be that same customer-master record.
+    if label.status in {"resolved", "unmastered"} and label.customer_id != int(customer_id):
+        return "customer_evidence_mismatch"
+    # Unverified labels: only a record they could denote now.
+    if label.status == "unverifiable" and int(customer_id) not in label.candidate_ids:
+        return "customer_evidence_mismatch"
+    return None
 
 
 def _collision_candidates(conn, labels) -> tuple[int, ...]:
@@ -265,9 +285,8 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
         return CustomerAuthority(label.name, "verified_label", evidence, label.customer_id)
     if label.status == "unmastered":
         return CustomerAuthority(label.name, "verified_label", evidence)
-    # none, weak, unavailable-provenance or unverifiable (a historical
-    # normalized-only label more than one master record could have
-    # produced): only a dispatcher confirmation can authorize.
+    # none, weak or unverifiable (an email label whose original spelling is
+    # not established): only a dispatcher confirmation can authorize.
     unconfirmed = "customer_provenance_unverified" if label.status == "unverifiable" else "customer_unconfirmed"
     if row.get("id") is None:  # being ingested: no confirmation can exist yet
         return CustomerAuthority(None, unconfirmed, evidence)
@@ -285,7 +304,9 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
     except (TypeError, ValueError):
         return CustomerAuthority(None, "customer_unconfirmed", evidence)
     record = customer_confirmation_repo.get_customer(conn, customer_id)
-    if record is None:
+    if record is None or confirmation_ineligibility(label, int(record["id"])) is not None:
+        # Deleted, or no longer a customer the evidence could denote (e.g.
+        # renamed): the confirmation was valid once but no longer is.
         return CustomerAuthority(None, "customer_confirmation_stale", evidence)
     return CustomerAuthority(record["company_name"], "server_confirmation", evidence, int(record["id"]))
 

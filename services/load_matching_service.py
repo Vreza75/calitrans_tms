@@ -279,6 +279,21 @@ class CustomerEvidence:
     # "normalized_only" (historical record: only normalized text exists),
     # or "structured" (no email text; legacy structured callers).
     provenance: str = "raw"
+    # The same labels kept apart by evidence source, so each keeps its own
+    # provenance: email-text labels (subject and latest body; their
+    # spellings carry ``provenance``) and document labels (persisted
+    # attachments whose spelling is established per attachment, see
+    # attachment_customer_candidates: independently trustworthy).
+    email_labels: tuple[tuple[str, str], ...] = ()
+    document_labels: tuple[tuple[str, str], ...] = ()
+    # Document labels from attachments saved by earlier revisions that the
+    # attachment's persisted source text could not revalidate.
+    unverified_document_labels: tuple[tuple[str, str], ...] = ()
+
+
+# Email-label provenances whose spellings are the email's original
+# characters (or provably unchanged by normalization).
+TRUSTED_EMAIL_PROVENANCE = frozenset({"raw", "structured"})
 
 
 def normalized_label_key(name: Any) -> str:
@@ -319,29 +334,60 @@ def evidence_provenance(parsed: dict | None) -> str:
     return "normalized_only"
 
 
-def _provenance_version(parsed: dict) -> int:
+def _provenance_version(parsed: dict, key: str = "_customer_provenance_version") -> int:
     try:
-        return int(parsed.get("_customer_provenance_version") or 0)
+        return int(parsed.get(key) or 0)
     except (TypeError, ValueError):
         return 0
 
 
 def attachment_customer_candidates(parsed: dict | None) -> list[dict]:
-    """Customer candidates extracted from the intake's persisted attachments
-    (each saved attachment keeps its own parse, with document-source
-    candidates and the raw spelling the extractor kept). They join the same
-    evidence pool as the email's labels, so a document naming a different
-    customer conflicts with the email."""
+    """Customer candidates from the intake's persisted attachments, each
+    marked with whether its spelling is the document's own
+    (``_document_trusted``). They join the same evidence pool as the email's
+    labels, so a document naming a different customer conflicts.
+
+    Document provenance is decided per attachment, apart from the email's:
+      - saved under the current contract (customer_provenance_version): the
+        persisted candidates keep the document's characters (raw_value);
+      - saved by an earlier revision, whose candidates may hold normalized
+        spellings with no raw_value: revalidated against the original
+        source material persisted with it (text_preview, the attachment's
+        first 1,800 characters). The labels re-extracted from it are
+        trusted; persisted ones it does not cover stay unverified;
+      - an earlier revision with no source text: unverified.
+    Unverified document labels never establish identity; they only
+    constrain it (see resolve_label_identity)."""
     candidates: list[dict] = []
     for key in ("_operations_attachments", "_operations_pdf_attachments"):
         attachments = (parsed or {}).get(key)
         for attachment in attachments if isinstance(attachments, list) else []:
-            attachment_parsed = attachment.get("parsed_data") if isinstance(attachment, dict) else None
-            found = attachment_parsed.get("_field_candidates") if isinstance(attachment_parsed, dict) else None
-            for candidate in found if isinstance(found, list) else []:
-                if isinstance(candidate, dict) and candidate.get("field") == "Customer" and candidate not in candidates:
+            if not isinstance(attachment, dict):
+                continue
+            for candidate in _attachment_customer_candidates(attachment):
+                if candidate not in candidates:
                     candidates.append(candidate)
     return candidates
+
+
+def _attachment_customer_candidates(attachment: dict) -> list[dict]:
+    attachment_parsed = attachment.get("parsed_data")
+    found = attachment_parsed.get("_field_candidates") if isinstance(attachment_parsed, dict) else None
+    persisted = [c for c in (found if isinstance(found, list) else [])
+                 if isinstance(c, dict) and c.get("field") == "Customer"]
+    if _provenance_version(attachment, "customer_provenance_version") >= CUSTOMER_PROVENANCE_VERSION:
+        return [{**c, "_document_trusted": True} for c in persisted]
+    preview = safe_str(attachment.get("text_preview"))
+    revalidated = []
+    if preview.strip():
+        revalidated = [
+            {**c, "source": "document", "_document_trusted": True}
+            for c in extract_operational_fields(document_text=preview).get("candidates", [])
+            if isinstance(c, dict) and c.get("field") == "Customer"
+        ]
+    covered = {normalized_label_key(c.get("value")) for c in revalidated}
+    return [*revalidated, *({**c, "_document_trusted": False} for c in persisted
+                            if normalized_label_key(c.get("value")) not in covered)]
 
 
 def customer_evidence(
@@ -361,7 +407,8 @@ def customer_evidence(
     claims: dict[tuple, dict] = {}
     verified_names: dict[str, str] = {}
     verified_raw: list[tuple[str, str]] = []
-    other_source_labels: list[tuple[str, str]] = []  # verified labels not from the email text
+    other_source_labels: list[tuple[str, str]] = []  # trusted document labels
+    unverified_document_labels: list[tuple[str, str]] = []
     email_label_present = False
     for c in pool:
         if not (isinstance(c, dict) and c.get("field") == "Customer" and c.get("valid")):
@@ -376,8 +423,12 @@ def customer_evidence(
             label = (safe_str(c.get("raw_value") or c["value"]).strip(), safe_str(c["value"]).strip())
             if label not in verified_raw:
                 verified_raw.append(label)
-            if source not in _EMAIL_TEXT_SOURCES and label not in other_source_labels:
-                other_source_labels.append(label)
+            if source not in _EMAIL_TEXT_SOURCES:
+                # Document labels: trusted only when their attachment's
+                # spelling is established (attachment_customer_candidates).
+                bucket = other_source_labels if c.get("_document_trusted") else unverified_document_labels
+                if label not in bucket:
+                    bucket.append(label)
             if source in _EMAIL_TEXT_SOURCES:
                 email_label_present = True
         claims.setdefault((value, source, method), {
@@ -402,39 +453,37 @@ def customer_evidence(
         # They cover the email subject and latest body only, so labels from
         # any other source (e.g. a document) are kept beside them: a
         # document naming a different customer still conflicts.
-        verified_raw = list(dict.fromkeys([*raw_evidence, *other_source_labels]))
+        verified_raw = list(dict.fromkeys([*raw_evidence, *other_source_labels, *unverified_document_labels]))
     labels = tuple(verified_raw)
     raw_names = tuple(dict.fromkeys(raw for raw, _ in labels))
+    document_labels = tuple(other_source_labels)
+    unverified_documents = tuple(label for label in unverified_document_labels if label not in document_labels)
+    email_labels = tuple(label for label in labels
+                         if label not in other_source_labels and label not in unverified_document_labels)
+    by_source = {"email_labels": email_labels, "document_labels": document_labels,
+                 "unverified_document_labels": unverified_documents}
 
     if len(verified_names) > 1:
-        return CustomerEvidence("conflicting", "", ordered, "", raw_names, labels, provenance)
-    if verified_names and email_label_present and parsed.get("_customer_raw_evidence_unavailable"):
-        # The email's raw label spellings could not be kept, and the body
-        # holds characters normalization changes: its labels are not
-        # trustworthy identity evidence on their own. Only the email's
-        # labels are downgraded. Independently trustworthy document labels
-        # (persisted attachments, raw spellings kept) still decide, and a
-        # Python-key difference between them and the email labels has
-        # already failed closed above as conflicting.
+        return CustomerEvidence("conflicting", "", ordered, "", raw_names, labels, provenance, **by_source)
+    if verified_names and email_label_present and not document_labels \
+            and parsed.get("_customer_raw_evidence_unavailable"):
+        # The email's raw label spellings could not be kept and there is no
+        # document: weak. The labels still limit who a dispatcher may
+        # confirm (application.work_items.email_matching.resolve_label_identity).
         value = next(iter(verified_names))
-        if other_source_labels:
-            name = other_source_labels[0][1]
-            return CustomerEvidence("verified", value, ordered, name,
-                                    tuple(dict.fromkeys(raw for raw, _ in other_source_labels)),
-                                    tuple(other_source_labels), provenance)
-        # Without a document, the weak email labels still constrain who a
-        # dispatcher may confirm: only a customer-master record whose
-        # normalized spelling they could be (verified_labels carries them).
-        email_labels = tuple(label for label in verified_raw if label not in other_source_labels)
-        return CustomerEvidence("weak", value, ordered, verified_labels=email_labels, provenance=provenance)
+        return CustomerEvidence("weak", value, ordered, verified_labels=labels, provenance=provenance, **by_source)
     if verified_names:
-        value, name = next(iter(verified_names.items()))
-        return CustomerEvidence("verified", value, ordered, name, raw_names, labels, provenance)
+        # Each source keeps its own provenance; resolve_label_identity
+        # decides which labels are trustworthy identity evidence.
+        value = next(iter(verified_names))
+        name = (document_labels or labels)[0][1] if (document_labels or labels) else verified_names[value]
+        return CustomerEvidence("verified", value, ordered, name, raw_names, labels, provenance, **by_source)
     if not has_text and not isinstance(persisted, list):
         name = safe_str(parsed.get("Customer")).strip()
+        structured = ((name, name),) if name else ()
         return CustomerEvidence(
             "verified" if parsed_customer else "none", parsed_customer, ordered, name,
-            (name,) if name else (), ((name, name),) if name else (), "structured",
+            (name,) if name else (), structured, "structured", email_labels=structured,
         )
     if parsed_customer:
         return CustomerEvidence("weak", parsed_customer, ordered)
@@ -451,6 +500,38 @@ def raw_evidence_required(raw_body: str | None) -> bool:
     """Whether customer labels in this body can be trusted only from their
     raw spellings (see _NORMALIZATION_SENSITIVE)."""
     return bool(_NORMALIZATION_SENSITIVE.search(raw_body or ""))
+
+
+def record_customer_provenance(
+    parsed: dict, subject: str, raw_body: str, *, segmentation_collapsed: bool = False,
+) -> list[str]:
+    """Record, in ``parsed``, the customer-label provenance markers of an
+    email being ingested, under CUSTOMER_PROVENANCE_VERSION. The only writer
+    of these markers (ingestion); return processing errors.
+
+    Raw customer-label evidence comes from the email's original characters
+    and is kept separate from the normalized classification text (raw_text
+    and parsed fields are normalized; e.g. U+00A0 -> space). Classification
+    strips underscore keys; only the customer-identity path reads them."""
+    errors: list[str] = []
+    try:
+        raw_customer = raw_customer_label_evidence(subject, raw_body)
+        if raw_customer is not None and not segmentation_collapsed:
+            parsed["_customer_raw_evidence"] = raw_customer
+    except Exception as exc:
+        errors.append(f"raw customer evidence failed: {exc}")
+    if "_customer_raw_evidence" not in parsed:
+        if raw_evidence_required(raw_body):
+            # Without the raw spellings, normalized email labels must not
+            # decide customer identity (see customer_evidence).
+            parsed["_customer_raw_evidence_unavailable"] = True
+        else:
+            # No identity-sensitive character in the body: the normalized
+            # labels are the original spellings.
+            parsed["_customer_raw_evidence_equivalent"] = True
+    # Markers without this version are revalidated, never trusted.
+    parsed["_customer_provenance_version"] = CUSTOMER_PROVENANCE_VERSION
+    return errors
 
 
 def raw_customer_label_evidence(subject: str, raw_body: str) -> list[dict] | None:

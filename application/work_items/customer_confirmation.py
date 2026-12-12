@@ -21,6 +21,7 @@ from application.auth.permissions import ROLE_PERMISSIONS
 from application.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from application.work_items.email_matching import (
     EMAIL_INTAKE_SOURCES,
+    confirmation_ineligibility,
     evidence_fingerprint,
     resolve_label_identity,
     customer_key,
@@ -96,14 +97,9 @@ def confirm_work_item_customer(
         if len(matches) != 1:
             raise ConflictError(review_reason("customer_not_found" if not matches else "customer_ambiguous"))
         record = matches[0]
-        # An explicit label already names an identity: the confirmation must
-        # be that same customer-master record (decided from the raw label).
-        if label.status in {"resolved", "unmastered"} and label.customer_id != int(record["id"]):
-            raise ConflictError(review_reason("customer_evidence_mismatch"))
-        # A historical normalized-only label that several master records
-        # could have produced: the dispatcher may confirm one of them only.
-        if label.status == "unverifiable" and int(record["id"]) not in label.candidate_ids:
-            raise ConflictError(review_reason("customer_evidence_mismatch"))
+        ineligible = confirmation_ineligibility(label, int(record["id"]))
+        if ineligible:
+            raise ConflictError(review_reason(ineligible))
         customer = record["company_name"]
         normalized = customer_key(customer)
 
