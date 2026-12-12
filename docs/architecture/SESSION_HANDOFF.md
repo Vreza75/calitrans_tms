@@ -135,6 +135,26 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Review round 3: F1, F2 and F4 (2026-12-12).** Review of `c6f8cb0`
+returned HOLD on F1, F2 and F4. All were reproduced with records written by
+earlier revisions (git worktrees ingesting genuine MIME into the same
+disposable database) and are now closed:
+- **F1:** provenance markers are versioned (`_customer_provenance_version`).
+  Older markers are revalidated against the customer master, never trusted.
+- **F2:** losing the email's raw spelling downgrades only the email labels.
+  Attachment claims still decide, and the downgraded labels limit
+  confirmation. A line holding only U+200B no longer breaks raw alignment.
+- **F4:** detail `allowed_actions` runs the command guard's own decision
+  against the load's current owner and booking.
+
+Evidence:
+- New tests: 11 (8 fail on `c6f8cb0`), plus 15 unit tests.
+- Combined certification: 483 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,772 passed.
+
+Details: "PR #29: review round 3" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Review round 2: F1, F2 and F4 (2026-12-11).** Review of `5e1c683` kept
 F3 and F5 closed and returned HOLD on F1, F2 and F4. All were reproduced
 through genuine MIME ingestion and are now closed:

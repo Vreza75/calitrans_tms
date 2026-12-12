@@ -843,12 +843,19 @@ decided from it. The parser and the classification text are unchanged.
    included. A label whose original spelling was lost cannot authorize on
    its own; it needs dispatcher confirmation. On a historical record, only
    normalized text survives, so a label authorizes only if exactly one
-   customer-master record could have produced it.
+   customer-master record could have produced it. Provenance markers count
+   only when written under the current contract version
+   (`_customer_provenance_version`, `CUSTOMER_PROVENANCE_VERSION`); older
+   markers are revalidated, never trusted. Losing the email's raw spelling
+   downgrades only the email labels: document labels still decide, and the
+   downgraded labels still limit confirmation.
 9. **Every trustworthy claim joins one decision.** Email labels and
    document labels from persisted attachments form a single evidence pool.
    `resolve_customer_authority` decides it for the command guard, Inbox
    routing and the detail API's `allowed_actions` alike
-   (`email_load_action_state`).
+   (`email_load_action_state`). For a matched load, the detail API's
+   actions run the command guard's own decision (`_email_load_decision`)
+   against the load's current owner and identifiers.
 
 **Regressions** (`test_ei1a_raw_customer_evidence.py`, 19 tests, real email
 ingestion through `sync_operations_email_engine` and the FastAPI commands,
@@ -1010,6 +1017,8 @@ synthetic records. **All five were still open; all five are now closed.**
 
 *Round 2 (same day):* review of `5e1c683` confirmed F3 and F5 closed and
 returned F1, F2 and F4 as HOLD. See "PR #29: review round 2" below.
+*Round 3 (2026-12-12):* review of `c6f8cb0` again returned F1, F2 and F4 as
+HOLD. See "PR #29: review round 3" below.
 
 | Finding | At `350bee0` | Now |
 |---|---|---|
@@ -1309,6 +1318,148 @@ Updated:
 - the PostgreSQL 17 wrapper;
 - the later-email P3 and the 409 UX P3;
 - the separate items carried from PR #30.
+
+## PR #29: review round 3, F1, F2 and F4 (2026-12-12)
+
+Review of `c6f8cb0d9316c098c79a4314169bfd845b239a6c` kept master
+integration, F3 and F5 as passed or closed, and returned **HOLD** on F1, F2
+and F4.
+
+**Method.** The disposable database holds records written by earlier
+PR #29 revisions next to records written by the current code.
+`tests/integration/operations_inbox/legacy_ingest.py` runs genuine MIME
+ingestion with an earlier revision's own code: a detached git worktree, run
+in a subprocess against the same database. The current code then routes,
+offers actions, confirms and mutates. Current-code records use
+`mime_ingest.py`. The worktrees are removed after the module runs.
+
+**Reproduction at `c6f8cb0`:**
+
+| Case | Result |
+|---|---|
+| F1: label `Harbor<U+200B>Logistics` (A) ingested by round-1 code (`5e1c683`), booking of `HarborLogistics` (B) | The marker's "raw" value is `HarborLogistics`. The current code trusted it: `update_existing_load` offered, **update of B's load 200**. |
+| F2: label `Harbor<NBSP>Logistics` plus a trailing line holding only U+200B, attachment naming A, booking of Globex's load. Ingested by `c6f8cb0`, and by the current code | Raw alignment failed (U+200B removal dropped a trailing line), so the email labels were marked unavailable. The downgrade discarded the attachment claim. **Confirming "Globex Freight": 200; update of Globex's load: 200.** |
+| F4: email routed to B's load; the load's booking then changes | `allowed_actions` still offered `update_existing_load`; the command refused (`no_match`). |
+
+### F1: legacy provenance (CLOSED)
+
+- **Versioned contract.** Ingestion now writes
+  `_customer_provenance_version = 2` with its markers
+  (`CUSTOMER_PROVENANCE_VERSION`). Bump the version whenever raw capture or
+  the identity-sensitive character set changes.
+- **Older markers are "legacy".** That covers raw and "equivalent" markers
+  without the current version, from any earlier revision. They prove nothing
+  about the original spelling, so they are revalidated against the customer
+  master:
+  - A legacy label authorizes only if exactly one master record could have
+    produced its normalized spelling.
+  - Otherwise it is `customer_provenance_unverified`: the dispatcher must
+    confirm again, and may only pick one of those records.
+  - Unlike historical normalized-only records, a legacy label gets no
+    "evidently original" exemption, because older capture dropped U+200B
+    but kept U+00A0.
+- **Original source material.** The original email body is not persisted
+  (`raw_text` is the normalized latest message), so revalidation can use
+  only the customer master. Attachment candidates keep their own raw
+  spellings.
+- **Results:**
+  - A legacy record with one possible customer keeps its workflow.
+  - A current record of the same email in the same database keeps
+    customer A: B's load is refused and A's own load is updated.
+  - Once the dispatcher reconfirms, a legacy record works again: A is
+    eligible but does not own B's load, and a B confirmation authorizes B's
+    load.
+- **Behaviour change:** round-2 records (raw spellings correct but
+  unversioned) also need renewed confirmation when ambiguous. This is QA
+  data only; PR #29 was never merged.
+
+### F2: attachment authority (CLOSED)
+
+- **Alignment.** `latest_message_raw_text` now normalizes line by line, so
+  a line holding only U+200B no longer breaks raw alignment. A fuzz run of
+  80,000 synthetic bodies found no alignment failures, and no case where the
+  raw latest message differed from the normalized latest message.
+- **Document labels survive the downgrade.** When the email's raw spelling
+  is lost, only the email labels are downgraded. Document labels from
+  persisted attachments, with their raw spellings, stay verified evidence.
+  - They decide the identity, constrain confirmation (`resolved` means
+    confirmation must be that record), and drive routing and every command.
+  - An email label whose Python key differs from a document's is
+    `conflicting_customer` everywhere, with zero writes.
+- **Without a document,** the downgraded email labels still limit
+  confirmation. They resolve to `unverifiable` with the candidate master
+  records their normalized spelling could be (basis
+  `customer_provenance_unverified`), so an unrelated customer cannot be
+  confirmed.
+- **Routing.** Contradictory or ambiguous evidence now routes to Review even
+  when the classifier routed no load. A lookup outage there changes nothing,
+  since no load is matched.
+
+### F4: allowed actions (CLOSED)
+
+- `require_email_load_match` and `email_load_action_state` now share one
+  decision, `_email_load_decision`:
+  - customer authority;
+  - exact-identifier match in that customer's scope;
+  - supplied customer claims;
+  - load ownership;
+  - the match naming exactly the target load.
+- The command calls it under the intake row lock, with `FOR NO KEY UPDATE`
+  on the load owner (F3 unchanged). The detail API and ingestion routing
+  call it with `lock=False` and no caller fields, as link and update do.
+- New state `not_matched`: the persisted identifiers no longer name exactly
+  this load.
+- `update_existing_load` is offered only when the command would accept the
+  target now.
+  - A matched load that is not actionable offers close and an explicit link
+    (manual review; the link command re-validates).
+  - The create path keeps its authority-only hint, because its identifiers
+    come from the booking draft.
+- The EI-1A browser test P1-01 now asserts that the stale match is not
+  offered, and that the manual link from the browser is refused with 409
+  and zero writes.
+
+### Regressions
+
+`test_ei1a_round3_legacy_attachments_actions.py` (11 tests; records from
+`5e1c683` and `c6f8cb0` next to current records; complete snapshots):
+- *F1:* a legacy normalized marker cannot authorize the wrong customer;
+  current records in the same database; reconfirmation; a legacy record
+  with one possible customer; a round-2 marker is revalidated.
+- *F2:* a round-2 alignment failure keeps the attachment claim (Globex and
+  regular-space B cannot be confirmed; Globex's load is refused; A's load
+  is updated); a current downgrade keeps document authority; a downgraded
+  email contradicting the attachment fails closed (update, link and
+  confirm); a downgrade without an attachment limits confirmation; a
+  trailing zero-width line now aligns; attachment-only same-customer
+  workflow.
+- *F4:* a booking change suppresses update (update and link refused;
+  update works again once the booking names the load); an owner change
+  suppresses update.
+
+`tests/test_ei1a_customer_provenance.py` (15 unit tests): provenance
+versions, document-preserving downgrade, conflicts and alignment.
+
+Updated tests:
+- the lost-raw case now expects `customer_provenance_unverified`;
+- the F3 concurrency hold now passes through the new `lock` argument;
+- browser P1-01.
+
+| Check | Result |
+|---|---|
+| New regressions at `c6f8cb0` | **8 failed**, 3 passed (the controls) |
+| After the fixes | **11 passed**; unit tests **15 passed** |
+| Combined disposable-PostgreSQL certification | **483 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,772 passed, 520 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+F3 locking and atomicity, F5 lookup-outage handling, current-actor
+authorization, movement idempotency and the PR #30 exact-ID safeguards are
+unchanged; their suites are part of the combined certification.
 
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
