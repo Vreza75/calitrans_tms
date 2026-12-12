@@ -155,3 +155,50 @@ def test_current_long_attachment_is_parsed_in_full(env):
     for call in (lambda: _update(env, conflicting, load_a),
                  lambda: env.post(conflicting, "confirm-customer", {"customer": NBSP_A})):
         _refused(env, call, "conflicting_customer")
+
+
+# --- Round 6: completeness judged on the stored preview, untrimmed ----------
+
+def _boundary_document(booking, last, tail):
+    """A document whose first 1,800 characters end with ``last`` (newline,
+    space or a letter), followed by ``tail``."""
+    head = f"DELIVERY ORDER\nCustomer: {NBSP_A}\nBooking Number: {booking}\n"
+    body = _filler(PREVIEW - len(head))[:-1]                      # 1,799 characters so far
+    return head + body + last + tail
+
+
+@HISTORICAL
+@pytest.mark.parametrize("last", ["\n", " "], ids=["newline", "space"])
+def test_full_length_preview_ending_in_whitespace_is_still_partial(env, revision, last):
+    """The stored preview is exactly 1,800 characters and ends in whitespace.
+    Trimming it first used to make it look complete (1,799): the claim
+    beyond it was discarded and the update authorized."""
+    _customers(env)
+    booking = _booking()
+    load_a = env.load(booking, NBSP_A)
+    beyond = _legacy(revision, env, _email(booking),
+                     _boundary_document(booking, last, f"\nCustomer: {SPACE_B}\nEnd.\n"))
+    single = _legacy(revision, env, _email(booking), _boundary_document(booking, last, "\nEnd.\n"))
+    for intake in (beyond, single):
+        preview = _preview(env, intake)
+        assert len(preview) == PREVIEW and preview.endswith(last)
+        assert not _offered(env, intake)
+        _refused(env, lambda: _update(env, intake, load_a), "customer_provenance_unverified")
+        _refused(env, lambda: env.post(intake, "confirm-customer", {"customer": GLOBEX}), "customer_evidence_mismatch")
+    assert env.post(single, "confirm-customer", {"customer": NBSP_A}).status_code == 200
+    assert _update(env, single, load_a).status_code == 200
+
+
+@HISTORICAL
+def test_preview_one_character_short_is_complete(env, revision):
+    """1,799 characters: the whole document. Revalidation keeps the
+    historical workflow."""
+    _customers(env)
+    booking = _booking()
+    load_a = env.load(booking, NBSP_A)
+    head = f"DELIVERY ORDER\nCustomer: {NBSP_A}\nBooking Number: {booking}\n"
+    document = head + _filler(PREVIEW - 1 - len(head))[:-1] + "."
+    intake = _legacy(revision, env, _email(booking), document)
+    assert len(_preview(env, intake)) == PREVIEW - 1
+    _refused(env, lambda: env.post(intake, "confirm-customer", {"customer": SPACE_B}), "customer_evidence_mismatch")
+    assert _update(env, intake, load_a).status_code == 200
