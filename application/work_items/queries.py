@@ -201,13 +201,16 @@ def _allowed_actions(request_type: str, matched_load_id: int | None, *, load_act
     services.operations_inbox_service.
 
     For email items load_action_state comes from the command guard's own
-    rules (email_load_action_state): update_existing_load is offered only
-    when the customer authority resolves and owns the matched load; blocked
-    evidence (contradictory, ambiguous, lookup outage) offers no load action
-    at all. Manual link stays available and is re-validated by its command,
+    decision (email_load_action_state): update_existing_load is offered only
+    when the customer authority resolves, owns the matched load, and the
+    persisted identifiers still name exactly that load now; blocked
+    evidence (contradictory, ambiguous, lookup outage) offers neither update
+    nor create. Manual link stays available and is re-validated by its command,
     as is every action."""
     if matched_load_id and load_action_state != "authorized":
-        return ["close_work_item"]
+        # The match is not actionable now; manual review stays open through
+        # an explicit link, which its command re-validates.
+        return ["close_work_item", "link_to_load"]
     if matched_load_id:
         return ["update_existing_load", "close_work_item"]
     if request_type in {"New Booking", "New Order"} and load_action_state != "blocked":

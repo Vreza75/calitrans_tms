@@ -161,10 +161,13 @@ def latest_message_raw_text(body: str | None) -> str | None:
     =False) selects it) with the email's original characters preserved, or
     None when it cannot be aligned. Used only to keep raw customer evidence;
     classification keeps using the normalized text."""
-    normalized_lines = _normalize_text(body or "").splitlines()
     raw_lines = _normalize_structure_only(body or "").splitlines()
+    # Normalize line by line so both lists stay aligned one-to-one: on the
+    # whole body, a line holding only U+200B would normalize to a trailing
+    # empty line that splitlines() drops, and alignment would fail.
+    normalized_lines = [_normalize_text(line) for line in raw_lines]
     latest = extract_latest_email_body(body, include_signature=False)
-    if not latest or len(raw_lines) != len(normalized_lines):
+    if not latest:
         return None
     target = [line.strip() for line in latest.splitlines()]
     for start, first in enumerate(normalized_lines):

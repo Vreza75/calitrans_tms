@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -127,23 +128,35 @@ def resolve_label_identity(conn, evidence: CustomerEvidence) -> LabelIdentity:
     """
     if evidence.status == "conflicting":
         return LabelIdentity("conflicting")
+    if evidence.status == "weak" and evidence.provenance == "unavailable" and evidence.verified_labels:
+        # Email labels whose raw spelling was lost: never an identity, but
+        # they limit confirmation to the master records they could be.
+        try:
+            return LabelIdentity("unverifiable", candidate_ids=_collision_candidates(conn, evidence.verified_labels))
+        except Exception:
+            return LabelIdentity("unavailable")
     if evidence.status != "verified" or not evidence.verified_labels:
         return LabelIdentity("none")
     try:
         resolved = _resolve_labels(conn, evidence.verified_labels)
         # Explicit contradictions decide first, whatever the provenance.
-        if resolved.status in {"conflicting", "ambiguous"} or evidence.provenance != "normalized_only":
+        if resolved.status in {"conflicting", "ambiguous"} or evidence.provenance not in {"normalized_only", "legacy"}:
             return resolved
-        # Historical record: only normalized text survives, so the original
-        # spelling cannot be verified. Accept it only if exactly one master
-        # record could have produced it; otherwise it is unverifiable and
-        # needs a dispatcher confirmation (restricted to those records). A
-        # recorded label still containing an identity-sensitive character
+        # Historical record (only normalized text survives) or a marker
+        # written under an older provenance contract (its "raw" spellings
+        # may already be normalized): the original spelling cannot be
+        # verified. Accept it only if exactly one master record could have
+        # produced it; otherwise it is unverifiable and needs a dispatcher
+        # confirmation (restricted to those records). In a historical
+        # record, a label still containing an identity-sensitive character
         # (U+00A0, U+200B, ...) cannot be normalizer output, so its original
-        # spelling is evident; only labels that could be normalized output
-        # need the collision check.
-        per_label = [customer_confirmation_repo.normalization_collision_ids(conn, normalized)
-                     for raw, normalized in evidence.verified_labels if not raw_evidence_required(raw)]
+        # spelling is evident. A legacy marker gets no such exemption: older
+        # capture dropped some of those characters but not others.
+        exempt = evidence.provenance == "normalized_only"
+        labels = [(raw, normalized) for raw, normalized in evidence.verified_labels
+                  if not (exempt and raw_evidence_required(raw))]
+        per_label = [customer_confirmation_repo.normalization_collision_ids(conn, normalized or raw)
+                     for raw, normalized in labels]
         if any(len(ids) > 1 for ids in per_label):
             candidates = sorted({customer_id for ids in per_label for customer_id in ids})
             return LabelIdentity("unverifiable", candidate_ids=tuple(candidates))
@@ -152,6 +165,15 @@ def resolve_label_identity(conn, evidence: CustomerEvidence) -> LabelIdentity:
         # Same fail-closed rule as the exact-identifier lookup: an outage is
         # never read as "no master record".
         return LabelIdentity("unavailable")
+
+
+def _collision_candidates(conn, labels) -> tuple[int, ...]:
+    """Every customer-master record any of ``labels`` could be, given that
+    only its normalized spelling is trustworthy."""
+    ids: set[int] = set()
+    for raw, normalized in labels:
+        ids.update(customer_confirmation_repo.normalization_collision_ids(conn, normalized or raw))
+    return tuple(sorted(ids))
 
 
 def _resolve_labels(conn, labels) -> LabelIdentity:
@@ -269,31 +291,49 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
 
 
 BLOCKING_AUTHORITY_BASES = frozenset({"conflicting_customer", "customer_ambiguous", "lookup_unavailable"})
+_CONFIRMATION_BASES = frozenset({"customer_unconfirmed", "customer_provenance_unverified",
+                                 "customer_confirmation_stale"})
+_OWNERSHIP_REASONS = frozenset({"customer_mismatch", "load_customer_ambiguous", "load_customer_unresolved"})
+_REASON = re.compile(r"requires review \((\w+)\)")
 
 
 def email_load_action_state(conn, row, load_id: int | None = None) -> tuple[str, str]:
-    """(state, basis) of an email load action, decided by the command
-    guard's own rules - resolve_customer_authority and
-    require_load_ownership - for read paths (Inbox routing at ingestion and
-    the detail API's capability hints). Never locks or writes.
+    """(state, reason) of an email load action for read paths (Inbox routing
+    at ingestion and the detail API's capability hints). Never locks or
+    writes.
 
-    state: "authorized" (authority resolves and, for a load, owns it),
-    "not_owner" (authority resolves but the load belongs to another
-    customer), "needs_confirmation" (only a dispatcher confirmation can
-    authorize) or "blocked" (contradictory or ambiguous evidence, or a
-    lookup outage). Commands still re-check under lock."""
-    authority = resolve_customer_authority(conn, row)
-    if authority.basis in BLOCKING_AUTHORITY_BASES:
-        return "blocked", authority.basis
-    if authority.customer is None:
-        return "needs_confirmation", authority.basis
-    if load_id is not None:
-        try:
-            require_load_ownership(conn, authority, load_id, lock=False)
-        except ConflictError as exc:
-            reason = str(exc)
-            return ("blocked", "lookup_unavailable") if "lookup_unavailable" in reason else ("not_owner", reason)
-    return "authorized", authority.basis
+    For a load, it runs the command guard's own decision
+    (_email_load_decision, as link and update call it, with no caller
+    fields) against the load's current customer and identifiers, so a load
+    whose owner or booking has since changed is not offered. Without a load
+    (the create path, whose identifiers come from the booking draft) only
+    the customer authority is decided.
+
+    state: "authorized" (the command would accept it now), "not_owner"
+    (another customer's load), "not_matched" (the persisted identifiers no
+    longer name exactly this load), "needs_confirmation" (only a dispatcher
+    confirmation can authorize) or "blocked" (contradictory or ambiguous
+    evidence, or a lookup outage). Commands still re-check under lock."""
+    if load_id is None:
+        authority = resolve_customer_authority(conn, row)
+        if authority.basis in BLOCKING_AUTHORITY_BASES:
+            return "blocked", authority.basis
+        if authority.customer is None:
+            return "needs_confirmation", authority.basis
+        return "authorized", authority.basis
+    try:
+        _email_load_decision(conn, row, supplied={}, load_id=load_id, lock=False)
+    except ConflictError as exc:
+        match = _REASON.search(str(exc))
+        reason = match.group(1) if match else "lookup_unavailable"
+        if reason in BLOCKING_AUTHORITY_BASES:
+            return "blocked", reason
+        if reason in _CONFIRMATION_BASES:
+            return "needs_confirmation", reason
+        if reason in _OWNERSHIP_REASONS:
+            return "not_owner", reason
+        return "not_matched", reason
+    return "authorized", "authorized"
 
 
 def _supplied_customer_labels(supplied: dict[str, Any]) -> list[tuple[str, str]]:
@@ -367,8 +407,15 @@ def require_email_load_match(
     if row["source"] not in EMAIL_INTAKE_SOURCES:
         return None
 
+    return _email_load_decision(conn, row, supplied=approved_fields or {}, load_id=load_id, lock=True)
+
+
+def _email_load_decision(conn, row, *, supplied: dict[str, Any], load_id: int | None, lock: bool) -> str:
+    """The single email load-action decision, shared by the command guard
+    (lock=True, under the intake row lock) and email_load_action_state
+    (lock=False, read paths). Return the authorized customer or raise
+    ConflictError(review_reason(...))."""
     parsed = dict(row["parsed_data"] or {})
-    supplied = approved_fields or {}
     identifiers = {key: supplied[key] for key in ("Booking Number", "Reference Number", "Container Number") if key in supplied}
     tokens = {key.lower().replace(" ", "_"): value for key, value in identifiers.items()}
     subject, body = row["source_subject"] or "", row["raw_text"] or ""
@@ -388,7 +435,7 @@ def require_email_load_match(
     if load_id is not None:
         # Customer ownership of the target load is decided by customer-master
         # identity in PostgreSQL, never by the Python scoping key.
-        require_load_ownership(conn, authority, load_id)
+        require_load_ownership(conn, authority, load_id, lock=lock)
     if load_id is None and result.outcome == "no_match":
         return authorizing
     if load_id is not None and result.load_id == load_id:

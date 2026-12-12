@@ -290,15 +290,40 @@ def normalized_label_key(name: Any) -> str:
     return customer_identity_key(_clean(normalize_label_text(safe_str(name))))
 
 
+# Version of the raw customer-provenance contract ingestion writes with its
+# markers (parsed_data["_customer_provenance_version"]). Bump it whenever
+# raw capture or the identity-sensitive character set changes, so markers
+# written under the old rules are revalidated instead of trusted:
+#   1 (implicit, no version key): written by earlier revisions; the raw
+#     marker could hold already-normalized names (U+200B was dropped) and
+#     the "equivalent" marker ignored U+200B.
+#   2: every original character kept; U+200B is identity-sensitive.
+CUSTOMER_PROVENANCE_VERSION = 2
+
+
 def evidence_provenance(parsed: dict | None) -> str:
     """Provenance of an email intake's customer-label spellings (see
-    CustomerEvidence.provenance), from the markers ingestion records."""
+    CustomerEvidence.provenance), from the markers ingestion records.
+
+    Markers count only when written under the current contract version.
+    Older raw or "equivalent" markers are "legacy": they prove nothing about
+    the original spelling, so their labels are revalidated like normalized
+    text (see application.work_items.email_matching.resolve_label_identity).
+    An older "unavailable" marker already makes email labels weak."""
     parsed = parsed or {}
+    current = _provenance_version(parsed) >= CUSTOMER_PROVENANCE_VERSION
     if isinstance(parsed.get("_customer_raw_evidence"), list) or parsed.get("_customer_raw_evidence_equivalent"):
-        return "raw"
+        return "raw" if current else "legacy"
     if parsed.get("_customer_raw_evidence_unavailable"):
         return "unavailable"
     return "normalized_only"
+
+
+def _provenance_version(parsed: dict) -> int:
+    try:
+        return int(parsed.get("_customer_provenance_version") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def attachment_customer_candidates(parsed: dict | None) -> list[dict]:
@@ -386,10 +411,22 @@ def customer_evidence(
     if verified_names and email_label_present and parsed.get("_customer_raw_evidence_unavailable"):
         # The email's raw label spellings could not be kept, and the body
         # holds characters normalization changes: its labels are not
-        # trustworthy identity evidence. Weak - a dispatcher confirmation is
-        # required; they never authorize on their own.
+        # trustworthy identity evidence on their own. Only the email's
+        # labels are downgraded. Independently trustworthy document labels
+        # (persisted attachments, raw spellings kept) still decide, and a
+        # Python-key difference between them and the email labels has
+        # already failed closed above as conflicting.
         value = next(iter(verified_names))
-        return CustomerEvidence("weak", value, ordered, provenance=provenance)
+        if other_source_labels:
+            name = other_source_labels[0][1]
+            return CustomerEvidence("verified", value, ordered, name,
+                                    tuple(dict.fromkeys(raw for raw, _ in other_source_labels)),
+                                    tuple(other_source_labels), provenance)
+        # Without a document, the weak email labels still constrain who a
+        # dispatcher may confirm: only a customer-master record whose
+        # normalized spelling they could be (verified_labels carries them).
+        email_labels = tuple(label for label in verified_raw if label not in other_source_labels)
+        return CustomerEvidence("weak", value, ordered, verified_labels=email_labels, provenance=provenance)
     if verified_names:
         value, name = next(iter(verified_names.items()))
         return CustomerEvidence("verified", value, ordered, name, raw_names, labels, provenance)

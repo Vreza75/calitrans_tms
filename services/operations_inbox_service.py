@@ -2749,14 +2749,19 @@ def _email_load_routing(
 
     - the classifier's routed load, if any, is judged by
       email_load_action_state (customer authority plus load ownership);
-    - with no routed load but a resolved authority, the exact-identifier
+    - with no routed load, blocked authority is reported as blocked (the
+      email goes to review); with a resolved authority the exact-identifier
       match is re-run in that customer's scope (resolve_load_match with
       confirmed_customer, as the guard calls it), because the classifier
       scopes by normalized labels and cannot see a raw-only distinction.
 
     A lookup failure is ("blocked", "lookup_unavailable"), never clean."""
     try:
-        from application.work_items.email_matching import email_load_action_state, resolve_customer_authority
+        from application.work_items.email_matching import (
+            BLOCKING_AUTHORITY_BASES,
+            email_load_action_state,
+            resolve_customer_authority,
+        )
         from services.load_matching_service import resolve_load_match
 
         # Exactly the row the guard will later read (raw_text = latest_body).
@@ -2764,6 +2769,8 @@ def _email_load_routing(
         with transaction() as conn:
             if routed_load_id is None:
                 authority = resolve_customer_authority(conn, row)
+                if authority.basis in BLOCKING_AUTHORITY_BASES:
+                    return None, "blocked", authority.basis
                 if authority.customer is None:
                     return None, None, None
                 match = resolve_load_match(tokens, dict(parsed), subject, latest_body, conn=conn,
@@ -4462,6 +4469,12 @@ def _prepare_operations_email_record(message: dict, *, pre_saved_attachments: li
             # No identity-sensitive character in the body: the normalized
             # labels are the original spellings.
             parsed["_customer_raw_evidence_equivalent"] = True
+    # The markers above follow the current provenance contract; markers
+    # without this version are revalidated, never trusted (see
+    # load_matching_service.CUSTOMER_PROVENANCE_VERSION).
+    from services.load_matching_service import CUSTOMER_PROVENANCE_VERSION
+
+    parsed["_customer_provenance_version"] = CUSTOMER_PROVENANCE_VERSION
     # An actionable existing-load match needs one customer identity, decided
     # by the command guard's own resolve_customer_authority over the same
     # evidence (email labels with provenance, attachment claims). Conflicts,
@@ -4477,9 +4490,13 @@ def _prepare_operations_email_record(message: dict, *, pre_saved_attachments: li
     if routed_load_id is not None and action_state == "authorized":
         triage["matched_load_id"] = routed_load_id
         classification["matched_load_id"] = routed_load_id
-    if routed_load_id is not None:
-        if action_state in {"blocked", "not_owner"}:
-            note = f"Customer evidence needs review ({identity_status}); no load is matched."
+    # Contradictory or ambiguous customer evidence goes to review even
+    # without a routed load (a lookup outage there changes nothing: no load
+    # is matched and every command re-checks).
+    if routed_load_id is not None or (action_state == "blocked" and identity_status != "lookup_unavailable"):
+        if action_state in {"blocked", "not_owner", "not_matched"}:
+            subject_of_review = "Load match" if action_state == "not_matched" else "Customer evidence"
+            note = f"{subject_of_review} needs review ({identity_status}); no load is matched."
             triage["matched_load_id"] = None
             classification["matched_load_id"] = None
             triage["work_queue"] = "Review"
