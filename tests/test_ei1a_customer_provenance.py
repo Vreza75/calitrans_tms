@@ -112,3 +112,27 @@ def test_unreliable_email_labels_and_trusted_documents_stay_apart():
     assert (evidence.status, evidence.provenance) == ("verified", "legacy")
     assert evidence.document_labels == ((NBSP_A, "Harbor Logistics"),)
     assert evidence.email_labels == (("Harbor Logistics", "Harbor Logistics"),)
+
+
+# --- Round 5: only a complete preview revalidates a historical attachment ----
+
+def test_full_length_preview_is_partial_and_never_revalidates():
+    from services.load_matching_service import ATTACHMENT_PREVIEW_CHARS
+
+    head = f"DELIVERY ORDER\nCustomer: {NBSP_A}\n"
+    preview = head + "x" * (ATTACHMENT_PREVIEW_CHARS - len(head))
+    legacy = _attachment(_label("Harbor Logistics", "document"), _label("Harbor Logistics", "document"),
+                         version=None, preview=preview)
+    evidence = customer_evidence({"_operations_attachments": legacy}, [], has_text=True)
+    assert evidence.document_labels == ()                       # nothing read from the partial preview
+    assert evidence.unverified_document_labels == (("Harbor Logistics", "Harbor Logistics"),)
+
+
+def test_preview_one_character_short_of_the_limit_is_complete():
+    from services.load_matching_service import ATTACHMENT_PREVIEW_CHARS
+
+    head = f"DELIVERY ORDER\nCustomer: {NBSP_A}\n"
+    preview = head + "x" * (ATTACHMENT_PREVIEW_CHARS - 1 - len(head))
+    legacy = _attachment(_label("Harbor Logistics", "document"), version=None, preview=preview)
+    evidence = customer_evidence({"_operations_attachments": legacy}, [], has_text=True)
+    assert evidence.document_labels == ((NBSP_A, "Harbor Logistics"),)

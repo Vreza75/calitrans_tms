@@ -341,6 +341,11 @@ def _provenance_version(parsed: dict, key: str = "_customer_provenance_version")
         return 0
 
 
+# Characters of attachment text persisted as text_preview by every revision
+# (services.operations_attachment_service.save_operations_attachment).
+ATTACHMENT_PREVIEW_CHARS = 1800
+
+
 def attachment_customer_candidates(parsed: dict | None) -> list[dict]:
     """Customer candidates from the intake's persisted attachments, each
     marked with whether its spelling is the document's own
@@ -352,10 +357,15 @@ def attachment_customer_candidates(parsed: dict | None) -> list[dict]:
         persisted candidates keep the document's characters (raw_value);
       - saved by an earlier revision, whose candidates may hold normalized
         spellings with no raw_value: revalidated against the original
-        source material persisted with it (text_preview, the attachment's
-        first 1,800 characters). The labels re-extracted from it are
+        source text persisted with it (text_preview, the attachment's first
+        1,800 characters) only when that preview is the complete text
+        (shorter than 1,800 characters). The labels re-extracted from it are
         trusted; persisted ones it does not cover stay unverified;
-      - an earlier revision with no source text: unverified.
+      - an earlier revision with a partial (full-length) preview or no
+        source text: every persisted claim stays unverified, so the
+        attachment needs a dispatcher confirmation or independent trusted
+        evidence. Labels read from a partial preview are not used at all
+        (one may be cut at the boundary).
     Unverified document labels never establish identity; they only
     constrain it (see resolve_label_identity)."""
     candidates: list[dict] = []
@@ -379,7 +389,11 @@ def _attachment_customer_candidates(attachment: dict) -> list[dict]:
         return [{**c, "_document_trusted": True} for c in persisted]
     preview = safe_str(attachment.get("text_preview"))
     revalidated = []
-    if preview.strip():
+    # text_preview is attachment_text[:ATTACHMENT_PREVIEW_CHARS]: only a
+    # shorter preview is provably the complete text. A full-length one may
+    # hide claims beyond it or cut a label at its end, so it proves nothing
+    # about the document's identity: its persisted claims stay unverified.
+    if preview.strip() and len(preview) < ATTACHMENT_PREVIEW_CHARS:
         revalidated = [
             {**c, "source": "document", "_document_trusted": True}
             for c in extract_operational_fields(document_text=preview).get("candidates", [])
