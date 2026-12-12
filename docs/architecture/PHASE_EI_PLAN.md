@@ -854,6 +854,13 @@ decided from it. The parser and the classification text are unchanged.
    records match it today; it only limits confirmation. Document labels
    are trusted per attachment (current contract version, or revalidated
    against the attachment's persisted source text).
+11. **Customer-master changes are serialized with customer authority**
+   (round 5). Every decision takes transaction-scoped shared advisory
+   locks on the customer-identity key groups it reads
+   (`lock_customer_identities`). Every customer-master insert, rename or
+   delete takes the exclusive lock on its old and new keys, through the
+   `customers_identity_lock` trigger. Only a historical attachment preview
+   shorter than 1,800 characters is complete source evidence.
 10. **Confirmations are revalidated at every command** (round 4). The
    confirmed record must still exist and still be a customer the current
    evidence could denote (`confirmation_ineligibility`, shared by the
@@ -1031,6 +1038,9 @@ returned F1, F2 and F4 as HOLD. See "PR #29: review round 2" below.
 HOLD. See "PR #29: review round 3" below.
 *Round 4 (2026-12-12):* review of `241e9e7` closed F4 and kept F1 and F2
 open. See "PR #29: review round 4" below.
+*Round 5 (2026-12-12):* review of `c2ff6c4` returned HOLD on F1
+(customer-master TOCTOU) and F2 (historical attachment preview). See
+"PR #29: review round 5" below.
 
 | Finding | At `350bee0` | Now |
 |---|---|---|
@@ -1607,6 +1617,147 @@ F3 locking, F4 stale-match protection, F5 lookup handling, actor
 authorization, movement idempotency and the PR #30 exact-ID safeguards are
 unchanged, and their suites are part of the combined certification. There
 is no schema change.
+
+## PR #29: review round 5, customer-master TOCTOU and historical previews (2026-12-12)
+
+Review of `c2ff6c41214561c0bb3678219d3187dcdc018775`:
+- **Closed:** master integration, F3, F4 and F5.
+- **Open (P2):** F1, a customer-master TOCTOU race, and F2, partial
+  historical attachment previews.
+
+**Reproduction at `c2ff6c4`.** All runs used a disposable PostgreSQL 16
+database, genuine MIME ingestion, and records written by the actual older
+code (`8f8cc42`, `5e1c683`).
+
+| Case | Result |
+|---|---|
+| F1, in-flight rename: a legacy label; B confirmed; an uncommitted transaction renames B and its load to "Bravo Freight"; an update is sent, then the rename commits | The command waited on B's row lock (`get_customer ... FOR SHARE`), then read the renamed row. Its normalization candidates came from the earlier snapshot, so B still looked eligible. **200: a now-ineligible customer was authorized.** |
+| F1, addition or deletion during a validated confirmation | The insert of a colliding record **committed inside the validation window**. Deleting a candidate was already blocked by the existing row locks. |
+| F1, rename of the label customer or the confirmed customer during a paused update, link, create or confirm | Already blocked by the existing `FOR SHARE` row locks (these tests pass at `c2ff6c4` and now pin the behaviour). |
+| F2, claim beyond the 1,800-character preview with the same normalized spelling: preview `Harbor<NBSP>Logistics`, beyond it `Harbor Logistics` (both revisions) | Preview revalidation keyed by normalized spelling discarded the second claim. **Update: 200.** |
+| F2, partial preview with a single claim (both revisions) | Taken as proof of the whole document. **Update: 200, with no confirmation.** |
+| F2, a different customer beyond the preview; a label cut at the preview boundary | Already failed closed (`conflicting_customer`), because the older code persisted every claim. These are kept as regressions. |
+
+The new tests fail **8 of 18** at `c2ff6c4`.
+
+### F1: transaction-level customer authority (CLOSED)
+
+- **Key groups.** `customer_identity_lock_key(name)` (SQL) maps every name
+  that identity matching or ingestion normalization can treat as the same
+  customer to one key: NFC, U+200B removed, ASCII letters and digits only,
+  upper case, hashed. This is the same superset grouping as the
+  normalization-candidate prefilter.
+- **Decisions take shared locks.** `lock_customer_identities` takes
+  `pg_advisory_xact_lock_shared` on those keys, in key order, for:
+  - every evidence label spelling, in `resolve_label_identity` (so for the
+    confirm command and every authority decision);
+  - the confirmation's stored name and the confirmed record's current
+    name, in `resolve_customer_authority`;
+  - the load's stored owner name, after the load row lock, in
+    `require_load_ownership`, which then re-resolves the owner;
+  - the caller's supplied customer claims;
+  - the typed name, in `confirm_work_item_customer`.
+
+  Read paths take the same shared locks for a consistent view.
+- **Writers take exclusive locks.** The trigger `customers_identity_lock`
+  (BEFORE INSERT, DELETE, or UPDATE OF company_name) takes
+  `pg_advisory_xact_lock` on the old and new keys. A write therefore waits
+  for decisions in flight on those keys, and a decision waits for a write
+  in flight, then sees its committed result. A confirmation invalidated by
+  a write is rejected as `customer_confirmation_stale` with zero writes.
+- **No table lock.** Only the affected key groups are serialized. The
+  existing `FOR SHARE` row locks stay.
+- **Lock order.** Intake row lock, then advisory shared locks, then the
+  load row lock (F3, unchanged), then the owner's shared key. Shared locks
+  never conflict with each other. A writer that updates `loads` before
+  `customers` can deadlock with a command; PostgreSQL then aborts one
+  transaction (fail closed, zero writes). Customer renames should update
+  `customers` first.
+- **Fail closed if the migration is missing.** Without the migration, the
+  key function does not exist and decisions fail as `lookup_unavailable`.
+
+**Database change** (`database/customer_identity_lock_migration.sql`, added
+to `MIGRATION_ORDER` after `schema.sql`):
+- *Purpose:* the serialization described above.
+- *SQL:* one SQL function, one trigger function, one trigger; idempotent
+  (`create or replace`, `drop trigger if exists`).
+- *Impact:* no table, column or data change. Customer-master writes take
+  two advisory locks. Inbox decisions take a few shared advisory locks.
+- *Existing data:* unchanged.
+- *Rollback:* `drop trigger if exists customers_identity_lock on customers;
+  drop function if exists customers_identity_lock();
+  drop function if exists customer_identity_lock_key(text);`. After this,
+  Inbox decisions fail closed until it is reapplied.
+- *Deployment:* apply before deploying this code (otherwise Inbox commands
+  fail closed).
+- *Files:* the migration, `scripts/run_migrations.py`,
+  `tests/test_migration_runner.py`, `repositories/customer_confirmation_repo.py`,
+  `application/work_items/email_matching.py`,
+  `application/work_items/customer_confirmation.py`.
+- *Test plan:* the combined disposable certification applies all
+  migrations; `test_ei1a_round5_customer_master_concurrency.py` exercises
+  the trigger against concurrent commands.
+
+### F2: historical attachment previews (CLOSED)
+
+- **Only a complete preview counts.** `text_preview` is
+  `attachment_text[:1800]` in every revision
+  (`ATTACHMENT_PREVIEW_CHARS`). Only a preview shorter than that is
+  provably the complete text, and only then is a historical attachment
+  revalidated from it.
+- **Partial or missing previews.** A full-length preview may hide claims
+  beyond it or cut a label at its end, so it proves nothing about the
+  document's identity:
+  - every persisted claim stays unverified (it limits confirmation; the
+    dispatcher must confirm unless independent trusted evidence exists);
+  - labels read from a partial preview are not used at all.
+- **Unchanged paths.** Current-version attachments, which are parsed in
+  full, and complete historical previews keep their workflows. Conflicting
+  trusted claims fail closed.
+
+### Regressions
+
+`test_ei1a_round5_customer_master_concurrency.py` (7 tests). Commands are
+paused by a hook right after validation, and a second connection attempts
+the customer-master change with a 1.5 s `lock_timeout`:
+- rename of the label customer during update and link (it waits);
+- rename of the confirmed customer during confirm (it waits);
+- addition and deletion during confirm (they wait);
+- rename of the confirmed customer during update: it waits; once
+  committed, the confirmation is stale; after a rename back, a valid exact
+  retry succeeds;
+- rename during create (it waits);
+- an in-flight rename (customer and its load): the command waits, then is
+  rejected with zero writes.
+
+`test_ei1a_round5_historical_attachment_preview.py` (11 tests, both
+historical revisions):
+- a claim beyond the preview, naming another customer or with the same
+  normalized spelling, is never discarded;
+- a label cut at the boundary establishes nothing;
+- a partial preview requires confirmation limited to the claim, then works;
+- a complete historical preview keeps its workflow;
+- a current long attachment is parsed in full (same customer works,
+  conflicting fails closed).
+
+Unit tests: 2 added (full-length versus complete preview).
+
+| Check | Result |
+|---|---|
+| New regressions at `c2ff6c4` | **8 failed**, 10 passed |
+| After the fixes | **18 passed**; unit tests **21 passed** |
+| Combined disposable-PostgreSQL certification | **516 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,778 passed, 553 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+F3 locking and atomicity, F4 stale-match protection, F5 lookup handling,
+actor authorization, movement idempotency and the PR #30 exact-ID
+safeguards are unchanged, and their suites are part of the combined
+certification.
 
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 

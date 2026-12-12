@@ -135,6 +135,26 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Review round 5: customer-master TOCTOU and historical previews
+(2026-12-12).** Review of `c2ff6c4` returned HOLD on F1 and F2. Both are
+reproduced and now closed:
+- **F1:** an in-flight customer rename made a stale candidate set authorize
+  a now-ineligible customer (200). Inbox decisions now take shared advisory
+  locks per customer-identity key group, and customer-master writes take
+  exclusive ones through a trigger (new migration
+  `customer_identity_lock_migration.sql`; apply it before deploying this
+  code).
+- **F2:** a full-length (1,800-character) historical preview no longer
+  proves a document's identity; only a complete preview revalidates.
+
+Evidence:
+- New tests: 18 (8 fail on `c2ff6c4`).
+- Combined certification: 516 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,778 passed.
+
+Details: "PR #29: review round 5" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Review round 4: F1 and F2 with confirmation freshness (2026-12-12).**
 Review of `241e9e7` closed F4 and kept F1 and F2 open. Both were reproduced
 with records written by the actual older ingestion code (`8f8cc42`,
