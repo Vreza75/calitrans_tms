@@ -12,6 +12,8 @@ from typing import Any
 
 from sqlalchemy import text
 
+from utils.text_helpers import safe_str
+
 ACTION_TYPE = "work_item_customer_confirmed"
 ACTION_STATUS = "Confirmed"
 
@@ -26,6 +28,34 @@ def _identity_key_sql(expression: str) -> str:
         "translate(btrim(regexp_replace(normalize(" + expression + ", NFC), '[[:space:]]+', ' ', 'g')), "
         "'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
     )
+
+
+# Advisory-lock class shared with database/customer_identity_lock_migration.sql.
+CUSTOMER_IDENTITY_LOCK_CLASS = 742101
+
+
+def lock_customer_identities(conn, names) -> None:
+    """Take, until the transaction ends, a SHARED advisory lock on the
+    customer-identity key group of each name (customer_identity_lock_key:
+    every customer-master name that identity matching or ingestion
+    normalization can treat as the same customer shares a key).
+
+    Customer-master inserts, renames and deletes take the EXCLUSIVE lock on
+    their old and new keys (trigger customers_identity_lock), so once these
+    are held no record can enter, leave or change within the groups this
+    decision reads until it commits, and a write already in flight is
+    waited for: the decision then sees its committed result. Only those
+    key groups are serialized - never the table. Locks are taken in key
+    order; shared locks never conflict with each other. Fails (and the
+    caller fails closed) if the migration is missing."""
+    names = sorted({safe_str(name) for name in names or () if safe_str(name).strip()})
+    if not names:
+        return
+    conn.execute(text("""
+        select count(pg_advisory_xact_lock_shared(:class, key))
+        from (select distinct customer_identity_lock_key(name) as key
+              from unnest(cast(:names as text[])) as name order by 1) ordered
+    """), {"class": CUSTOMER_IDENTITY_LOCK_CLASS, "names": names})
 
 
 def find_customer_matches(conn, customer: str) -> list:

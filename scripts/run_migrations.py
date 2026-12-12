@@ -54,6 +54,8 @@ DATABASE_DIR = REPO_ROOT / "database"
 #   domain_events_migration.sql              - independent, no FKs (Phase 9 durable realtime domain events)
 #   operations_ai_feedback_idempotency_migration.sql - ALTERs operations_ai_feedback
 #                                               (needs operations_email_workflow_migration.sql)
+#   customer_identity_lock_migration.sql     - trigger on customers (needs schema.sql only;
+#                                               EI-1A customer-authority serialization)
 MIGRATION_ORDER = [
     "schema.sql",
     "portpro_style_migration.sql",
@@ -77,6 +79,7 @@ MIGRATION_ORDER = [
     "load_query_indexes_migration.sql",
     "domain_events_migration.sql",
     "operations_ai_feedback_idempotency_migration.sql",
+    "customer_identity_lock_migration.sql",
 ]
 
 

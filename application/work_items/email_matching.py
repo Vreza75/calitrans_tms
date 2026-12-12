@@ -142,6 +142,10 @@ def resolve_label_identity(conn, evidence: CustomerEvidence) -> LabelIdentity:
     trusted = (*evidence.document_labels, *(evidence.email_labels if email_trusted else ()))
     unreliable = (*(() if email_trusted else evidence.email_labels), *evidence.unverified_document_labels)
     try:
+        # Freeze the customer-master key groups this decision reads (raw
+        # resolution, normalization candidates) until the transaction ends.
+        customer_confirmation_repo.lock_customer_identities(
+            conn, [spelling for label in evidence.verified_labels for spelling in label])
         if trusted:
             resolved = _resolve_labels(conn, trusted)
             if resolved.status != "resolved" or not unreliable:
@@ -234,6 +238,11 @@ def require_load_ownership(conn, authority: CustomerAuthority, load_id: int, *, 
     """
     try:
         status, owner_id, stored = customer_confirmation_repo.load_customer_ownership(conn, load_id, lock=lock)
+        if stored.strip():
+            # The load is locked (command path); freeze its owner's key group
+            # and re-resolve inside it.
+            customer_confirmation_repo.lock_customer_identities(conn, [stored, authority.customer])
+            status, owner_id = customer_confirmation_repo.resolve_customer_id(conn, stored)
         expected = authority.customer_id
         label_status = "resolved"
         if expected is None:
@@ -290,7 +299,12 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
     unconfirmed = "customer_provenance_unverified" if label.status == "unverifiable" else "customer_unconfirmed"
     if row.get("id") is None:  # being ingested: no confirmation can exist yet
         return CustomerAuthority(None, unconfirmed, evidence)
-    confirmation = customer_confirmation_repo.latest_confirmation(conn, int(row["id"]))
+    try:
+        confirmation = customer_confirmation_repo.latest_confirmation(conn, int(row["id"]))
+        if confirmation is not None:
+            customer_confirmation_repo.lock_customer_identities(conn, [confirmation.get("customer")])
+    except Exception:
+        return CustomerAuthority(None, "lookup_unavailable", evidence)
     if confirmation is None or not _confirmation_role_authorized(confirmation.get("role")):
         # Only confirm_work_item_customer writes these rows, and it requires
         # WORK_ITEM_MANAGE; a row whose recorded role lacks it is ignored.
@@ -303,7 +317,14 @@ def resolve_customer_authority(conn, row) -> CustomerAuthority:
         customer_id = int(confirmation.get("customer_id"))
     except (TypeError, ValueError):
         return CustomerAuthority(None, "customer_unconfirmed", evidence)
-    record = customer_confirmation_repo.get_customer(conn, customer_id)
+    try:
+        record = customer_confirmation_repo.get_customer(conn, customer_id)  # row locked FOR SHARE
+        if record is not None:
+            # The record's current key group too (it may differ from the
+            # name stored with the confirmation).
+            customer_confirmation_repo.lock_customer_identities(conn, [record["company_name"]])
+    except Exception:
+        return CustomerAuthority(None, "lookup_unavailable", evidence)
     if record is None or confirmation_ineligibility(label, int(record["id"])) is not None:
         # Deleted, or no longer a customer the evidence could denote (e.g.
         # renamed): the confirmation was valid once but no longer is.
@@ -389,6 +410,7 @@ def require_supplied_customers_match(conn, authority: CustomerAuthority, supplie
     if not labels:
         return
     try:
+        customer_confirmation_repo.lock_customer_identities(conn, [s for label in labels for s in label])
         claimed = _resolve_labels(conn, labels)
     except Exception:
         raise ConflictError(review_reason("lookup_unavailable"))
