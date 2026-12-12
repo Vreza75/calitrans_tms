@@ -220,8 +220,10 @@ def test_f3_concurrent_updates_of_one_load_serialize_without_deadlock(env, tmp_p
     barrier = threading.Barrier(2)
     original = email_matching.require_load_ownership
 
-    def held(conn, authority, load_id):
-        original(conn, authority, load_id)
+    def held(conn, authority, load_id, *, lock=True):
+        original(conn, authority, load_id, lock=lock)
+        if not lock:  # read path (capability hint), not the command
+            return
         try:
             barrier.wait(timeout=3)
         except threading.BrokenBarrierError:

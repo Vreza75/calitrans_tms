@@ -113,7 +113,8 @@ def test_f1_lost_raw_spelling_never_authorizes(env, monkeypatch):
     _, _, parsed, actions = _state(env, intake)
     assert parsed.get("_customer_raw_evidence_unavailable") is True and "_customer_raw_evidence" not in parsed
     assert "update_existing_load" not in actions
-    _refused(env, lambda: _update(env, intake, load_b), "customer_unconfirmed")
+    # The weak labels still limit confirmation to the records they could be.
+    _refused(env, lambda: _update(env, intake, load_b), "customer_provenance_unverified")
 
 
 def _historical(env, label, load):

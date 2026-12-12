@@ -75,8 +75,14 @@ test("P1-01: stale collapsed match cannot write the warehouse from the browser",
   await login(page);
   await openWorkItem(page, intake);
   await expect(page.getByText(`Matched to Load #${load}.`)).toBeVisible();
-  await expectBlocked(page, `/work-items/${intake}/update-load`,
-    () => page.getByRole("button", { name: "Update Load" }).click(), "conflicting_identifiers");
+  // allowed_actions runs the command guard's own decision against the load's
+  // current state (EI-1A round 3, F4): the stale match is not offered at all.
+  const actions = page.getByRole("region", { name: "Actions" });
+  await expect(actions.getByRole("button", { name: "Update Load" })).toHaveCount(0);
+  // The manual link path stays available and is refused by its command.
+  await actions.getByPlaceholder("Load ID").fill(String(load));
+  await expectBlocked(page, `/work-items/${intake}/link-load`,
+    () => actions.getByRole("button", { name: "Link", exact: true }).click(), "conflicting_identifiers");
   expect(seed<{ warehouse: string | null }>("load", String(load)).warehouse).toBeNull();
 });
 
