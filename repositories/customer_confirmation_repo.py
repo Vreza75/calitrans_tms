@@ -5,6 +5,7 @@ action type, so a row here is authoritative server state, never client input.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -12,6 +13,7 @@ import unicodedata
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from utils.text_helpers import safe_str
 
@@ -41,6 +43,87 @@ CUSTOMER_MASTER_LOCK_WAIT_SECONDS = 5.0
 class CustomerMasterBusy(RuntimeError):
     """The customer-master lock could not be taken within the bounded wait.
     Retryable: nothing was written."""
+
+
+class CustomerMasterGuardUnavailable(RuntimeError):
+    """The database guard that serializes customer-master writes is
+    missing, disabled or altered: customer authority cannot be trusted to
+    hold until commit, so no customer-authorized mutation may proceed."""
+
+
+# The required guard, exactly as the migrations install it:
+# customer_master_lock_migration.sql (trigger and function) and
+# customer_master_guard_hardening_migration.sql (ENABLE ALWAYS).
+GUARD_TRIGGER = "customers_master_write_guard"
+GUARD_FUNCTION = "customer_master_write_guard"
+# SHA-256 of the guard function body (pg_proc.prosrc). A unit test keeps it
+# equal to the migration file's body.
+GUARD_FUNCTION_SHA256 = "da57b1d5fabae76c30048a37de0d794ebb032aaac36c8d0c9dac5bbcc6f903d6"
+# Statement-level (no ROW bit 1) BEFORE (2) INSERT (4) DELETE (8)
+# UPDATE (16) TRUNCATE (32).
+GUARD_TRIGGER_TYPE = 2 | 4 | 8 | 16 | 32
+
+
+def customer_master_guard_drift(conn) -> str | None:
+    """Why the customer-master write guard is not intact, or None. Read
+    from the catalogs in the caller's transaction: the trigger must exist on
+    customers, fire ALWAYS, be the BEFORE statement trigger for INSERT,
+    UPDATE OF company_name, DELETE and TRUNCATE, and run the unmodified
+    plpgsql guard function."""
+    row = conn.execute(text("""
+        select t.tgenabled::text as enabled, t.tgtype::int as type, t.tgqual is null as unconditional,
+               t.tgattr::text = (select attnum::text from pg_attribute
+                                 where attrelid = 'customers'::regclass
+                                   and attname = 'company_name') as columns_ok,
+               p.proname as function, p.prosrc as source, l.lanname as language,
+               p.prosecdef as security_definer, p.pronargs as arguments
+        from pg_trigger t
+        join pg_proc p on p.oid = t.tgfoid
+        join pg_language l on l.oid = p.prolang
+        where t.tgrelid = 'customers'::regclass and t.tgname = :trigger and not t.tgisinternal
+    """), {"trigger": GUARD_TRIGGER}).mappings().first()
+    if row is None:
+        return "guard trigger missing"
+    if row["enabled"] != "A":
+        return f"guard trigger not enabled ALWAYS ({row['enabled']})"
+    if row["type"] != GUARD_TRIGGER_TYPE or not row["unconditional"] or not row["columns_ok"]:
+        return "guard trigger definition altered"
+    if (row["function"] != GUARD_FUNCTION or row["language"] != "plpgsql" or row["security_definer"]
+            or row["arguments"] != 0
+            or hashlib.sha256((row["source"] or "").encode("utf-8")).hexdigest() != GUARD_FUNCTION_SHA256):
+        return "guard function altered"
+    return None
+
+
+def require_customer_master_guard(conn, wait_seconds: float | None = None) -> None:
+    """For an Inbox customer-authority decision, before it reads any
+    customer-master record: lock customers in ROW EXCLUSIVE mode, then
+    verify the guard (customer_master_guard_drift).
+
+    ROW EXCLUSIVE is the weakest table lock that conflicts with every DDL
+    able to remove the guard: disabling or enabling the trigger (SHARE ROW
+    EXCLUSIVE), dropping the trigger or cascading a drop of its function
+    (ACCESS EXCLUSIVE) and TRUNCATE (ACCESS EXCLUSIVE). It does not conflict with
+    INSERT, UPDATE, DELETE or reads (themselves ROW EXCLUSIVE or weaker),
+    nor with other decisions. Held to commit, the verified trigger cannot
+    be dropped or disabled before this transaction ends. Waits for in-flight
+    DDL (bounded), then raises CustomerMasterBusy; raises
+    CustomerMasterGuardUnavailable on drift."""
+    deadline = time.monotonic() + (CUSTOMER_MASTER_LOCK_WAIT_SECONDS if wait_seconds is None else wait_seconds)
+    while True:
+        try:
+            with conn.begin_nested():
+                conn.execute(text("lock table customers in row exclusive mode nowait"))
+            break
+        except DBAPIError as exc:
+            if getattr(getattr(exc, "orig", None), "pgcode", None) != "55P03":
+                raise
+            if time.monotonic() >= deadline:
+                raise CustomerMasterBusy("customer master is busy; retry") from exc
+            time.sleep(0.05)
+    drift = customer_master_guard_drift(conn)
+    if drift:
+        raise CustomerMasterGuardUnavailable(drift)
 
 
 def _take_customer_master_lock(conn, function: str, wait_seconds: float | None) -> None:

@@ -50,6 +50,8 @@ def test_dependent_migrations_come_after_what_they_depend_on():
     assert order["schema.sql"] < order["multi_container_migration.sql"]
     # schema.sql creates customers before its customer-master lock trigger.
     assert order["schema.sql"] < order["customer_master_lock_migration.sql"]
+    # The hardening migration alters the trigger the lock migration creates.
+    assert order["customer_master_lock_migration.sql"] < order["customer_master_guard_hardening_migration.sql"]
 
 
 def test_mask_redacts_credentials_but_keeps_host_and_db():

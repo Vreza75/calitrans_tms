@@ -438,15 +438,23 @@ def require_email_load_match(
 
 
 def lock_customer_master(conn) -> None:
-    """Hold the customer-master identity lock SHARED for this command's
-    transaction (repositories.customer_confirmation_repo
+    """Verify the customer-master write guard, then hold the customer-master
+    identity lock SHARED for this command's transaction (repositories.customer_confirmation_repo
     .lock_customer_master_shared): right after the intake row lock, before
     any load or customer row lock, so customer INSERT, rename, DELETE and
     TRUNCATE cannot change the decision before it commits. A write in
     flight is waited for (bounded); then the action fails as retryable
     customer_master_busy with zero writes."""
     try:
+        # First the enforcement-integrity contract: the database guard that
+        # makes customer writes respect this lock must be intact, and stays
+        # so until commit (require_customer_master_guard).
+        customer_confirmation_repo.require_customer_master_guard(conn)
         customer_confirmation_repo.lock_customer_master_shared(conn)
+    except customer_confirmation_repo.CustomerMasterGuardUnavailable as exc:
+        raise ConflictError(
+            "Customer-master protection is unavailable; customer-authorized actions are refused "
+            "(customer_master_guard_unavailable).") from exc
     except customer_confirmation_repo.CustomerMasterBusy as exc:
         raise ConflictError("Customer master is being changed; retry the action (customer_master_busy).") from exc
     except Exception as exc:

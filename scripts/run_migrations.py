@@ -56,6 +56,8 @@ DATABASE_DIR = REPO_ROOT / "database"
 #                                               (needs operations_email_workflow_migration.sql)
 #   customer_master_lock_migration.sql       - statement trigger on customers (needs schema.sql
 #                                               only; EI-1A customer-master serialization)
+#   customer_master_guard_hardening_migration.sql - ENABLE ALWAYS + no TRUNCATE on customers
+#                                               (needs customer_master_lock_migration.sql)
 MIGRATION_ORDER = [
     "schema.sql",
     "portpro_style_migration.sql",
@@ -80,6 +82,7 @@ MIGRATION_ORDER = [
     "domain_events_migration.sql",
     "operations_ai_feedback_idempotency_migration.sql",
     "customer_master_lock_migration.sql",
+    "customer_master_guard_hardening_migration.sql",
 ]
 
 

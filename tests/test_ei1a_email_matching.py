@@ -95,6 +95,7 @@ def test_update_requires_exact_persisted_match(monkeypatch):
                         lambda conn, load_id, lock=True: ("resolved", 1, CUSTOMER))
     monkeypatch.setattr(customer_confirmation_repo, "resolve_customer_id", lambda conn, name: ("resolved", 1))
     monkeypatch.setattr(customer_confirmation_repo, "lock_customer_master_shared", lambda conn, wait_seconds=None: None)
+    monkeypatch.setattr(customer_confirmation_repo, "require_customer_master_guard", lambda conn, wait_seconds=None: None)
     monkeypatch.setattr(customer_confirmation_repo, "get_customer",
                         lambda conn, customer_id: {"id": 1, "company_name": CUSTOMER})
 
