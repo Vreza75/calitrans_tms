@@ -16,6 +16,7 @@ from __future__ import annotations
 from unittest import mock
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import text
 
 import db_client
@@ -203,6 +204,7 @@ def test_reclaim_orphaned_staging_files_removes_only_old_files(storage_dir):
 def sqlite_documents(monkeypatch, tmp_path):
     db_path = tmp_path / "documents_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)

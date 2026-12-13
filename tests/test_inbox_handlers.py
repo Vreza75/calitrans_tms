@@ -10,6 +10,7 @@ from __future__ import annotations
 from unittest import mock
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import text
 
 import db_client
@@ -293,6 +294,7 @@ def test_inbox_sync_handler_is_registered():
 def sqlite_worker_jobs_for_dedup(monkeypatch, tmp_path):
     db_path = tmp_path / "inbox_dedup_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)

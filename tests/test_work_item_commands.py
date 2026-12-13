@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import text
 
 import db_client
@@ -20,6 +21,7 @@ def sqlite_order_intake(monkeypatch, tmp_path):
     commit/rollback atomicity without needing Postgres or jsonb."""
     db_path = tmp_path / "work_items_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)

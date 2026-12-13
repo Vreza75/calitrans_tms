@@ -21,6 +21,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import event, text
 
 import db_client
@@ -42,6 +43,7 @@ MESSAGE = {
 def sqlite_order_intake(monkeypatch, tmp_path):
     db_path = tmp_path / "order_intake_idempotency_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
