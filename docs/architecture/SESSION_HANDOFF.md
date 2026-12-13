@@ -135,6 +135,28 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Review round 7: customer-master enforcement integrity (2026-12-12).**
+Reproduced at `c6a18c1`: with the guard trigger disabled or dropped, an
+in-flight rename let an update commit (200); a loads-first TRUNCATE
+deadlocked (40P01).
+- Every customer-authorized command now locks `customers` in ROW EXCLUSIVE
+  mode, which blocks disabling or dropping the trigger and TRUNCATE until
+  commit. It then verifies the guard from the catalogs: trigger enabled
+  ALWAYS, its events and column, and the function body hash. Drift is a
+  409 `customer_master_guard_unavailable` with zero writes.
+- New migration `customer_master_guard_hardening_migration.sql`: ENABLE
+  ALWAYS, and TRUNCATE revoked from every role. **Owner approval
+  required.**
+- Limitation: a concurrent `create or replace function` by the function's
+  owner is not lockable; it needs a dedicated migration-owner role.
+
+Evidence:
+- Combined certification: 536 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,789 passed.
+
+Details: "PR #29: review round 7" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Review round 6: lock architecture and preview completeness
 (2026-12-12).** Review of `16327cd` returned HOLD on F1, F2 and the
 migration.

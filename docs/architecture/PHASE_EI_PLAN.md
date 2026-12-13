@@ -865,6 +865,16 @@ decided from it. The parser and the classification text are unchanged.
      lock.
    - Only a historical attachment preview whose stored, untrimmed value is
      shorter than 1,800 characters is complete source evidence.
+12. **Enforcement integrity** (round 7). Before reading any customer record,
+   every customer-authorized command:
+   - locks `customers` in ROW EXCLUSIVE mode, held to commit, which blocks
+     disabling, dropping or recreating the guard trigger and TRUNCATE;
+   - verifies the guard in its own transaction: the trigger exists, is
+     enabled ALWAYS, has the expected events and column, and runs the
+     unmodified function (`require_customer_master_guard`).
+
+   Drift refuses the action as `customer_master_guard_unavailable` with zero
+   writes. TRUNCATE of `customers` is revoked from every role.
 10. **Confirmations are revalidated at every command** (round 4). The
    confirmed record must still exist and still be a customer the current
    evidence could denote (`confirmation_ineligibility`, shared by the
@@ -1049,6 +1059,9 @@ open. See "PR #29: review round 4" below.
 lock deadlock), F2 (preview trimmed before the completeness check) and the
 migration. See "PR #29: review round 6" below. The round-6 design
 **replaces** the round-5 migration and needs owner approval.
+*Round 7 (2026-12-12):* EI1A-F1-ENFORCEMENT: guard integrity and
+TRUNCATE. See "PR #29: review round 7" below. It adds a migration that
+needs owner approval.
 
 | Finding | At `350bee0` | Now |
 |---|---|---|
@@ -1940,6 +1953,137 @@ lock first.
 | Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
 | Authentication, session and permission tests | **256 passed** |
 | Full backend | **1,787 passed, 561 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+## PR #29: review round 7, customer-master enforcement integrity (2026-12-12)
+
+Task EI1A-F1-ENFORCEMENT on `c6a18c156192734269d5cfd305734de517a75c86`.
+
+### Reproduction at `c6a18c1` (disposable PostgreSQL 16; see the limits below)
+
+| Finding | Result |
+|---|---|
+| P1: guard trigger **disabled** (`alter table customers disable trigger ...`); B confirmed; an uncommitted rename of B and its load; then an update | **200.** The shared advisory lock no longer excluded the writer. |
+| P1: guard trigger **dropped**; same sequence | **200.** |
+| P2: a command that has read customers and is waiting for a load row; a session that holds that load row runs `truncate customers` | **40P01 deadlock detected** (the TRUNCATE was aborted). |
+
+Lock probe: while a session holds ROW EXCLUSIVE on `customers`:
+- disabling the trigger, dropping it, dropping its function with CASCADE,
+  and TRUNCATE all wait (55P03 under `lock_timeout`);
+- `create or replace function` on the guard function **does not wait**;
+- a `FOR SHARE` lock on its `pg_proc` row is possible only for
+  superusers (it needs UPDATE on the catalog).
+
+### Design: enforcement-integrity contract
+
+`email_matching.lock_customer_master`, called by every customer-authorized
+command right after the intake (and account) row lock, now runs
+`customer_confirmation_repo.require_customer_master_guard` before taking
+the shared customer-master lock:
+
+1. **`lock table customers in row exclusive mode nowait`**, retried with a
+   bounded wait (5 s, then a retryable `customer_master_busy`). It is held
+   to commit.
+   - ROW EXCLUSIVE is the weakest mode that conflicts with every DDL able to
+     remove the guard: disabling or enabling the trigger (SHARE ROW
+     EXCLUSIVE), dropping it or cascading a drop of its function (ACCESS
+     EXCLUSIVE), and TRUNCATE.
+   - It is compatible with INSERT, UPDATE, DELETE, reads and other commands.
+   - So the trigger verified in step 2 cannot be disabled or dropped before
+     this transaction commits.
+2. **Catalog verification** (`customer_master_guard_drift`), in the same
+   transaction:
+   - the trigger `customers_master_write_guard` exists on `customers` and
+     is enabled **ALWAYS** (`tgenabled = 'A'`), so it also fires under
+     `session_replication_role = replica`;
+   - it is a BEFORE statement trigger for INSERT, UPDATE, DELETE and
+     TRUNCATE (`tgtype = 62`), limited to `company_name`, with no condition;
+   - its function is `customer_master_write_guard()`: plpgsql, not
+     SECURITY DEFINER, no arguments, and its body has the SHA-256 that a
+     unit test pins to the migration file.
+
+   Any drift raises `CustomerMasterGuardUnavailable`, so the action is
+   refused with 409 `customer_master_guard_unavailable` and zero writes.
+   `schema_migrations` and application start-up are not consulted; the
+   check runs in every command transaction.
+3. The shared customer-master advisory lock (round 6, unchanged).
+
+There is no cycle. Commands queue for the table lock holding only their
+intake row. Writers' DML takes ROW EXCLUSIVE, which is compatible, and the
+round-6 trigger still never waits. DDL waiting for the table lock blocks
+new commands behind it, and they fail retryably after 5 s.
+
+**TRUNCATE (P2).** It is not a business workflow. The hardening migration
+revokes TRUNCATE on `customers` from PUBLIC and from every role that holds
+it, the owner included. PostgreSQL checks the TRUNCATE privilege *before*
+requesting the ACCESS EXCLUSIVE lock, so a denied TRUNCATE (42501) never
+waits and cannot deadlock. INSERT, UPDATE and DELETE privileges are
+unchanged.
+
+### Migration: `database/customer_master_guard_hardening_migration.sql` (owner approval required)
+
+- **Purpose:** fire the guard ALWAYS, and deny TRUNCATE of customers.
+- **SQL:** `alter table customers enable always trigger
+  customers_master_write_guard;` plus a DO block that revokes TRUNCATE from
+  PUBLIC and every grantee. Idempotent. It is registered after
+  `customer_master_lock_migration.sql`.
+- **Database impact:** the trigger firing mode and the `customers` ACL. No
+  table, column, index or data change.
+- **Deployment order:** apply `customer_master_lock_migration.sql`, then
+  this file, then deploy the code. Code deployed without them refuses every
+  customer-authorized Inbox action
+  (`customer_master_guard_unavailable`). It fails closed.
+- **Rollback:**
+  `alter table customers enable trigger customers_master_write_guard;`
+  (Inbox actions then refuse until re-applied), and
+  `grant truncate on table customers to <role>` for any role that needs it
+  back. Rolling back only the code is safe.
+
+### Remaining limitations
+
+- **Replacing the guard function between validation and commit** is not
+  blocked: `create or replace function` takes no lock that a non-superuser
+  command can hold. It requires ownership of the function. Recommended
+  least privilege: install the migrations as a dedicated owner role that the
+  application does not log in as. The application role then cannot alter
+  the function, the trigger or the table, and any earlier replacement is
+  caught by step 2.
+- **Superusers** bypass privileges, so a superuser TRUNCATE (or other DDL)
+  that already holds a load row can still deadlock with a command.
+  PostgreSQL then aborts one transaction (40P01), with no partial writes.
+  Maintenance DDL on `customers` should run with no Inbox traffic.
+- **PostgreSQL 17** could not be used: Docker has no daemon here, and only
+  PostgreSQL 16 is installed. All database runs are on disposable
+  PostgreSQL 16 (`en_US.UTF-8`). The catalog columns and lock semantics
+  used are the same in 17.
+
+### Regressions
+
+`test_ei1a_round7_guard_enforcement.py` (11 tests):
+- six kinds of drift: trigger disabled, all triggers disabled, enabled for
+  ORIGIN only, dropped, function replaced, events narrowed. Each one makes
+  update, link, confirm and create refuse with zero writes; reinstalling
+  the migrations restores them, and an exact retry succeeds;
+- the reproduced in-flight rename with the trigger disabled: refused with
+  zero writes;
+- disabling the trigger, disabling all triggers, or dropping it while a
+  command holds its guard: the DDL waits, and the command commits;
+- an application-like non-superuser role cannot TRUNCATE (42501) but keeps
+  INSERT, UPDATE and DELETE;
+- a loads-first TRUNCATE by that role is denied at once (under 0.5 s), and
+  the command returns 200.
+
+`tests/test_customer_master_guard_contract.py`: the expected function hash,
+trigger events and hardening statements match the migration files.
+
+| Check | Result |
+|---|---|
+| Combined disposable-PostgreSQL certification | **536 passed, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,789 passed, 573 skipped** |
 | Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
 | PostgreSQL 17 wrapper | exit 1, no Docker daemon |
 
