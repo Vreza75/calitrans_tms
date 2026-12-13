@@ -73,10 +73,15 @@
 -- (No percent signs anywhere: the runner passes the file through a DB-API
 -- driver that would read them as parameters; RAISE uses USING MESSAGE.)
 
+-- transaction_started_at is now(), the transaction start: identical to the
+-- schema_migrations row's applied_at when the runner applies this file.
+-- With xact_id (that row's xmin) it binds the evidence to that exact
+-- installation (scripts/restore_customer_acl.py, ARCH-31-01).
 create table if not exists customer_acl_rollback_executions (
     execution_id uuid primary key default gen_random_uuid(),
     migration text not null,
     xact_id xid8 not null default pg_current_xact_id(),
+    transaction_started_at timestamptz not null default now(),
     captured_at timestamptz not null default clock_timestamp(),
     captured_by text not null default current_user,
     table_owner text not null,

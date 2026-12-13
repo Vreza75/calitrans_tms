@@ -377,7 +377,7 @@ def test_operator_restore_is_exact_and_reinstall_works(env, db, capsys):
     header, _ = _evidence(db)
 
     assert restore(url) == 0                                               # plan only
-    assert "same transaction: yes" in capsys.readouterr().out
+    assert "the installed execution" in capsys.readouterr().out
     assert _truncaters(db) == [] and _trigger_mode(db) == "A"              # unchanged
 
     assert restore(url, apply=True) == 0
@@ -412,6 +412,104 @@ def test_restore_refuses_when_the_result_would_differ(env, db):
     drifted = _acl(db)
     assert restore(url, apply=True) == 1
     assert _acl(db) == drifted and _trigger_mode(db) == "A"
+
+
+# --- ARCH-31-01: only the installed execution's evidence is accepted -------------
+
+def test_restore_rejects_evidence_of_another_execution(env, db):
+    """A manual re-run of the file records evidence that belongs to no
+    installation: naming it is refused before any change; the installed
+    execution still restores exactly."""
+    from scripts.restore_customer_acl import restore
+    from scripts.run_migrations import run as run_migrations
+
+    url = require_scratch_database_url()
+    _pre_migration_state(db, env)
+    original_acl = _acl(db)
+    assert run_migrations(url) == 0
+    installed, _ = _evidence(db)
+    _apply(db)                                                             # outside the runner
+    stray, _ = _evidence(db)
+    assert stray["execution_id"] != installed["execution_id"]
+    after_install = _acl(db)
+
+    assert restore(url, execution=str(stray["execution_id"]), apply=True) == 1
+    assert _acl(db) == after_install and _trigger_mode(db) == "A"
+    assert restore(url, execution=str(installed["execution_id"]), apply=True) == 0
+    assert _acl(db) == original_acl
+
+
+def test_restore_rejects_a_missing_or_altered_installation_record(env, db):
+    from scripts.restore_customer_acl import LEGACY_EXIT, restore
+    from scripts.run_migrations import run as run_migrations
+
+    url = require_scratch_database_url()
+    _pre_migration_state(db, env)
+    assert run_migrations(url) == 0
+    after_install = _acl(db)
+    with db.begin() as conn:                                               # association altered
+        conn.execute(text("update schema_migrations set applied_at = applied_at - interval '1 second' "
+                          "where filename = :f"), {"f": MIGRATION})
+    assert restore(url, apply=True) == LEGACY_EXIT
+    assert _acl(db) == after_install
+    with db.begin() as conn:                                               # installation record missing
+        conn.execute(text("delete from schema_migrations where filename = :f"), {"f": MIGRATION})
+    assert restore(url, apply=True) == 1
+    assert _acl(db) == after_install and _trigger_mode(db) == "A"
+
+
+# --- ARCH-31-02: legacy installations without evidence -----------------------------
+
+LEGACY_REVISION = "7b97194507e54bcdb15c710163d8ec8c72a3d5d7"   # master before evidence capture
+
+
+def _install_legacy(db):
+    """Install the hardening migration exactly as master 7b97194 shipped it
+    (no evidence capture), the way the runner applies a file: one
+    transaction with its schema_migrations row."""
+    import subprocess
+
+    legacy_sql = subprocess.run(
+        ["git", "show", f"{LEGACY_REVISION}:database/{MIGRATION}"],
+        cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True)
+    if legacy_sql.returncode != 0:
+        pytest.skip(f"revision {LEGACY_REVISION[:7]} is not available in this clone")
+    assert "customer_acl_rollback" not in legacy_sql.stdout
+    with db.begin() as conn:
+        conn.exec_driver_sql(legacy_sql.stdout)
+        conn.execute(text("insert into schema_migrations (filename) values (:f)"), {"f": MIGRATION})
+
+
+@pytest.mark.parametrize("evidence_tables", ["absent", "present"])
+def test_legacy_installation_is_detected_and_never_restored(env, db, evidence_tables, capsys):
+    from scripts.restore_customer_acl import LEGACY_EXIT, restore, status
+
+    url = require_scratch_database_url()
+    _pre_migration_state(db, env)
+    if evidence_tables == "absent":
+        with db.begin() as conn:      # a database that never ran the evidence-capturing version
+            conn.exec_driver_sql("drop table customer_acl_rollback_entries, customer_acl_rollback_executions")
+    _install_legacy(db)
+    installed_acl, business = _acl(db), env.snapshot()
+    with db.connect() as conn:
+        executions = (conn.execute(text("select count(*) from customer_acl_rollback_executions")).scalar_one()
+                      if evidence_tables == "present" else None)
+
+    assert status(url) == LEGACY_EXIT
+    assert "legacy_without_evidence" in capsys.readouterr().out
+    assert restore(url) == LEGACY_EXIT                                      # plan refused too
+    assert restore(url, apply=True) == LEGACY_EXIT
+    assert "No ACL history is synthesized" in capsys.readouterr().err
+    assert _acl(db) == installed_acl and _trigger_mode(db) == "A" and env.snapshot() == business
+    if evidence_tables == "present":                                       # nothing fabricated
+        with db.connect() as conn:
+            assert conn.execute(text("select count(*) from customer_acl_rollback_executions")).scalar_one() \
+                == executions
+    if evidence_tables == "absent":                                        # leave the schema as installed
+        with db.begin() as conn:
+            conn.execute(text("delete from schema_migrations where filename = :f"), {"f": MIGRATION})
+        from scripts.run_migrations import run as run_migrations
+        assert run_migrations(url) == 0
 
 
 # --- Runtime: effective privileges of the application role -------------------------
