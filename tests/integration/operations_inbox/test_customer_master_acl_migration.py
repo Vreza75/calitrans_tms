@@ -25,6 +25,7 @@ import psycopg2
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 
 from tests.integration.operations_inbox.harness import require_scratch_database_url
 from tests.integration.operations_inbox.test_ei1a_customer_identity import _booking, env  # noqa: F401
@@ -63,8 +64,8 @@ def db(env):  # noqa: F811 - env migrates and resets the disposable database
 
     engine.role = role
     yield engine
+    _restore_ownership(engine)
     with engine.begin() as conn:
-        conn.exec_driver_sql("alter table customers owner to postgres")
         for name in created:                                    # test teardown only: CASCADE is fine here
             conn.exec_driver_sql(f"revoke all on all tables in schema public from {name} cascade")
         for name in reversed(created):
@@ -113,6 +114,25 @@ def _as(engine, role, statement):
     with engine.begin() as conn:
         conn.exec_driver_sql(f"set local role {role}")
         conn.exec_driver_sql(statement)
+
+
+def _migration_owner(db, owner):
+    """A non-superuser migration role as deployments use it: it owns the
+    objects the migration creates or replaces and may create in public."""
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"alter table customers owner to {owner}")
+        conn.exec_driver_sql(f"grant create on schema public to {owner}")
+        for table in ("customer_acl_rollback_executions", "customer_acl_rollback_entries"):
+            conn.exec_driver_sql(f"alter table {table} owner to {owner}")
+        conn.exec_driver_sql(f"alter function customer_acl_rollback_append_only() owner to {owner}")
+
+
+def _restore_ownership(db):
+    with db.begin() as conn:
+        conn.exec_driver_sql("alter table customers owner to postgres")
+        for table in ("customer_acl_rollback_executions", "customer_acl_rollback_entries"):
+            conn.exec_driver_sql(f"alter table {table} owner to postgres")
+        conn.exec_driver_sql("alter function customer_acl_rollback_append_only() owner to postgres")
 
 
 def _non_truncate(acl):
@@ -185,15 +205,15 @@ def test_repeat_run_changes_nothing(db):
     _as(db, x, f"grant truncate on customers to {y}")
     _apply(db)
     after_first = _acl(db)
-    assert _apply(db) == [] and _acl(db) == after_first
+    assert not [n for n in _apply(db) if "revoking TRUNCATE" in n] and _acl(db) == after_first
 
 
 def test_non_superuser_owner_installs_dependency_safely(db):
     """The migration role owns customers and may act as each grantor."""
     owner = db.role(login=True)
     x, y = db.role(), db.role()
+    _migration_owner(db, owner)
     with db.begin() as conn:
-        conn.exec_driver_sql(f"alter table customers owner to {owner}")
         conn.exec_driver_sql(f"grant {x} to {owner}")                     # owner may act as x
     _as(db, owner, f"grant truncate on customers to {x} with grant option")
     _as(db, x, f"grant truncate on customers to {y}")
@@ -207,8 +227,7 @@ def test_non_superuser_owner_installs_dependency_safely(db):
 def test_grantor_the_migration_role_cannot_act_as_is_rejected(db):
     owner = db.role(login=True)
     x, y = db.role(), db.role()
-    with db.begin() as conn:
-        conn.exec_driver_sql(f"alter table customers owner to {owner}")
+    _migration_owner(db, owner)
     _as(db, owner, f"grant truncate on customers to {x} with grant option")
     _as(db, x, f"grant truncate on customers to {y}")                        # owner is not a member of x
     before = _acl(db)
@@ -243,49 +262,156 @@ def test_circular_grants_are_rejected(db):
 
 # --- Populated upgrade, rollback, reinstallation -----------------------------------
 
-def test_populated_upgrade_rollback_and_reinstall(env, db):
-    """A database with business data and pre-migration ACLs. The migration
-    installs (its notices recorded), business data is untouched, the
-    notices roll the ACL back exactly, and the real runner reinstalls it."""
-    from scripts.run_migrations import run as run_migrations
+def _evidence(engine, execution=None):
+    with engine.connect() as conn:
+        header = conn.execute(text(
+            "select * from customer_acl_rollback_executions "
+            + ("where execution_id = :e" if execution else "order by captured_at desc limit 1")),
+            {"e": execution} if execution else {}).mappings().first()
+        entries = conn.execute(text(
+            "select grantor, grantee, privilege, is_grantable, revoked_by_migration "
+            "from customer_acl_rollback_entries where execution_id = :e order by position"),
+            {"e": header["execution_id"]}).mappings().all()
+    return dict(header), [dict(e) for e in entries]
 
+
+def _pre_migration_state(db, env):
+    """Business data plus the ACL and trigger mode before the migration:
+    the trigger fires for ORIGIN only; TRUNCATE is granted to the owner,
+    directly to an application-like role and by delegation (x -> y)."""
     env.customer("Harbor Logistics")
     env.load(_booking(), "Harbor Logistics")
     app, x, y = db.role(), db.role(), db.role()
     with db.begin() as conn:
-        # The pre-migration state: trigger fires for ORIGIN only; TRUNCATE
-        # granted to the owner, directly and by delegation.
         conn.exec_driver_sql("alter table customers enable trigger customers_master_write_guard")
         conn.exec_driver_sql("grant truncate on customers to postgres")
         conn.exec_driver_sql(f"grant select, insert, update, delete, truncate on customers to {app}")
         conn.exec_driver_sql(f"grant truncate on customers to {x} with grant option")
         conn.execute(text("delete from schema_migrations where filename = :f"), {"f": MIGRATION})
     _as(db, x, f"grant truncate on customers to {y}")
+    return app, x, y
+
+
+def _trigger_mode(engine):
+    with engine.connect() as conn:
+        return conn.execute(text("select tgenabled::text from pg_trigger "
+                                 "where tgname = 'customers_master_write_guard'")).scalar_one()
+
+
+def test_runner_install_records_complete_evidence_in_the_same_transaction(env, db):
+    from scripts.run_migrations import run as run_migrations
+
+    _pre_migration_state(db, env)
     original_acl, business = _acl(db), env.snapshot()
+    assert run_migrations(require_scratch_database_url()) == 0
 
-    notices = _apply(db)
-    assert _truncaters(db) == [] and _acl(db) == _non_truncate(original_acl)
-    assert env.snapshot() == business                                      # zero business-data changes
-
-    # Rollback: the trigger mode, then the notices' grants, parents first.
-    rollback = [n.split("Rollback, as that grantor: ", 1)[1] for n in notices if "Rollback, as" in n]
-    assert len(rollback) == 4
-    with db.begin() as conn:
-        conn.exec_driver_sql("alter table customers enable trigger customers_master_write_guard")
-        for statement in reversed(rollback):
-            conn.exec_driver_sql(statement)
-    assert sorted(_acl(db)) == sorted(original_acl)                        # exact rollback
-    assert env.snapshot() == business
-
-    # Reinstall through the real runner (one transaction per file).
-    url = require_scratch_database_url()
-    assert run_migrations(url) == 0
-    assert _truncaters(db) == [] and _acl(db) == _non_truncate(original_acl)
+    header, entries = _evidence(db)
+    assert [(e["grantor"], e["grantee"], e["privilege"], e["is_grantable"]) for e in entries] == original_acl
+    assert header["entry_count"] == len(original_acl) and header["guard_trigger_enabled"] == "O"
+    assert {(e["grantee"]) for e in entries if e["revoked_by_migration"]} == \
+           {grantee for _, grantee, privilege, _ in original_acl if privilege == "TRUNCATE"}
     with db.connect() as conn:
-        assert conn.execute(text("select tgenabled::text from pg_trigger "
-                                 "where tgname = 'customers_master_write_guard'")).scalar_one() == "A"
-    assert run_migrations(url) == 0                                        # already applied: skipped
+        # The schema_migrations row was written by the same transaction.
+        assert conn.execute(text("""
+            select xmin::text = (cast(cast(:x as text) as bigint) % 4294967296)::text
+            from schema_migrations where filename = :f
+        """), {"x": str(header["xact_id"]), "f": MIGRATION}).scalar_one()
+    assert _truncaters(db) == [] and _trigger_mode(db) == "A"
     assert env.snapshot() == business
+
+
+def test_failed_installation_leaves_no_evidence_and_no_change(db):
+    owner = db.role(login=True)
+    x, y = db.role(), db.role()
+    _migration_owner(db, owner)
+    _as(db, owner, f"grant truncate on customers to {x} with grant option")
+    _as(db, x, f"grant truncate on customers to {y}")                        # owner cannot act as x
+    with db.connect() as conn:
+        executions = conn.execute(text("select count(*) from customer_acl_rollback_executions")).scalar_one()
+    before = _acl(db)
+    with pytest.raises(psycopg2.Error):
+        _apply(db, login=owner)
+    with db.connect() as conn:
+        assert conn.execute(text("select count(*) from customer_acl_rollback_executions")).scalar_one() == executions
+    assert _acl(db) == before
+
+
+def test_evidence_is_append_only_and_owner_only(env, db):
+    app = db.role(login=True)
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"grant select, insert, update, delete on all tables in schema public to {app}")
+    _apply(db)                                                              # re-asserts the evidence ACL
+    for statement in ("update customer_acl_rollback_executions set captured_by = 'x'",
+                      "delete from customer_acl_rollback_entries",
+                      "truncate customer_acl_rollback_entries",
+                      "truncate customer_acl_rollback_executions cascade"):
+        with pytest.raises(DBAPIError) as refused:                          # even the superuser
+            with db.begin() as conn:
+                conn.exec_driver_sql(statement)
+        assert "append-only" in str(refused.value)
+    url = make_url(require_scratch_database_url()).set(username=app, password=PASSWORD)
+    runtime = create_engine(url)
+    try:
+        for statement in ("insert into customer_acl_rollback_executions (migration, table_owner, entry_count) "
+                          "values ('forged', 'x', 0)",
+                          "update customer_acl_rollback_entries set grantee = 'x'"):
+            with pytest.raises(DBAPIError) as denied:
+                with runtime.begin() as conn:
+                    conn.exec_driver_sql(statement)
+            assert denied.value.orig.pgcode == "42501"
+    finally:
+        runtime.dispose()
+
+
+def test_operator_restore_is_exact_and_reinstall_works(env, db, capsys):
+    """The intended workflow: install with the runner; plan, then apply,
+    scripts/restore_customer_acl.py; the ACL and trigger mode equal the
+    pre-migration state exactly; reinstall with the runner."""
+    from scripts.restore_customer_acl import restore
+    from scripts.run_migrations import run as run_migrations
+
+    url = require_scratch_database_url()
+    _pre_migration_state(db, env)
+    original_acl, business = _acl(db), env.snapshot()
+    assert run_migrations(url) == 0
+    header, _ = _evidence(db)
+
+    assert restore(url) == 0                                               # plan only
+    assert "same transaction: yes" in capsys.readouterr().out
+    assert _truncaters(db) == [] and _trigger_mode(db) == "A"              # unchanged
+
+    assert restore(url, apply=True) == 0
+    assert _acl(db) == original_acl and _trigger_mode(db) == "O"          # exact restoration
+    assert env.snapshot() == business
+    with db.connect() as conn:
+        assert conn.execute(text("select count(*) from schema_migrations where filename = :f"),
+                            {"f": MIGRATION}).scalar_one() == 0
+    assert _evidence(db, header["execution_id"])[0]["execution_id"] == header["execution_id"]   # evidence kept
+
+    assert run_migrations(url) == 0                                       # reinstall
+    second, _ = _evidence(db)
+    assert second["execution_id"] != header["execution_id"]
+    assert _truncaters(db) == [] and _trigger_mode(db) == "A"
+    assert restore(url, apply=True) == 0                                   # and again, from the new evidence
+    assert _acl(db) == original_acl
+    assert run_migrations(url) == 0
+    assert env.snapshot() == business
+
+
+def test_restore_refuses_when_the_result_would_differ(env, db):
+    """If the current ACL has drifted so the evidence cannot be matched
+    exactly, restoration changes nothing."""
+    from scripts.restore_customer_acl import restore
+    from scripts.run_migrations import run as run_migrations
+
+    url = require_scratch_database_url()
+    app, _, _ = _pre_migration_state(db, env)
+    assert run_migrations(url) == 0
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"revoke insert on customers from {app}")        # drift after the migration
+    drifted = _acl(db)
+    assert restore(url, apply=True) == 1
+    assert _acl(db) == drifted and _trigger_mode(db) == "A"
 
 
 # --- Runtime: effective privileges of the application role -------------------------
