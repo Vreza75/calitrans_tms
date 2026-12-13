@@ -69,7 +69,8 @@ def customer_master_guard_drift(conn) -> str | None:
     from the catalogs in the caller's transaction: the trigger must exist on
     customers, fire ALWAYS, be the BEFORE statement trigger for INSERT,
     UPDATE OF company_name, DELETE and TRUNCATE, and run the unmodified
-    plpgsql guard function."""
+    plpgsql guard function; and the runtime role must not be able to
+    TRUNCATE customers."""
     row = conn.execute(text("""
         select t.tgenabled::text as enabled, t.tgtype::int as type, t.tgqual is null as unconditional,
                t.tgattr::text = (select attnum::text from pg_attribute
@@ -92,6 +93,15 @@ def customer_master_guard_drift(conn) -> str | None:
             or row["arguments"] != 0
             or hashlib.sha256((row["source"] or "").encode("utf-8")).hexdigest() != GUARD_FUNCTION_SHA256):
         return "guard function altered"
+    # Least privilege (customer_master_guard_hardening_migration.sql): the
+    # runtime role must not be able to TRUNCATE customers, inherited
+    # privileges included. A superuser cannot be restricted by privileges;
+    # the application must not connect as one (deployment requirement).
+    if conn.execute(text("""
+        select not r.rolsuper and has_table_privilege(current_user, 'customers', 'TRUNCATE')
+        from pg_roles r where r.rolname = current_user
+    """)).scalar():
+        return "runtime role can TRUNCATE customers"
     return None
 
 
