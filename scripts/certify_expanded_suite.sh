@@ -41,6 +41,12 @@ done
 identity=$("${docker[@]}" exec "$container" psql -XAt -v ON_ERROR_STOP=1 -U postgres -d postgres -c "select current_setting('server_version_num')::int/10000, (select count(*) from pg_database where datname like 'calitrans!_%' escape '!')")
 [[ "$identity" = "17|0" ]]
 printf 'Verified PostgreSQL 17 with no calitrans databases, bound to 127.0.0.1:%s\n' "$port"
+# The cluster's identity, read out of band through the container itself
+# (local socket, not the published port): certify_partitioned.py refuses
+# any other cluster behind 127.0.0.1:$port.
+CERT_CLUSTER_SYSTEM_IDENTIFIER=$("${docker[@]}" exec "$container" psql -XAt -v ON_ERROR_STOP=1 -U postgres -d postgres -c "select system_identifier from pg_control_system()")
+[[ "$CERT_CLUSTER_SYSTEM_IDENTIFIER" =~ ^[0-9]+$ ]]
+export CERT_CLUSTER_SYSTEM_IDENTIFIER CERT_EXPECTED_POSTGRES_MAJOR=17
 export CERT_ADMIN_DATABASE_URL=postgresql://postgres:$POSTGRES_PASSWORD@127.0.0.1:$port/postgres
 unset POSTGRES_PASSWORD
 "$python_exe" scripts/certify_partitioned.py "$@"

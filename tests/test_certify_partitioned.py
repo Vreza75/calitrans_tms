@@ -1,0 +1,160 @@
+"""scripts/certify_partitioned.py safety contract (ARCH-31-03): cluster
+identity before any database operation, guaranteed cleanup, and no
+partition may pass without executing a test. No database needed."""
+from pathlib import Path
+
+import pytest
+
+from scripts import certify_partitioned as cp
+
+IDENTIFIER = "7300000000000000001"
+
+
+class _Result:
+    def __init__(self, value):
+        self.value = value
+
+    def mappings(self):
+        return self
+
+    def one(self):
+        return self.value
+
+    def scalar_one(self):
+        return self.value
+
+
+class _Conn:
+    def __init__(self, engine):
+        self.engine = engine
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, statement, params=None):
+        sql = str(statement)
+        self.engine.statements.append(sql)
+        if "pg_control_system" in sql:
+            return _Result(self.engine.cluster)
+        if "starts_with(datname" in sql:
+            return _Result(self.engine.leftover)
+        if "pg_tables" in sql:
+            return _Result(0)
+        return _Result(None)
+
+
+class _Engine:
+    def __init__(self, cluster, leftover=0):
+        self.cluster, self.leftover, self.statements, self.disposed = cluster, leftover, [], False
+
+    def connect(self):
+        return _Conn(self)
+
+    def dispose(self):
+        self.disposed = True
+
+
+def _cluster(**overrides):
+    return {"system_identifier": IDENTIFIER, "address": "127.0.0.1", "superuser": True, "major": 17,
+            "databases": ["postgres", "template0", "template1"]} | overrides
+
+
+# --- cluster identity -----------------------------------------------------------
+
+def test_verify_cluster_accepts_the_fresh_disposable_cluster():
+    assert cp.verify_cluster(_Conn(_Engine(_cluster())), IDENTIFIER, 17) == 17
+
+
+@pytest.mark.parametrize("override, reason", [
+    ({"system_identifier": "7300000000000000002"}, "system identifier"),
+    ({"address": "10.0.0.5"}, "loopback"),
+    ({"address": None}, "loopback"),
+    ({"superuser": False}, "superuser"),
+    ({"databases": ["postgres", "template0", "template1", "calitrans_prod"]}, "not fresh"),
+    ({"major": 16}, "expected 17"),
+])
+def test_verify_cluster_rejects_any_other_cluster(override, reason):
+    with pytest.raises(cp.ClusterRejected, match=reason):
+        cp.verify_cluster(_Conn(_Engine(_cluster(**override))), IDENTIFIER, 17)
+
+
+def test_rejected_cluster_gets_no_database_operation(monkeypatch, tmp_path):
+    engine = _Engine(_cluster(system_identifier="other"))
+    monkeypatch.setattr(cp, "create_engine", lambda *a, **k: engine)
+    monkeypatch.setattr(cp, "_pytest", lambda *a, **k: pytest.fail("pytest must not run"))
+    test_file = tmp_path / "test_x.py"
+    test_file.write_text("def test_x(): pass\n")
+    monkeypatch.setattr(cp, "REPO_ROOT", tmp_path)
+    assert cp.run("postgresql://u:p@127.0.0.1:5/postgres", [test_file], [],
+                  expected_system_identifier=IDENTIFIER) == 1
+    assert not [s for s in engine.statements if "create database" in s or "drop database" in s]
+
+
+# --- zero-test partitions -----------------------------------------------------------
+
+def _junit(path: Path, tests: int, skipped: int) -> Path:
+    path.write_text(f'<testsuites><testsuite name="pytest" tests="{tests}" skipped="{skipped}" '
+                    'failures="0" errors="0"/></testsuites>')
+    return path
+
+
+@pytest.mark.parametrize("code, tests, skipped, passed", [
+    (0, 3, 1, True),
+    (5, 0, 0, False),        # nothing collected
+    (0, 4, 4, False),        # everything skipped: the database wiring is missing
+    (1, 3, 0, False),
+])
+def test_partition_outcome_requires_executed_tests(tmp_path, code, tests, skipped, passed):
+    assert cp.partition_outcome(code, _junit(tmp_path / "r.xml", tests, skipped))[0] is passed
+
+
+def test_partition_without_a_report_fails(tmp_path):
+    assert cp.partition_outcome(0, tmp_path / "missing.xml") == (False, "no executed tests (0 skipped)")
+
+
+# --- cleanup on failure ---------------------------------------------------------------
+
+@pytest.mark.parametrize("failure", [RuntimeError("pytest crashed"), KeyboardInterrupt(), SystemExit(143)])
+def test_partition_databases_are_dropped_on_failure(monkeypatch, tmp_path, failure):
+    engine = _Engine(_cluster())
+    monkeypatch.setattr(cp, "create_engine", lambda *a, **k: engine)
+    tests = tmp_path / "tests" / "integration"
+    tests.mkdir(parents=True)
+    first, second = tests / "test_a.py", tests / "test_b.py"
+    for module in (first, second):
+        module.write_text("def test_x(): pass\n")
+    monkeypatch.setattr(cp, "REPO_ROOT", tmp_path)
+
+    def crash(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(cp, "_pytest", crash)
+    with pytest.raises(type(failure)):
+        cp.run("postgresql://u:p@127.0.0.1:5/postgres", [first, second], [],
+               expected_system_identifier=IDENTIFIER)
+    created = [s for s in engine.statements if "create database" in s]
+    dropped = [s for s in engine.statements if "drop database" in s]
+    assert len(created) == 1 and dropped                      # the one created database was dropped
+    assert any("starts_with(datname" in s for s in engine.statements)   # and absence verified
+    assert engine.disposed
+
+
+def test_leftover_partition_database_fails_an_otherwise_passing_run(monkeypatch, tmp_path, capsys):
+    engine = _Engine(_cluster(), leftover=1)
+    monkeypatch.setattr(cp, "create_engine", lambda *a, **k: engine)
+    plain = tmp_path / "tests" / "test_plain.py"
+    plain.parent.mkdir()
+    plain.write_text("def test_x(): pass\n")
+    monkeypatch.setattr(cp, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(cp, "_pytest", lambda files, env, extra, junit: _junit(junit, 1, 0) and 0)
+    assert cp.run("postgresql://u:p@127.0.0.1:5/postgres", [plain], [], expected_system_identifier=IDENTIFIER) == 1
+    assert "could not be removed" in capsys.readouterr().err
+
+
+def test_no_partitions_is_a_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(cp, "create_engine", lambda *a, **k: _Engine(_cluster()))
+    monkeypatch.setattr(cp, "REPO_ROOT", tmp_path)
+    assert cp.run("postgresql://u:p@127.0.0.1:5/postgres", [], [], expected_system_identifier=IDENTIFIER) == 1

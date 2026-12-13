@@ -20,8 +20,16 @@ property of the shared run, not of the product (see PHASE_EI_PLAN.md,
 The cluster is supplied by the caller (scripts/certify_expanded_suite.sh
 starts a disposable PostgreSQL 17 container). The admin URL is read from
 CERT_ADMIN_DATABASE_URL (never argv) and must point at a loopback address.
-Database names carry the "disposable" marker the certification harness
-requires. Credentials are never printed.
+Before any database operation the run verifies the cluster (ARCH-31-03):
+its system identifier must equal CERT_CLUSTER_SYSTEM_IDENTIFIER, which the
+caller reads out of band from the cluster it started; the connection's
+server address must be loopback; the role a superuser; the cluster fresh
+(maintenance databases only); and, with CERT_EXPECTED_POSTGRES_MAJOR, the
+major version. Every partition database is dropped in a finally block,
+also on failure, interruption or SIGTERM, and the run verifies that none
+remains. A partition that executes no test (nothing collected, or all
+skipped) fails. Database names carry the "disposable" marker the
+certification harness requires. Credentials are never printed.
 
 Usage:
     CERT_ADMIN_DATABASE_URL=postgresql://postgres:...@127.0.0.1:PORT/postgres \
@@ -33,10 +41,14 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
@@ -46,7 +58,7 @@ DATABASE_MARKERS = ("MIGRATION_TEST_DATABASE_URL", "INBOX_CERTIFICATION_DATABASE
 CERTIFICATION_VARIABLES = (
     "INBOX_CERTIFICATION_DATABASE_URL", "INBOX_CERTIFICATION_DATABASE_IDENTITY",
     "MIGRATION_TEST_DATABASE_URL", "CALITRANS_ALLOW_QA_DATA", "CALITRANS_QA_DATABASE_IDENTITY",
-    "DATABASE_URL", "CERT_ADMIN_DATABASE_URL",
+    "DATABASE_URL", "CERT_ADMIN_DATABASE_URL", "CERT_CLUSTER_SYSTEM_IDENTIFIER",
 )
 LIBPQ_ROUTING = ("PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD",
                  "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR", "PGOPTIONS")
@@ -71,67 +83,166 @@ def _base_environment() -> dict[str, str]:
     return env
 
 
-def _pytest(files: list[Path], env: dict[str, str], extra: list[str]) -> int:
-    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *extra, *map(str, files)]
+class ClusterRejected(RuntimeError):
+    """The cluster is not the disposable cluster this run was started for."""
+
+
+MAINTENANCE_DATABASES = {"postgres", "template0", "template1"}
+
+
+def verify_cluster(conn, expected_system_identifier: str, expected_major: int | None) -> int:
+    """Before any database operation: prove the admin connection reaches
+    the disposable cluster the caller just started, and that it is fresh.
+
+    * system identifier (pg_control_system) equals the one the caller read
+      from that cluster's own control data, out of band;
+    * the server address of this connection is loopback;
+    * the role is a superuser (it creates and drops databases);
+    * no database exists beyond the maintenance databases;
+    * the major version matches, when one is expected.
+    Returns the major version; raises ClusterRejected otherwise."""
+    row = conn.execute(text("""
+        select (select system_identifier::text from pg_control_system()) as system_identifier,
+               host(inet_server_addr()) as address,
+               (select rolsuper from pg_roles where rolname = current_user) as superuser,
+               current_setting('server_version_num')::int / 10000 as major,
+               array(select datname::text from pg_database order by 1) as databases
+    """)).mappings().one()
+    if row["system_identifier"] != expected_system_identifier:
+        raise ClusterRejected("system identifier does not match the disposable cluster")
+    if row["address"] not in LOOPBACK:
+        raise ClusterRejected("the admin connection does not reach a loopback server address")
+    if not row["superuser"]:
+        raise ClusterRejected("the admin role is not a superuser")
+    unexpected = sorted(set(row["databases"]) - MAINTENANCE_DATABASES)
+    if unexpected:
+        raise ClusterRejected(f"the cluster is not fresh: unexpected databases {unexpected}")
+    if expected_major is not None and row["major"] != expected_major:
+        raise ClusterRejected(f"PostgreSQL {row['major']}, expected {expected_major}")
+    return row["major"]
+
+
+def partition_outcome(returncode: int, junit_path: Path) -> tuple[bool, str]:
+    """(passed, detail) for one pytest process. A partition must execute
+    at least one test: no tests collected (exit 5), or every collected test
+    skipped, means its database wiring is missing - a failure, never a
+    pass."""
+    executed = skipped = 0
+    if junit_path.exists():
+        root = ElementTree.parse(junit_path).getroot()
+        suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+        tests = sum(int(suite.get("tests", 0)) for suite in suites)
+        skipped = sum(int(suite.get("skipped", 0)) for suite in suites)
+        executed = tests - skipped
+    if returncode not in (0, 5):
+        return False, f"pytest exit {returncode}"
+    if executed == 0:
+        return False, f"no executed tests ({skipped} skipped)"
+    return True, f"{executed} executed, {skipped} skipped"
+
+
+def _pytest(files: list[Path], env: dict[str, str], extra: list[str], junit_path: Path) -> int:
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+               f"--junitxml={junit_path}", *extra, *map(str, files)]
     return subprocess.run(command, cwd=REPO_ROOT, env=env).returncode
 
 
-def run(admin_url: str, files: list[Path], extra: list[str]) -> int:
+def _drop(engine, name: str) -> None:
+    with engine.connect() as conn:
+        conn.execute(text(f'drop database if exists "{name}" with (force)'))
+
+
+def _raise_on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def run(admin_url: str, files: list[Path], extra: list[str], *, expected_system_identifier: str,
+        expected_major: int | None = None) -> int:
     admin = make_url(admin_url)
     if admin.host not in LOOPBACK:
         print("FAIL  CERT_ADMIN_DATABASE_URL must point at a loopback address.", file=sys.stderr)
         return 1
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, _raise_on_signal)          # so that cleanup below always runs
     engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
-    with engine.connect() as conn:
-        version = conn.execute(text("select current_setting('server_version_num')::int / 10000")).scalar_one()
-    print(f"Certification cluster: PostgreSQL {version} at {admin.host}:{admin.port}")
-
-    database_files, plain_files = classify(files)
-    results: list[tuple[str, int, float]] = []
-
-    started = time.monotonic()
-    code = _pytest(plain_files, _base_environment(), extra) if plain_files else 0
-    results.append((f"{len(plain_files)} modules without a database", code, time.monotonic() - started))
-
     token = secrets.token_hex(8)
-    for index, module in enumerate(database_files):
-        name = f"calitrans_disposable_{token}_{index}"
+    prefix = f"calitrans_disposable_{token}_"
+    created: list[str] = []
+    results: list[tuple[str, bool, str, float]] = []
+    cleanup_failed = False
+    workdir = Path(tempfile.mkdtemp(prefix="ct-partitions-"))
+    try:
         with engine.connect() as conn:
-            conn.execute(text(f'create database "{name}" template template0 encoding \'UTF8\' '
-                              "lc_collate 'en_US.UTF-8' lc_ctype 'en_US.UTF-8'"))
-        url = admin.set(database=name)
-        target = create_engine(url)
-        try:
-            with target.connect() as conn:
-                tables = conn.execute(text("select count(*) from pg_tables "
-                                           "where schemaname not in ('pg_catalog', 'information_schema')")).scalar_one()
-            if tables:
-                raise RuntimeError(f"{name} is not empty")
-        finally:
-            target.dispose()
-        identity = f"{admin.host}:{admin.port}/{name}"
-        env = _base_environment() | {
-            "INBOX_CERTIFICATION_DATABASE_URL": url.render_as_string(hide_password=False),
-            "INBOX_CERTIFICATION_DATABASE_IDENTITY": identity,
-            "MIGRATION_TEST_DATABASE_URL": url.render_as_string(hide_password=False),
-            "CALITRANS_QA_DATABASE_IDENTITY": identity,
-            "CALITRANS_ALLOW_QA_DATA": "YES_I_UNDERSTAND_QA_DATA_ONLY",
-        }
-        started = time.monotonic()
-        try:
-            code = _pytest([module], env, extra)
-        finally:
-            with engine.connect() as conn:
-                conn.execute(text(f'drop database "{name}" with (force)'))
-        results.append((str(module), code, time.monotonic() - started))
+            major = verify_cluster(conn, expected_system_identifier, expected_major)
+        print(f"Verified disposable cluster: PostgreSQL {major} at {admin.host}:{admin.port}, fresh")
 
-    engine.dispose()
-    failed = [r for r in results if r[1] not in (0, 5)]          # 5: no tests collected
+        database_files, plain_files = classify(files)
+        if plain_files:
+            started = time.monotonic()
+            junit = workdir / "plain.xml"
+            code = _pytest(plain_files, _base_environment(), extra, junit)
+            passed, detail = partition_outcome(code, junit)
+            results.append((f"{len(plain_files)} modules without a database", passed, detail,
+                            time.monotonic() - started))
+
+        for index, module in enumerate(database_files):
+            name = f"{prefix}{index}"
+            created.append(name)                          # recorded before creation: always dropped
+            with engine.connect() as conn:
+                conn.execute(text(f'create database "{name}" template template0 encoding \'UTF8\' '
+                                  "lc_collate 'en_US.UTF-8' lc_ctype 'en_US.UTF-8'"))
+            url = admin.set(database=name)
+            started = time.monotonic()
+            try:
+                target = create_engine(url)
+                try:
+                    with target.connect() as conn:
+                        tables = conn.execute(text(
+                            "select count(*) from pg_tables "
+                            "where schemaname not in ('pg_catalog', 'information_schema')")).scalar_one()
+                finally:
+                    target.dispose()
+                if tables:
+                    raise ClusterRejected(f"{name} is not empty")
+                identity = f"{admin.host}:{admin.port}/{name}"
+                env = _base_environment() | {
+                    "INBOX_CERTIFICATION_DATABASE_URL": url.render_as_string(hide_password=False),
+                    "INBOX_CERTIFICATION_DATABASE_IDENTITY": identity,
+                    "MIGRATION_TEST_DATABASE_URL": url.render_as_string(hide_password=False),
+                    "CALITRANS_QA_DATABASE_IDENTITY": identity,
+                    "CALITRANS_ALLOW_QA_DATA": "YES_I_UNDERSTAND_QA_DATA_ONLY",
+                }
+                junit = workdir / f"{index}.xml"
+                code = _pytest([module], env, extra, junit)
+                passed, detail = partition_outcome(code, junit)
+            finally:
+                _drop(engine, name)
+            results.append((str(module), passed, detail, time.monotonic() - started))
+    except ClusterRejected as exc:
+        print(f"FAIL  cluster rejected: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        try:
+            for name in created:
+                _drop(engine, name)
+            with engine.connect() as conn:
+                leftover = conn.execute(text("select count(*) from pg_database where starts_with(datname, :p)"),
+                                        {"p": prefix}).scalar_one()
+            if leftover:
+                cleanup_failed = True
+                print(f"FAIL  {leftover} partition database(s) could not be removed", file=sys.stderr)
+            else:
+                print(f"Cleanup verified: {len(created)} partition database(s) removed")
+        finally:
+            engine.dispose()
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    failed = [r for r in results if not r[1]]
     print("\nPartition results:")
-    for label, code, seconds in results:
-        print(f"  {'PASS' if code in (0, 5) else 'FAIL'}  {label}  ({seconds:.1f}s)")
+    for label, passed, detail, seconds in results:
+        print(f"  {'PASS' if passed else 'FAIL'}  {label}  ({detail}; {seconds:.1f}s)")
     print(f"{len(results) - len(failed)} of {len(results)} partitions passed.")
-    return 1 if failed else 0
+    return 1 if failed or not results or cleanup_failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -144,12 +255,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", nargs="*", help="limit to these test files")
     args = parser.parse_args(argv)
     admin_url = os.environ.get("CERT_ADMIN_DATABASE_URL")
-    if not admin_url:
-        print("FAIL  CERT_ADMIN_DATABASE_URL is not set.", file=sys.stderr)
+    system_identifier = os.environ.get("CERT_CLUSTER_SYSTEM_IDENTIFIER")
+    if not admin_url or not system_identifier:
+        print("FAIL  CERT_ADMIN_DATABASE_URL and CERT_CLUSTER_SYSTEM_IDENTIFIER are required.", file=sys.stderr)
         return 1
+    major = os.environ.get("CERT_EXPECTED_POSTGRES_MAJOR")
     files = ([REPO_ROOT / p for p in args.only] if args.only
              else sorted((REPO_ROOT / "tests").rglob("test_*.py")))
-    return run(admin_url, files, extra)
+    return run(admin_url, files, extra, expected_system_identifier=system_identifier,
+               expected_major=int(major) if major else None)
 
 
 if __name__ == "__main__":
