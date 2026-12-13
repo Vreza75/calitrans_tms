@@ -135,6 +135,20 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**CTMS-DB-RECOVERY-REVIEW (2026-12-13).**
+- **ARCH-31-01:** `restore_customer_acl.py` accepts only the installed
+  execution (its transaction wrote the `schema_migrations` row: `xmin`
+  plus `applied_at` = `transaction_started_at`). Anything else is refused
+  before any change.
+- **ARCH-31-02:** an installation without matching evidence is legacy:
+  `--status` and `--apply` exit 2, and nothing is synthesized.
+- **ARCH-31-03:** `certify_partitioned.py` verifies the cluster's system
+  identifier out of band (plus loopback, superuser, fresh, major) before
+  any database operation, always drops and verifies its partition
+  databases, and fails partitions that execute no test.
+
+Details: "CTMS-DB-RECOVERY-REVIEW" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **CTMS-DB-MIGRATION-RECOVERY (2026-12-13)**, branch
 `fix/db-migration-recovery` from master `7b97194`.
 

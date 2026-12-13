@@ -2347,6 +2347,100 @@ was classified:
 **Remaining blocker:** the PostgreSQL 17 canonical certification cannot run
 in this environment. Both PostgreSQL 17 scripts need Docker.
 
+## CTMS-DB-RECOVERY-REVIEW: ARCH-31-01, -02 and -03 (2026-12-13)
+
+Review of PR #31 at `7e7449f61b5d1af5bafa8438ec860a5fc74132a6`. The
+recovery logic, timezone corrections, database guards and EI-1A safeguards
+are unchanged.
+
+### ARCH-31-01: evidence must belong to the installed execution
+
+**Before:** `restore_customer_acl.py` took the latest execution that revoked
+anything (or any `--execution`). It printed whether a `schema_migrations`
+row came from the same transaction, but **restored either way**.
+
+**Now** it accepts only the *installed* execution: the evidence row whose
+transaction wrote the migration's `schema_migrations` row, checked two
+ways:
+- its 32-bit transaction id equals that row's `xmin`;
+- a new column, `transaction_started_at` (`now()`), equals the row's
+  `applied_at`. Both are the same transaction start.
+
+Everything else is refused **before any change**, in plan and apply mode
+alike:
+- no `schema_migrations` row (not installed);
+- an `--execution` other than the installed one, for example evidence from
+  a manual re-run outside the runner;
+- more than one claimant;
+- an altered installation record (the association no longer matches;
+  reported as legacy);
+- incomplete evidence.
+
+### ARCH-31-02: legacy installations without evidence
+
+An installation is **legacy** when its `schema_migrations` row exists but
+the evidence tables are absent, or none of their executions matches it. A
+round-8 / `7b97194` installation is legacy, for example. Policy:
+- Detect it: `restore_customer_acl.py --status` reports
+  `legacy_without_evidence` and exits **2**.
+- **Never fabricate.** No ACL history is synthesized, and nothing is
+  written.
+- Refuse restoration, again with exit 2 and a message that points to the
+  installation's own NOTICE output or another authoritative ACL record for
+  a manual rollback.
+- Re-applying the migration through the runner is not automatic (the file
+  is recorded as applied). Evidence for such a database exists only if an
+  operator deliberately rolls back manually and re-installs, at which
+  point the new installation records its own evidence.
+
+### ARCH-31-03: partitioned certification safety
+
+`scripts/certify_partitioned.py`:
+- **Verifies the cluster before any database operation**
+  (`verify_cluster`):
+  - the cluster's `pg_control_system()` system identifier must equal
+    `CERT_CLUSTER_SYSTEM_IDENTIFIER`, which the wrapper reads out of band
+    from the cluster it started (`docker exec ... psql` over the
+    container's local socket; locally, `pg_controldata`);
+  - the server address of the admin connection is loopback;
+  - the role is a superuser;
+  - only the maintenance databases exist (the cluster is fresh);
+  - the major version is `CERT_EXPECTED_POSTGRES_MAJOR` (17 in
+    `certify_expanded_suite.sh`).
+
+  A rejected cluster gets no CREATE or DROP.
+- **Always cleans up.** Each partition database is recorded before it is
+  created and dropped in a `finally`. The run's own `finally` drops every
+  recorded database again and verifies that none with the run's prefix
+  remains. This covers exceptions, `KeyboardInterrupt` and SIGTERM/SIGHUP,
+  which are converted to `SystemExit` so the `finally` blocks run. A
+  leftover database fails the run.
+- **Rejects zero-test partitions.** Each pytest process writes JUnit XML.
+  A partition passes only with exit code 0 *and* at least one executed
+  (non-skipped) test. "Nothing collected" (exit 5), "everything skipped"
+  (missing database wiring) and a missing report all fail, and so does a
+  run with no partitions.
+
+### Regressions
+
+| Area | Tests |
+|---|---|
+| ARCH-31-01 | Another execution (a manual re-run) refused, then the installed one restores exactly; an altered `applied_at` refused (legacy, exit 2); a missing installation refused (exit 1); no change in every refusal |
+| ARCH-31-02 | A genuine legacy installation (the `7b97194` file applied as the runner does), with the evidence tables absent and present: status 2, plan and apply refused, ACL, trigger and business data unchanged, nothing fabricated |
+| ARCH-31-03 | `tests/test_certify_partitioned.py` (18, no database): every identity rejection; a rejected cluster gets no CREATE or DROP; outcomes for exit 5, all-skipped, failure and a missing report; cleanup after RuntimeError, KeyboardInterrupt and SystemExit(143); a leftover database fails the run; no partitions fails |
+
+| Check | Result |
+|---|---|
+| Migration-specific tests (ACL, runner, guard contract) | **29 passed, 1 skipped** |
+| Partitioned expanded suite (identity verified, cleanup verified) | **50 of 50 partitions passed** |
+| Combined disposable certification | **555 passed, 1 skipped** |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,807 passed** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 | **not run: no Docker daemon** |
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 **Resolved on master by PR #30 (`99e965b`) and now merged into PR #29.** See
