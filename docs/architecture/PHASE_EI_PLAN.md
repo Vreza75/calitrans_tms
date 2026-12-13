@@ -1062,6 +1062,9 @@ migration. See "PR #29: review round 6" below. The round-6 design
 *Round 7 (2026-12-12):* EI1A-F1-ENFORCEMENT: guard integrity and
 TRUNCATE. See "PR #29: review round 7" below. It adds a migration that
 needs owner approval.
+*Round 8 (2026-12-12):* EI1A-MIGRATION-ACL: the hardening migration failed
+with 2BP01 on delegated TRUNCATE grants. It is now dependency-safe. See
+"PR #29: review round 8" below.
 
 | Finding | At `350bee0` | Now |
 |---|---|---|
@@ -2086,6 +2089,128 @@ trigger events and hardening statements match the migration files.
 | Full backend | **1,789 passed, 573 skipped** |
 | Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
 | PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+## PR #29: review round 8, dependency-safe TRUNCATE revocation (2026-12-12)
+
+Task EI1A-MIGRATION-ACL on `b2a61c11cc8070e9df71fe2f7358de6e04ee96a7`.
+Independent PostgreSQL 17 certification: `customer_master_guard_hardening_migration.sql`
+failed with **2BP01** (dependent privileges exist) when a TRUNCATE grant
+had been re-granted under WITH GRANT OPTION.
+
+### Reproduction at `b2a61c1`
+
+The failure reproduces on disposable PostgreSQL 16.15 (PostgreSQL 17 is not
+available here; see the limits below). After
+`grant truncate on customers to x with grant option` and, as x,
+`grant truncate on customers to y`, the migration fails with
+`2BP01 dependent privileges exist`, and the ACL is unchanged:
+`{..., x=D*/postgres, y=D/x}`.
+
+Two further defects in the round-7 loop:
+- It revoked parents before their dependents.
+- A REVOKE run by the migration role removes only grants *made by that
+  role*, so delegated grants (grantor x) could never be reached. PostgreSQL
+  16 also rejects `REVOKE ... GRANTED BY <other role>` ("grantor must be
+  current user").
+
+Of the new ACL tests, 5 fail at `b2a61c1` (2BP01).
+
+### ACL design
+
+The migration revokes **only TRUNCATE on customers, grant by grant, never
+with CASCADE**:
+1. **Leaves first.** It repeatedly picks the TRUNCATE entry whose grantee
+   has granted TRUNCATE to no one else, in deterministic order, so no revoke
+   ever has dependents.
+2. **As the grantor.** `set local role <grantor>`, then
+   `revoke truncate on table customers from <grantee>`, then the migration
+   role is restored. This reaches delegated grants. The migration role must
+   be a superuser or able to SET ROLE to each grantor.
+3. **Progress guard.** After each revoke the entry must be gone. Otherwise
+   the migration raises (REVOKE only warns when it revokes nothing).
+4. **Leftovers** mean circular grants, so it raises. (PostgreSQL 16 refuses
+   to create such a cycle; the check is defensive, and its test skips.)
+5. **Effective privilege**, role inheritance included: if any non-superuser
+   role can still TRUNCATE customers (`has_table_privilege` over
+   `pg_roles`), it raises.
+6. **Rollback.** Each revoke emits a NOTICE carrying the exact restore
+   statement: `set role <grantor>; grant truncate ... [with grant option];
+   reset role;`.
+
+Unsupported configurations fail the whole file, which the runner applies
+in one transaction, so nothing changes. The errors carry clear messages:
+- `unsupported ACL configuration: role ... cannot revoke TRUNCATE on
+  customers granted by ...`;
+- circular grants;
+- roles that can still TRUNCATE.
+
+**Runtime check.** `customer_master_guard_drift` (run by every
+customer-authorized command) now also refuses when the runtime role is a
+non-superuser that can TRUNCATE customers, directly or through inheritance:
+`runtime role can TRUNCATE customers` gives a 409 with zero writes.
+
+**Unchanged:** INSERT, UPDATE, DELETE, SELECT and every other privilege and
+grant option on customers, every other table's ACL, the trigger handling,
+and the file name. Changing the file in place is safe: the reviewed version
+failed transactionally, so it was never recorded in `schema_migrations`.
+Where it did succeed (no delegated grants), the end state is the same.
+
+### Tests
+
+`test_customer_master_acl_migration.py` (9 tests: 8 pass, 1 skips). It runs
+the file exactly as the runner does: one transaction, through the DB-API
+driver, as a superuser or as a non-superuser login role.
+- direct grants, including PUBLIC: only TRUNCATE is removed; other entries,
+  other tables and DML are intact;
+- delegated chains (owner → x → y → z with grant option) beside an INSERT
+  delegation, which keeps its grant option;
+- inherited TRUNCATE through a group role: removed, and DML through the
+  group stays;
+- a repeated run: no notices, no change;
+- a non-superuser owner that can act as the grantor: installs;
+- a non-superuser owner that cannot act as the grantor: 42501 with a clear
+  message, and the ACL and trigger are unchanged;
+- circular grants (skipped: PostgreSQL refuses to create them);
+- a populated upgrade (business data and a pre-migration ACL): install,
+  zero business-data changes, an exact rollback from the notices, reinstall
+  through the real runner, and a second runner pass that skips;
+- runtime: an application login role regaining TRUNCATE (inherited) is
+  guard drift, and the migration removes it again.
+
+| Check | Result |
+|---|---|
+| Migration-specific tests (ACL, round-7 enforcement, runner) | **31 passed, 1 skipped** |
+| Combined disposable-PostgreSQL certification | **544 passed, 1 skipped, 3 deselected**, two runs |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,789 passed, 582 skipped** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 wrapper | exit 1, no Docker daemon |
+
+### Deployment requirements
+
+- Run the migrations as a **superuser**, or as the table owner able to
+  `SET ROLE` to every role that has granted TRUNCATE on customers.
+  Otherwise the migration stops with an "unsupported ACL configuration"
+  error and changes nothing.
+- The application must connect as a **non-superuser** role: superusers
+  bypass privileges and cannot be denied TRUNCATE.
+- Keep the migration's NOTICE output (it is the exact rollback for the
+  ACL).
+- Order: `customer_master_lock_migration.sql`, then this file, then the
+  code.
+
+### Remaining limitations
+
+- PostgreSQL 17 could not be run here (no Docker daemon; only 16 is
+  installed). The catalog functions used (`aclexplode`, `acldefault`,
+  `has_table_privilege`, `SET ROLE`) behave the same in 17. PostgreSQL 17's
+  MAINTAIN privilege (`pg_maintain`) does not include TRUNCATE.
+- The circular-grant check cannot be exercised, because PostgreSQL refuses
+  to create such grants.
+- The round-7 limitations stand: concurrent replacement of the guard
+  function by its owner, and superuser DDL.
 
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 

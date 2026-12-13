@@ -135,6 +135,29 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**Review round 8: dependency-safe TRUNCATE revocation (2026-12-12).**
+The hardening migration failed with 2BP01 on delegated TRUNCATE grants
+(reproduced on PostgreSQL 16). It now:
+- revokes TRUNCATE on customers grant by grant, leaves first, acting as
+  each grantor through SET ROLE, with no CASCADE;
+- verifies progress and that no non-superuser role can still TRUNCATE
+  (inheritance included);
+- fails the whole transaction with a clear "unsupported ACL configuration"
+  message otherwise;
+- prints exact rollback statements.
+
+Commands also treat a runtime role that can TRUNCATE customers as guard
+drift. Deployment requirements: migrations run as a superuser (or as an
+owner able to SET ROLE to each grantor); the application connects as a
+non-superuser.
+
+Evidence:
+- ACL tests: 8 passed, 1 skipped (5 fail at `b2a61c1`).
+- Combined certification: 544 passed.
+- Browser: 5 and 5 passed.
+
+Details: "PR #29: review round 8" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Review round 7: customer-master enforcement integrity (2026-12-12).**
 Reproduced at `c6a18c1`: with the guard trigger disabled or dropped, an
 in-flight rename let an update commit (200); a loads-first TRUNCATE
