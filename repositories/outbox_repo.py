@@ -24,7 +24,7 @@ Two distinct call shapes, deliberately:
 """
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import text
@@ -131,7 +131,9 @@ def reclaim_stuck_processing(conn: Connection, *, older_than: timedelta) -> int:
             where status = 'processing' and claimed_at < :cutoff
             """
         ),
-        {"cutoff": datetime.utcnow() - older_than},
+        # Timezone-aware: a naive UTC value would be read in the session's
+        # TimeZone, so outside UTC every in-flight row looked stale.
+        {"cutoff": datetime.now(timezone.utc) - older_than},
     )
     return result.rowcount or 0
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import text
 
 import db_client
@@ -31,6 +32,7 @@ MIGRATION_TEST_DATABASE_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL")
 def sqlite_outbox(monkeypatch, tmp_path):
     db_path = tmp_path / "outbox_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
@@ -192,9 +194,9 @@ class TestPostgresOutboxLifecycle:
 
         sql = (Path(__file__).resolve().parent.parent / "database" / "outbox_migration.sql").read_text()
         with db_client.get_engine(MIGRATION_TEST_DATABASE_URL).begin() as conn:
-            for statement in sql.split(";"):
-                if statement.strip():
-                    conn.execute(text(statement))
+            # The whole file in one call, as scripts/run_migrations.py applies it: a
+            # naive split on ";" breaks on semicolons inside SQL comments.
+            conn.exec_driver_sql(sql)
         yield
         db_client._ENGINE_CACHE.pop(MIGRATION_TEST_DATABASE_URL, None)
 
@@ -489,3 +491,28 @@ class TestPostgresOutboxLifecycle:
                 "select status from outbox_events where id = :id", {"id": event_id}
             ).iloc[0]["status"]
             assert status == "pending"
+
+    @pytest.mark.parametrize("zone, claimed_ago, expected", [
+        ("America/Chicago", "0 minutes", 0),   # west of UTC: a fresh claim must not look stale
+        ("Asia/Tokyo", "1 hour", 1),           # east of UTC: a stale claim must not look fresh
+    ])
+    def test_reclaim_cutoff_is_independent_of_the_session_timezone(self, zone, claimed_ago, expected):
+        """Regression (CTMS-DB-MIGRATION-RECOVERY): the cutoff was a naive
+        UTC timestamp, which PostgreSQL reads in the session's TimeZone."""
+        from datetime import timedelta
+
+        key = f"pg-reclaim-tz-{zone}"
+        with db_client.transaction() as conn:
+            outbox_repo.enqueue_outbox_event(
+                conn=conn, event_type="driver_dispatch_sms", aggregate_type="load", aggregate_id="7",
+                payload={"to": "+15551234567", "message": "hi"}, idempotency_key=key,
+            )
+        with db_client.transaction() as conn:
+            claimed = outbox_repo.claim_next_pending(conn)
+        assert claimed is not None
+        with db_client.transaction() as conn:
+            conn.execute(text(f"update outbox_events set claimed_at = now() - interval '{claimed_ago}' where id = :id"),
+                         {"id": claimed["id"]})
+        with db_client.transaction() as conn:
+            conn.execute(text(f"set local timezone = '{zone}'"))
+            assert outbox_repo.reclaim_stuck_processing(conn, older_than=timedelta(minutes=10)) == expected
