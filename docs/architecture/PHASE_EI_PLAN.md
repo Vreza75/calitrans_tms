@@ -2212,6 +2212,141 @@ driver, as a superuser or as a non-superuser login role.
 - The round-7 limitations stand: concurrent replacement of the guard
   function by its owner, and superuser DDL.
 
+## CTMS-DB-MIGRATION-RECOVERY: post-merge certification findings (2026-12-13)
+
+Base: `master` @ `7b97194507e54bcdb15c710163d8ec8c72a3d5d7` (PR #29 merged).
+Branch: `fix/db-migration-recovery`. EI-1A architecture unchanged.
+
+### Finding 1 (P2): durable ACL rollback evidence
+
+**First attempt at `7b97194`.** The runner applies
+`customer_master_guard_hardening_migration.sql` and commits it. The rollback
+GRANT statements exist only as PostgreSQL NOTICEs, which
+`scripts/run_migrations.py` discards. Nothing durable records the
+pre-migration ACL. Of the 13 ACL tests, 7 fail at `7b97194` (no evidence
+tables); the rest error in fixtures that need them.
+
+**Design (in the migration itself, no runner change):**
+- Two tables, `customer_acl_rollback_executions` (one row per execution)
+  and `customer_acl_rollback_entries` (one row per ACL entry), created if
+  missing.
+- **Before changing anything**, the migration's DO block records:
+  - the complete pre-migration ACL: every grantor, grantee (`PUBLIC`
+    included), privilege and grant option, from
+    `aclexplode(coalesce(relacl, acldefault(...)))`;
+  - the raw stored `relacl` (null when it is the default ACL);
+  - the table owner and the guard trigger's prior `tgenabled`;
+  - `xact_id = pg_current_xact_id()`. This ties the evidence to the exact
+    execution: the runner writes the `schema_migrations` row in the same
+    transaction, so its `xmin` equals the evidence's transaction id.
+- **Evidence must exist before commit.** The block checks that the entry
+  count matches, and at the end that every revoked entry is covered. Both
+  run inside the migration's single transaction, so the evidence commits
+  with the change or not at all. A failed migration leaves no evidence
+  and no change (tested).
+- **Protection.**
+  - Statement-level BEFORE UPDATE/DELETE/TRUNCATE triggers (ENABLE
+    ALWAYS) make both tables append-only for every role, superusers
+    included.
+  - All grants on them are revoked. The migration fails if any
+    non-superuser login role other than the owner could still modify
+    them; predefined `pg_*` roles are checked through their members.
+- **Operator workflow:** `scripts/restore_customer_acl.py`. It shows a plan
+  by default; `--apply` restores. It reads the latest execution that
+  revoked something (or `--execution`), reports whether the linked
+  `schema_migrations` row belongs to the same transaction, then in one
+  transaction:
+  - re-grants each revoked TRUNCATE entry as its original grantor, parents
+    before dependents;
+  - restores the trigger's firing mode;
+  - deletes the migration's `schema_migrations` row;
+  - **verifies that the ACL and the trigger mode equal the evidence
+    exactly.** Otherwise it rolls back and changes nothing.
+
+  The evidence is kept.
+
+Tests (`test_customer_master_acl_migration.py`, now 14):
+- the runner installs complete evidence in the same transaction;
+- a failed installation leaves no evidence and no change;
+- the evidence is append-only for everyone, and a non-superuser
+  application role cannot insert into or update it;
+- the operator workflow: plan, then apply, gives an exact restoration of
+  the ACL and trigger mode with zero business-data changes, and the runner
+  reinstalls (new execution), restores again and reinstalls again;
+- restoration refuses when the current ACL has drifted;
+- the earlier ACL cases (direct, delegated, inherited, non-superuser owner,
+  rejected configurations).
+
+Tests that act as a non-superuser migration owner now also give it
+ownership of the evidence objects, as a real migration role has.
+
+**Impact.**
+- The migration file is changed in place. A database that already applied
+  the round-8 version has no evidence; its rollback needs that run's
+  NOTICE output.
+- Two new tables, one function and two triggers. No change to the
+  customers table or its data.
+
+### Finding 2 (certification): expanded PostgreSQL suite
+
+**Reproduction.** The whole test tree ran in **one** pytest session against
+**one** disposable PostgreSQL 16 database, with the certification
+environment (QA mode, `MIGRATION_TEST_DATABASE_URL` equal to the Inbox
+database). Host timezone: America/Chicago. Result: **8 failed, 105
+errors**. The independent report saw 3 failures and 62 errors, presumably
+under a UTC host, where the timezone defect below is invisible. Every one
+was classified:
+
+| # | Count | Cause | Class |
+|---|---|---|---|
+| A | 73 errors and failures (15 modules) | QA mode (`CALITRANS_ALLOW_QA_DATA`), exported process-wide by the certification runner, makes `db_client`'s guard refuse the unit tests' private SQLite URLs ("missing a host or database name"). The guard is correct. | Test harness: environment leak |
+| B | 26 errors (outbox, worker-job and domain-event lifecycle tests) | The tests split migration files on `;`, and those files contain semicolons inside comments, so a comment-only chunk was sent ("can't execute an empty query"). Latent since August; these PostgreSQL classes were never in a certification list. | Test defect |
+| C | 10 errors (`test_load_query_repo`) | Its PostgreSQL fixture drops `loads` and reloads `schema.sql` alone, but inserts migration-added columns (`invoice_status`) and cannot drop `loads` once `schema.sql`'s own foreign keys exist. It fails even on its own fresh database. | Test defect (since August) |
+| D | 4 failures (migration-runner verify, two SMS-gate tests, URL-safety caching) | Knock-on effects of B (a failed re-creation left `domain_events` and `outbox_events` missing) and of A's leaked QA identity. | Test harness |
+| E | 2 failures (`reclaim_uses_claimed_at_not_created_at`, outbox and worker jobs) | **Product defect.** `reclaim_stuck_processing` (outbox, worker jobs and domain events) passed `datetime.utcnow()`, a naive value that PostgreSQL reads in the session's TimeZone. Outside UTC, every in-flight claim looked stale (west of UTC: duplicate side effects) or stale claims looked fresh (east of UTC: stuck work). The same code passes under `TZ=UTC` and fails under America/Chicago. | Product |
+| F | 3 failures, seen only in per-module isolation (`test_communications_schema`, `test_db_client_column_exists`) | They assume a migrated database left behind by earlier modules. | Test harness (hidden ordering dependency) |
+
+**Fixes.** Tests were not weakened and no guard was relaxed:
+- **A:** `tests/unit_database.leave_qa_mode(monkeypatch)` is called by each
+  fixture that targets a private SQLite file (20 sites). QA mode stays on
+  for every PostgreSQL test. The URL-safety caching test clears the
+  inherited QA identity for itself. The canonical
+  `certify_ei_prereq01.sh` no longer needs its `-k` deselection of two
+  add-row tests (the same root cause); they now run.
+- **B:** the four fixtures apply the migration file in one call, as the
+  runner does.
+- **C:** the fixture runs the migrations (idempotent) and resets its three
+  tables with `truncate ... restart identity cascade`.
+- **E:** the cutoff is now `datetime.now(timezone.utc) - older_than` in all
+  three repositories. A new regression test per repository runs the
+  reclaim under `set local timezone` America/Chicago (a fresh claim is not
+  reclaimed) and Asia/Tokyo (a stale claim is). 6 of the new tests fail on
+  `7b97194` even on a UTC host.
+- **F:** a module-scoped fixture runs the migrations first.
+- **Isolation:** `scripts/certify_partitioned.py` runs every
+  database-backed module in its own pytest process against its own
+  freshly created, verified-empty database (dropped afterwards), and every
+  other module once with no database or QA variables.
+  `scripts/certify_expanded_suite.sh` starts a disposable **PostgreSQL 17**
+  container (same controls as `certify_ei_prereq01.sh`) and runs it.
+
+**Results after the fixes (disposable PostgreSQL 16):**
+
+| Check | Result |
+|---|---|
+| Single-session expanded suite (the reviewer's method) | **2,374 passed, 1 skipped, 0 failed, 0 errors** |
+| Partitioned expanded suite (`certify_partitioned.py`) | **50 of 50 partitions passed** |
+| Combined disposable certification (no deselection) | **551 passed, 1 skipped** |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,789 passed** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 (`certify_ei_prereq01.sh`, `certify_expanded_suite.sh`) | **not run: no Docker daemon** (exit 1) |
+
+**Remaining blocker:** the PostgreSQL 17 canonical certification cannot run
+in this environment. Both PostgreSQL 17 scripts need Docker.
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 **Resolved on master by PR #30 (`99e965b`) and now merged into PR #29.** See
