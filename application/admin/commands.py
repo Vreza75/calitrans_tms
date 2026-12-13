@@ -15,7 +15,7 @@ from typing import Any
 
 from application.auth.models import AuthenticatedActor
 from application.auth.permissions import Permission, require_permission
-from application.exceptions import ValidationError
+from application.exceptions import ConflictError, ValidationError
 
 
 def upsert_customer(*, actor: AuthenticatedActor, company_name: str, contact_name: str = "", email: str = "", phone: str = "") -> None:
@@ -25,25 +25,34 @@ def upsert_customer(*, actor: AuthenticatedActor, company_name: str, contact_nam
     if not company_name:
         raise ValidationError("Company Name is required.")
 
-    from db_client import execute
+    from sqlalchemy import text
 
-    execute(
-        """
-        insert into customers (company_name, contact_name, email, phone)
-        values (:company_name, :contact_name, :email, :phone)
-        on conflict (company_name)
-        do update set
-            contact_name = excluded.contact_name,
-            email = excluded.email,
-            phone = excluded.phone
-        """,
-        {
-            "company_name": company_name,
-            "contact_name": contact_name.strip() or None,
-            "email": email.strip() or None,
-            "phone": phone.strip() or None,
-        },
-    )
+    from db_client import transaction
+    from repositories import customer_confirmation_repo
+
+    params = {
+        "company_name": company_name,
+        "contact_name": contact_name.strip() or None,
+        "email": email.strip() or None,
+        "phone": phone.strip() or None,
+    }
+    try:
+        with transaction() as conn:
+            # Customer-master identity write: take the customer-master lock
+            # first (waits, bounded, for in-flight Inbox customer decisions;
+            # see database/customer_master_lock_migration.sql).
+            customer_confirmation_repo.lock_customer_master_for_write(conn)
+            conn.execute(text("""
+                insert into customers (company_name, contact_name, email, phone)
+                values (:company_name, :contact_name, :email, :phone)
+                on conflict (company_name)
+                do update set
+                    contact_name = excluded.contact_name,
+                    email = excluded.email,
+                    phone = excluded.phone
+            """), params)
+    except customer_confirmation_repo.CustomerMasterBusy as exc:
+        raise ConflictError("Customers are in use by an Inbox action; try saving again.") from exc
 
 
 def upsert_warehouse(

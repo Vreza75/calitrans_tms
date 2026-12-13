@@ -412,3 +412,52 @@ Rejected cases assert unchanged whole-table snapshots.
   run: the canonical image is unavailable here, and no alternative downloads
   were attempted.
 
+## EI-1A integration (2026-12-08)
+
+On `feat/ei1a-movement-integration`, first approval also runs the EI-1A email
+evidence guard (`require_email_load_match`). It runs under the same locks,
+after every check above and before the first child write, and new movements
+require a successful `no_match`. Exact retries are unchanged and perform no
+lookup. Single-load retries in `services/order_intake.py` are scoped to
+`source_movement_slot IS NULL`, and an intake with child movements rejects
+single-load creation. See "Integration with EI-PREREQ-01" in
+[PHASE_EI_PLAN.md](PHASE_EI_PLAN.md). The P3 later-email draft reset above is
+unchanged.
+
+**Customer authorization (2026-12-08).** For email-sourced intakes, first
+approval also requires a verified customer label or a current server-side
+customer confirmation (`confirm_work_item_customer`). The draft's
+`dispatcher_confirmed_at` alone no longer authorizes creation on
+sender-derived or absent customer evidence. For email
+intakes, the customer half of the ownership check now uses the same
+authoritative resolution: contradictory labels block, and a verified label
+or a current confirmation must equal the draft customer. Without one, a
+differing weak value is still rejected. Booking ownership and non-email
+sources are unchanged.
+See "PR #29 customer-authorization remediation" in
+[PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+A customer confirmation resolves to a unique master record and binds its
+customer ID and canonical name. First email-originated child approval
+persists the customer returned by the authority guard. The confirmed draft
+must still agree with that customer and retain the same booking ownership.
+
+**Customer identity (2026-12-09).** Child approval compares the draft
+customer with a confirmed customer by the customer-master ID, in
+PostgreSQL. Children persist that record's canonical name. Straße and
+Strasse are distinct customers. See "PR #29 review: customer identity and
+stale-session remediation" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Load ownership (2026-12-09).** Load-targeting mutations (update, link,
+document attachment) resolve the target load's customer uniquely against the
+customer master in PostgreSQL and compare master IDs. Child approval already
+compared confirmed customers by ID and is unchanged. See "PR #29 review: load
+customer-ownership identity" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Raw customer labels (2026-12-10).** Email customer labels are resolved to
+a customer-master ID in PostgreSQL from their raw spelling, stored at
+ingestion, not from normalized text. Child approval therefore compares the
+draft customer with the label's own master record. It also refuses on
+`customer_ambiguous` and `lookup_unavailable`. See "PR #29: raw
+customer-label evidence" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+

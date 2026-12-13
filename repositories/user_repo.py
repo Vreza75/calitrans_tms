@@ -72,3 +72,13 @@ def update_password_hash(user_id: int, password_hash: str) -> None:
         "update app_users set password_hash = :password_hash, updated_at = now() where id = :id",
         {"id": user_id, "password_hash": password_hash},
     )
+
+
+def lock_current_account(conn, email: str) -> dict[str, Any] | None:
+    """The caller's current account row, share-locked inside the caller's
+    transaction so a concurrent disable/role change waits for it to commit.
+    Used by commands that must not trust a session's historical role."""
+    row = conn.execute(sa_text(
+        "select id, email, role, is_active from app_users where lower(email) = lower(:email) for share"
+    ), {"email": email}).mappings().first()
+    return dict(row) if row else None

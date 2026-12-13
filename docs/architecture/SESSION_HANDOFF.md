@@ -133,6 +133,374 @@ Evidence:
 
 See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
+## EI-1A + EI-PREREQ-01 integration (2026-12-08)
+
+**Review round 8: dependency-safe TRUNCATE revocation (2026-12-12).**
+The hardening migration failed with 2BP01 on delegated TRUNCATE grants
+(reproduced on PostgreSQL 16). It now:
+- revokes TRUNCATE on customers grant by grant, leaves first, acting as
+  each grantor through SET ROLE, with no CASCADE;
+- verifies progress and that no non-superuser role can still TRUNCATE
+  (inheritance included);
+- fails the whole transaction with a clear "unsupported ACL configuration"
+  message otherwise;
+- prints exact rollback statements.
+
+Commands also treat a runtime role that can TRUNCATE customers as guard
+drift. Deployment requirements: migrations run as a superuser (or as an
+owner able to SET ROLE to each grantor); the application connects as a
+non-superuser.
+
+Evidence:
+- ACL tests: 8 passed, 1 skipped (5 fail at `b2a61c1`).
+- Combined certification: 544 passed.
+- Browser: 5 and 5 passed.
+
+Details: "PR #29: review round 8" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Review round 7: customer-master enforcement integrity (2026-12-12).**
+Reproduced at `c6a18c1`: with the guard trigger disabled or dropped, an
+in-flight rename let an update commit (200); a loads-first TRUNCATE
+deadlocked (40P01).
+- Every customer-authorized command now locks `customers` in ROW EXCLUSIVE
+  mode, which blocks disabling or dropping the trigger and TRUNCATE until
+  commit. It then verifies the guard from the catalogs: trigger enabled
+  ALWAYS, its events and column, and the function body hash. Drift is a
+  409 `customer_master_guard_unavailable` with zero writes.
+- New migration `customer_master_guard_hardening_migration.sql`: ENABLE
+  ALWAYS, and TRUNCATE revoked from every role. **Owner approval
+  required.**
+- Limitation: a concurrent `create or replace function` by the function's
+  owner is not lockable; it needs a dedicated migration-owner role.
+
+Evidence:
+- Combined certification: 536 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,789 passed.
+
+Details: "PR #29: review round 7" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Review round 6: lock architecture and preview completeness
+(2026-12-12).** Review of `16327cd` returned HOLD on F1, F2 and the
+migration.
+- **F1:** the round-5 row trigger deadlocked a customer-only rename against
+  an update (the row lock precedes a BEFORE ROW trigger). It is replaced by
+  `customer_master_lock_migration.sql`. Inbox commands hold one global
+  advisory lock SHARED from right after the intake lock; a statement
+  trigger only *tries* it EXCLUSIVE (55P03, retryable); the admin writer
+  waits for it first. There is no wait cycle.
+- **F2:** preview completeness is judged on the stored, untrimmed value.
+
+The new migration replaces the round-5 one and **needs owner approval**.
+Apply it before deploying this code. PR #29 stays a draft.
+
+Evidence:
+- Combined certification: 524 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,787 passed.
+
+Details: "PR #29: review round 6" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Review round 5: customer-master TOCTOU and historical previews
+(2026-12-12).** Review of `c2ff6c4` returned HOLD on F1 and F2. Both are
+reproduced and now closed:
+- **F1:** an in-flight customer rename made a stale candidate set authorize
+  a now-ineligible customer (200). Inbox decisions now take shared advisory
+  locks per customer-identity key group, and customer-master writes take
+  exclusive ones through a trigger (round-5 migration, superseded in round 6).
+- **F2:** a full-length (1,800-character) historical preview no longer
+  proves a document's identity; only a complete preview revalidates.
+
+Evidence:
+- New tests: 18 (8 fail on `c2ff6c4`).
+- Combined certification: 516 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,778 passed.
+
+Details: "PR #29: review round 5" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Review round 4: F1 and F2 with confirmation freshness (2026-12-12).**
+Review of `241e9e7` closed F4 and kept F1 and F2 open. Both were reproduced
+with records written by the actual older ingestion code (`8f8cc42`,
+`5e1c683`) in the same disposable database, and are now closed:
+- **F1:** a historical email label never authorizes, whatever the current
+  number of matching customer-master records; it only limits confirmation.
+  Confirmations are revalidated against the current evidence at every
+  command (`confirmation_ineligibility`); a renamed-away or deleted
+  customer is `customer_confirmation_stale`.
+- **F2:** provenance is kept per source. Attachments are trusted per
+  attachment (current version, or revalidated against their persisted
+  `text_preview`), so unreliable email labels cannot override them.
+
+Evidence:
+- New tests: 15 (11 fail on `241e9e7`).
+- Combined certification: 498 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,776 passed.
+
+Details: "PR #29: review round 4" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Review round 3: F1, F2 and F4 (2026-12-12).** Review of `c6f8cb0`
+returned HOLD on F1, F2 and F4. All were reproduced with records written by
+earlier revisions (git worktrees ingesting genuine MIME into the same
+disposable database) and are now closed:
+- **F1:** provenance markers are versioned (`_customer_provenance_version`).
+  Older markers are revalidated against the customer master, never trusted.
+- **F2:** losing the email's raw spelling downgrades only the email labels.
+  Attachment claims still decide, and the downgraded labels limit
+  confirmation. A line holding only U+200B no longer breaks raw alignment.
+- **F4:** detail `allowed_actions` runs the command guard's own decision
+  against the load's current owner and booking.
+
+Evidence:
+- New tests: 11 (8 fail on `c6f8cb0`), plus 15 unit tests.
+- Combined certification: 483 passed.
+- Browser: 5 and 5 passed.
+- Backend: 1,772 passed.
+
+Details: "PR #29: review round 3" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Review round 2: F1, F2 and F4 (2026-12-11).** Review of `5e1c683` kept
+F3 and F5 closed and returned HOLD on F1, F2 and F4. All were reproduced
+through genuine MIME ingestion and are now closed:
+- **F1:** U+200B was deleted from the "raw" spelling, so an A label updated
+  B's load. Original characters are now all kept. Historical records with
+  ambiguous provenance need renewed confirmation, limited to the possible
+  records.
+- **F2:** attachment customer claims were persisted but ignored. They now
+  join the evidence pool; conflicts fail closed with zero writes.
+- **F4:** routing and `allowed_actions` now use the guard's own decision
+  (`email_load_action_state`). `update_existing_load` appears only when
+  authority resolves and owns the load.
+
+Evidence:
+- New tests: 15 (11 fail on `5e1c683`).
+- Combined disposable PostgreSQL 16: 472 passed (CASE suites 49).
+- Browser: 5 and 5 passed.
+- Backend: 1,757 passed.
+- Web: vitest 122 passed.
+
+Details: "PR #29: review round 2" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Review findings reconciled (2026-12-11).** All five findings from the
+review of `6e48119` were still reproducible on `350bee0`, and are now
+closed:
+- **F1:** inline security banners no longer drop raw evidence; unalignable
+  raw evidence makes the labels weak.
+- **F2:** document customer claims are resolved raw-first and must match
+  the authority; document labels are kept beside raw email evidence.
+- **F3:** the ownership check locks the load `FOR NO KEY UPDATE`, so
+  concurrent updates serialize instead of deadlocking.
+- **F4:** labels resolving to more than one identity route to Review with
+  no matched load.
+- **F5:** ownership-lookup outages return `lookup_unavailable`.
+
+Evidence:
+- New tests: 19 (13 fail on `350bee0`).
+- Combined disposable PostgreSQL 16: 457 passed (CASE suites 49).
+- Browser: 5 and 5 passed.
+- Backend: 1,757 passed.
+- Web: vitest 122 passed.
+
+Details: "PR #29: independent review findings reconciled" in
+[PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Master `99e965b` (PR #30) merged into PR #29 (2026-12-11).**
+- *Conflicts:* one textual (this file; both sections kept). The
+  confirm-customer route was aligned with master's Web Inbox ID contract
+  (validated path ID, string `work_item_id`/`confirmation_id`), and the
+  generated types were regenerated.
+- *Test adaptations:* PR #30's mutation tests and browser rows now carry
+  legitimate EI-1A customer and booking evidence, because PR #29's guard
+  correctly refused bare emails. A new test checks that an exact but wrong
+  target is refused with zero writes. Two browser waits were made
+  race-free.
+
+Evidence:
+- Disposable PostgreSQL 16: 438 passed, twice (CASE suites 49).
+- Browser: EI-1A 5 passed, Web Inbox 5 passed (four runs).
+- Backend: 1,757 passed.
+- Web: vitest 122 passed.
+
+Remaining:
+- EI-1A-WEB-01 (must use string IDs);
+- the PostgreSQL 17 wrapper;
+- the later-email P3;
+- the 409 UX;
+- PR #30's separate carried items.
+
+Details: "Integration of master `99e965b`" in
+[PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Raw customer-label evidence (2026-12-10).** Investigated from `8f8cc42`
+through real email ingestion. Demonstrated: ingestion and extraction turn
+U+00A0, U+2007 and U+202F into a space, but PostgreSQL keeps them distinct.
+An email labelled with customer A (`Harbor<NBSP>Logistics`) therefore updated
+customer B's load (`Harbor Logistics`, 200), created loads owned by B, and
+merged contradictory A/B labels.
+
+- Ingestion stores each customer label's raw spelling in
+  `parsed_data._customer_raw_evidence`. `raw_text` stays the normalized
+  classification text, and the parser is unchanged.
+- `resolve_label_identity` resolves labels in PostgreSQL, raw spelling
+  first. The normalized spelling is a fallback only when the raw one names
+  no record. Authority carries the master `customer_id`.
+- A customer-master lookup outage fails closed (`lookup_unavailable`).
+- The permanent customer-identity invariants are in
+  [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md), *PR #29: raw customer-label evidence*.
+
+Evidence:
+- First attempt at `8f8cc42`: 8 failed.
+- After the fix: 19 of 19, three runs.
+- Disposable PostgreSQL 16, en_US.UTF-8: 301 passed, twice (CASE suites 49).
+- Authentication tests: 256 passed.
+- Browser: 5 passed.
+- Backend: 1,620 passed, 352 skipped.
+
+Still open: the PostgreSQL 17 wrapper (no Docker daemon here) and the Web
+confirmation UI (EI-1A-WEB-01). Confirmations recorded before this change
+read as stale, because the fingerprint now includes the label spellings
+(QA data only).
+
+**Load customer-ownership remediation (2026-12-09).** Review at `299f6db`
+returned HOLD on one P2: confirming the NBSP customer authorized updating the
+regular-space customer's load. The Python scoping key treated U+00A0 as
+whitespace.
+
+- The target load's customer now resolves uniquely to a customer-master ID
+  in PostgreSQL and is compared by ID.
+- Ambiguous and unresolved ownership are rejected.
+- Label comparisons and label conflicts are decided in PostgreSQL.
+
+Evidence:
+- Disposable PostgreSQL 16, en_US.UTF-8: 282 passed (CASE suites 49).
+- Browser: 5 passed.
+- Backend: 1,620 passed, 333 skipped.
+
+Still open: the PostgreSQL 17 wrapper (Docker Hub blocked here) and the Web
+confirmation UI.
+
+**Customer identity and stale-session remediation (2026-12-09).** Review at
+`3fc87a4` returned HOLD on two P2s; both are fixed.
+
+- **P2-01:** the customer-master ID is the authority. Selection and
+  confirmed-customer comparisons run in PostgreSQL with one NFC, whitespace
+  and ASCII-case key, so Straße no longer binds Strasse. Ambiguity is
+  rejected, and loads persist the canonical name.
+- **P2-02:** a new confirmation requires the caller's current active,
+  authorized `app_users` account; historical confirmations are unchanged.
+
+Evidence:
+- Disposable PostgreSQL 16 (UTF-8): 259 passed (CASE suites 49).
+- Browser: 5 passed.
+- Authentication tests: 236 passed.
+- Backend: 1,620 passed, 310 skipped.
+
+Still open: the PostgreSQL 17 wrapper (Docker Hub blocked here) and the Web
+confirmation UI (EI-1A-WEB-01).
+
+
+**Customer master and load persistence (2026-12-09).** Dispatcher
+confirmation now requires a unique customer-master match and records its
+ID and canonical name. First email-originated single and child creation
+persist the customer returned by the shared authority guard. See the
+remediation entry in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md). Current-account
+authorization and Web readiness remain open.
+
+**Child-approval ownership reconciled (2026-12-08).** A valid server-side
+customer confirmation now resolves weak or missing customer evidence in
+`approve_container_movements`, through the shared
+`resolve_customer_authority`.
+
+- The confirmation must equal the draft customer.
+- Contradictory labels, stale or forged confirmations, and a differing
+  unconfirmed weak value stay blocked.
+- Confirmation storage is hardened: the recorded role is re-checked, the
+  fingerprint binds the intake, and customer values are validated.
+
+Evidence:
+- Disposable PostgreSQL 16: 236 passed (CASE suites 49).
+- Browser: 5 passed.
+- Backend: 1,620 passed, 287 skipped.
+
+Still open: the PostgreSQL 17 wrapper (no Docker here) and the Web
+confirmation control (EI-1A-WEB-01).
+
+**PR #29 customer-authorization remediation (2026-12-08).** Review at
+`1b52036` returned HOLD on three P2s: echoed weak customers authorized
+mutations, conflicting customer labels depended on their order, and
+weak-customer first creation was allowed. All three are fixed.
+
+- Customer evidence keeps every claim with its provenance, and routing is
+  separated from authorization.
+- Mutations require a single verified label, or a server-side confirmation
+  (`POST /api/v1/work-items/{id}/confirm-customer`, `WORK_ITEM_MANAGE`,
+  stored in `dispatcher_actions` and bound to the evidence).
+- `approved_fields.Customer` never authorizes on its own.
+
+Evidence:
+- Disposable PostgreSQL 16: 215 passed (all eleven CASE suites).
+- Browser: 5 passed.
+- Backend: 1,620 passed, 266 skipped.
+
+Still open:
+- the PostgreSQL 17 wrapper (no Docker here);
+- the PR #28 ownership check against weak customers (needs a decision);
+- the Web confirmation control (EI-1A-WEB-01).
+
+**PR #29 review remediation (2026-12-08).** Review at `1e128c7` returned
+HOLD on two EI-1A P2s; both are fixed.
+
+- **P2-01 (CASE-008/009):** customer evidence is now classified by
+  provenance. Weak sender-derived customers route for review only when at
+  least two exact identifiers corroborate one load, and they never authorize
+  a mutation. Labeled or dispatcher-confirmed customers scope matching.
+- **P2-02:** the single-load create locks the intake before its slot-null
+  retry check, so an overlapping identical request returns the original
+  load.
+
+Evidence:
+- Disposable PostgreSQL 16, including all eleven CASE suites: 204 passed.
+- Browser: 4 passed.
+- Backend: 1,620 passed, 255 skipped.
+- Web: tsc and lint clean; vitest 96 passed.
+
+Still open:
+- the PostgreSQL 17 Docker wrapper (no Docker here);
+- a product decision on confirming weak customers in the Web UI;
+- the separately recorded pre-existing mixed-null Inbox list P2.
+
+Details: "PR #29 review remediation" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**Draft integration branch `feat/ei1a-movement-integration`, local HOLD.**
+- Base: master `566abb0` (includes PR #28).
+- The EI-1A checkpoint `7463972` was cherry-picked with its history
+  preserved; the checkpoint branch is untouched.
+- PR #28's child approval and slot-aware schema stay authoritative.
+- Single-load retries are slot-scoped. Mixed child/single modes are rejected
+  without writes.
+- EI-1A matching is enforced inside `approve_container_movements` before
+  first-approval writes. Exact retries do no lookup.
+
+P1-01 and P1-02 reproduce on master and are closed here (API, Streamlit and
+browser for P1-01; API and Streamlit for P1-02).
+
+Evidence:
+- Disposable PostgreSQL 16: 150 passed.
+- Browser to FastAPI: 4 passed.
+- Backend: 1,620 passed, 244 skipped.
+- Web: tsc and lint clean; vitest 96 passed.
+
+Still outstanding:
+- the PostgreSQL 17 Docker wrapper (no Docker here);
+- independent P1 review;
+- the pre-existing Web list `int(NaN)` 500;
+- the 409 messaging UX finding;
+- the separately documented P3.
+
+Details: "Integration with EI-PREREQ-01" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+No merge, deployment, persistent QA, PR #19/#27 change or EI-1B/C/D.
+
 ## EI-PREREQ-01
 
 The dedicated branch `feat/ei-prereq-01-movement-identity` is based on
@@ -212,3 +580,17 @@ skipped.
 
 Restrictions unchanged: no merge, no EI-1A start, no production/persistent
 QA access, no PR #19/#27 change, no EI-1B/C/D.
+
+## EI-1A reconstruction
+
+**Checkpoint HOLD. Independent certification pending.** The dedicated
+branch `feat/email-intelligence-ei1a-reconstructed` records the
+reconstruction from master `978ce8abdd69dac47fa155cb29b4147542bb5371`.
+[PHASE_EI_PLAN.md](PHASE_EI_PLAN.md) preserves the original P1-01 and P1-02
+findings, the separately reproduced baseline four-child defect, local
+test evidence, reproduction commands and the unresolved child provenance
+decision. Exact P1 certification, genuine browser approvals, and complete
+document and booking-group acceptance remain outstanding.
+
+The separate Phase 10D handoff remains on its existing branch. This
+reconstruction does not alter Phase 10D history or PR #19/#27.

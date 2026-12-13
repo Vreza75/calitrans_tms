@@ -605,3 +605,17 @@ def run_case(case_id: str, *, database_url: str | None = None) -> CaseReport:
         row_count_first_run=actual_first["_row_count"],
         row_count_after_rerun=actual_after_rerun["_row_count"],
     )
+
+
+def ensure_app_user(engine, email: str, role: str, *, active: bool = True) -> None:
+    """Provision (or reset) a current app_users account for a synthetic test
+    actor in the disposable database. Commands that re-check the caller's
+    current account (customer confirmation) refuse actors without one."""
+    from sqlalchemy import text as _text
+
+    with engine.begin() as conn:
+        conn.execute(_text("""
+            insert into app_users (email, display_name, password_hash, role, is_active)
+            values (:email, :email, 'not-a-login-hash', :role, :active)
+            on conflict ((lower(email))) do update set role = excluded.role, is_active = excluded.is_active
+        """), {"email": email, "role": role, "active": active})

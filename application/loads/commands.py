@@ -186,6 +186,8 @@ def create_load_from_work_item(
 
     try:
         result = create_load_from_inbox_item(int(work_item_id), approved_fields, **kwargs)
+    except (ConflictError, NotFoundError):
+        raise
     except Exception as exc:  # noqa: BLE001 - surfaced as a structured application error
         raise CommandFailedError(sanitize_exception_message(exc)) from exc
 
@@ -219,6 +221,8 @@ def update_load_from_work_item(
 
     try:
         result = update_load_from_inbox_item(int(work_item_id), int(load_id), approved_fields, **kwargs)
+    except (ConflictError, NotFoundError):
+        raise
     except Exception as exc:  # noqa: BLE001
         raise CommandFailedError(sanitize_exception_message(exc)) from exc
 

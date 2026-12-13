@@ -60,7 +60,8 @@ def sqlite_inbox_db(monkeypatch, tmp_path):
                 "create table order_intake ("
                 "id integer primary key, review_status text, intake_status text, "
                 "matched_load_id integer, linked_load_id integer, request_type text, "
-                "conversation_key text, reviewed_at text, reviewed_by text)"
+                "conversation_key text, reviewed_at text, reviewed_by text, "
+                "source text, source_subject text, raw_text text, parsed_data text, file_path text, filename text)"
             )
         )
         conn.execute(

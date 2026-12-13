@@ -95,6 +95,9 @@ def link_work_item_to_load(work_item_id: int, load_id: int, *, actor: Authentica
         if load_row is None:
             raise NotFoundError(f"Load {load_id} not found.")
 
+        from application.work_items.email_matching import require_email_load_match
+
+        require_email_load_match(conn, work_item_id, load_id=load_id)
         work_item_repo.link_to_load(work_item_id, load_id, conn=conn)
 
         if record.get("case_id"):

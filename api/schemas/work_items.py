@@ -203,6 +203,18 @@ class LinkLoadIn(BaseModel):
     load_id: BigIntIdIn
 
 
+class ConfirmCustomerIn(BaseModel):
+    customer: str
+
+
+class ConfirmCustomerOut(BaseModel):
+    ok: bool
+    work_item_id: BigIntIdOut
+    customer: str
+    evidence_status: str
+    confirmation_id: BigIntIdOut  # dispatcher_actions.id (bigserial)
+
+
 class CommandResultOut(BaseModel):
     ok: bool
     work_item_id: BigIntIdOut

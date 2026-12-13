@@ -23,7 +23,11 @@ from config import DOCUMENT_STORAGE_DIR
 from db_client import execute, read_df
 from utils.text_helpers import json_dump
 from utils.ttl_cache import ttl_cache
-from services.load_matching_service import existing_load_columns
+from services.load_matching_service import (
+    ATTACHMENT_PREVIEW_CHARS,
+    CUSTOMER_PROVENANCE_VERSION,
+    existing_load_columns,
+)
 from services.order_parser import extract_text_from_pdf
 from services.operations_attachment_core import (
     OPERATIONS_ATTACHMENTS_KEY,
@@ -369,7 +373,12 @@ def save_operations_attachment(
         "is_pdf": is_pdf,
         "parsed_data": attachment_parsed,
         "fields_found": field_count(attachment_parsed),
-        "text_preview": attachment_text[:1800],
+        "text_preview": attachment_text[:ATTACHMENT_PREVIEW_CHARS],
+        # Candidates above keep the document's original characters
+        # (raw_value) under this customer-provenance contract version.
+        # Attachments without it are revalidated against text_preview (see
+        # load_matching_service.attachment_customer_candidates).
+        "customer_provenance_version": CUSTOMER_PROVENANCE_VERSION,
         "parse_error": parse_error,
         "size_bytes": len(content),
         "content_sha256": content_sha256,

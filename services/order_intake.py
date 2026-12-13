@@ -5,10 +5,11 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import text
+from sqlalchemy import column, select, table, text
 from sqlalchemy.engine import Connection
 
 from database.db_client import DispatchDatabaseClient, execute, read_df
+from db_client import transaction
 from services.workflow_constants import normalize_service_flow
 
 INTAKE_STATUSES = [
@@ -123,11 +124,17 @@ def get_intake_queue(status_filter: str = "Open") -> pd.DataFrame:
     )
 
 
-def get_intake_record(record_id: int) -> dict[str, Any]:
-    df = read_df("select * from order_intake where id = :id", {"id": record_id})
-    if df.empty:
+def get_intake_record(record_id: int, *, conn: Connection | None = None) -> dict[str, Any]:
+    sql = "select * from order_intake where id = :id"
+    params = {"id": record_id}
+    if conn is None:
+        records = read_df(sql, params).to_dict("records")
+        row = records[0] if records else None
+    else:
+        row = conn.execute(text(sql), params).mappings().first()
+    if row is None:
         raise ValueError("Order intake record not found.")
-    record = df.iloc[0].to_dict()
+    record = dict(row)
 
     parsed = record.get("parsed_data") or {}
     if isinstance(parsed, str):
@@ -190,6 +197,41 @@ def create_load_from_intake_with_status(
     open connection (see db_client.transaction()) to run all writes as
     part of a larger multi-statement business command instead - they
     then commit or roll back together with the rest of that command."""
+    if conn is None:
+        with transaction() as active:
+            return create_load_from_intake_with_status(record_id, edited_data, conn=active)
+
+    # Serialize every creation attempt for this intake on its row lock
+    # (the same lock require_email_load_match, child approval and the
+    # movement-identity trigger take) BEFORE looking for an earlier load, so
+    # an overlapping identical request sees the committed load of the first
+    # one and returns it instead of re-matching it as a unique_match.
+    intake_row = table("order_intake", column("id"))
+    conn.execute(select(intake_row.c.id).where(intake_row.c.id == record_id).with_for_update())
+
+    # Keep successful single-load retries idempotent even after the source
+    # starts matching the load this very work item previously created. Only
+    # the slotless single-load row counts: child movements created by
+    # application.work_items.movement_commands carry source_movement_slot and
+    # are a different creation mode for the same intake.
+    existing = conn.execute(text(
+        "select id from loads where source_intake_id = :id and source_movement_slot is null"
+    ), {"id": record_id}).scalar_one_or_none()
+    if existing is not None:
+        return int(existing), False
+    has_children = conn.execute(text(
+        "select 1 from loads where source_intake_id = :id and source_movement_slot is not null limit 1"
+    ), {"id": record_id}).scalar_one_or_none()
+    if has_children is not None:
+        from application.exceptions import ConflictError
+
+        raise ConflictError(
+            "Work item already has approved container movements; single-load creation is not allowed."
+        )
+
+    from application.work_items.email_matching import require_email_load_match
+
+    authorized_customer = require_email_load_match(conn, record_id, approved_fields=edited_data)
     booking_value = edited_data.get("Booking Number", "") or edited_data.get("Reference Number", "")
     client = DispatchDatabaseClient()
     created = client.add_row(
@@ -197,7 +239,7 @@ def create_load_from_intake_with_status(
             "TYPE": normalize_service_flow(edited_data.get("TYPE", "Import"), default="Import"),
             "Booking Number": booking_value,
             "Reference Number": edited_data.get("Reference Number", ""),
-            "Customer": edited_data.get("Customer", ""),
+            "Customer": authorized_customer if authorized_customer is not None else edited_data.get("Customer", ""),
             "Container Number": edited_data.get("Container Number", ""),
             "Port": edited_data.get("Port", ""),
             "Warehouse": edited_data.get("Warehouse", ""),
@@ -217,7 +259,7 @@ def create_load_from_intake_with_status(
     if not created.created:
         return int(created.id), False
 
-    record = get_intake_record(record_id)
+    record = get_intake_record(record_id, conn=conn)
     file_path = record.get("file_path")
     filename = record.get("filename")
 
@@ -246,15 +288,7 @@ def create_load_from_intake_with_status(
     )
     intake_status_params = {"load_id": created.id, "id": record_id}
 
-    if conn is not None:
-        if file_path and filename and Path(file_path).exists():
-            conn.execute(document_sql, document_params)
-        conn.execute(intake_status_sql, intake_status_params)
-        return int(created.id), True
-
     if file_path and filename and Path(file_path).exists():
-        execute(str(document_sql), document_params)
-
-    execute(str(intake_status_sql), intake_status_params)
-
+        conn.execute(document_sql, document_params)
+    conn.execute(intake_status_sql, intake_status_params)
     return int(created.id), True

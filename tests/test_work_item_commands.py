@@ -29,7 +29,8 @@ def sqlite_order_intake(monkeypatch, tmp_path):
         conn.execute(
             text(
                 "create table order_intake ("
-                "id integer primary key, case_id integer, review_status text, matched_load_id integer)"
+                "id integer primary key, case_id integer, review_status text, matched_load_id integer, "
+                "source text, source_subject text, raw_text text, parsed_data text)"
             )
         )
         conn.execute(
