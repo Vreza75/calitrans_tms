@@ -46,7 +46,14 @@ printf 'Verified PostgreSQL 17 with no calitrans databases, bound to 127.0.0.1:%
 # any other cluster behind 127.0.0.1:$port.
 CERT_CLUSTER_SYSTEM_IDENTIFIER=$("${docker[@]}" exec "$container" psql -XAt -v ON_ERROR_STOP=1 -U postgres -d postgres -c "select system_identifier from pg_control_system()")
 [[ "$CERT_CLUSTER_SYSTEM_IDENTIFIER" =~ ^[0-9]+$ ]]
-export CERT_CLUSTER_SYSTEM_IDENTIFIER CERT_EXPECTED_POSTGRES_MAJOR=17
+# Connections through the published loopback port arrive over the Docker
+# bridge, so PostgreSQL reports the container's bridge address as its
+# server address (ARCH-31-03). Read that address from this container
+# (exactly one network) and let certify_partitioned.py accept it alone.
+CERT_EXPECTED_SERVER_ADDRESS=$("${docker[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$container")
+CERT_EXPECTED_SERVER_ADDRESS=${CERT_EXPECTED_SERVER_ADDRESS% }
+[[ "$CERT_EXPECTED_SERVER_ADDRESS" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+export CERT_CLUSTER_SYSTEM_IDENTIFIER CERT_EXPECTED_SERVER_ADDRESS CERT_EXPECTED_POSTGRES_MAJOR=17
 export CERT_ADMIN_DATABASE_URL=postgresql://postgres:$POSTGRES_PASSWORD@127.0.0.1:$port/postgres
 unset POSTGRES_PASSWORD
 "$python_exe" scripts/certify_partitioned.py "$@"

@@ -22,8 +22,11 @@ starts a disposable PostgreSQL 17 container). The admin URL is read from
 CERT_ADMIN_DATABASE_URL (never argv) and must point at a loopback address.
 Before any database operation the run verifies the cluster (ARCH-31-03):
 its system identifier must equal CERT_CLUSTER_SYSTEM_IDENTIFIER, which the
-caller reads out of band from the cluster it started; the connection's
-server address must be loopback; the role a superuser; the cluster fresh
+caller reads out of band from the cluster it started; the server address
+the connection reaches must be loopback or, for a container behind a
+published loopback port, exactly the private address the caller read out
+of band from that container (CERT_EXPECTED_SERVER_ADDRESS); the role a
+superuser; the cluster fresh
 (maintenance databases only); and, with CERT_EXPECTED_POSTGRES_MAJOR, the
 major version. Every partition database is dropped in a finally block,
 also on failure, interruption or SIGTERM, and the run verifies that none
@@ -39,6 +42,7 @@ Exit code 0 when every partition passed, 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 import secrets
 import shutil
@@ -58,7 +62,7 @@ DATABASE_MARKERS = ("MIGRATION_TEST_DATABASE_URL", "INBOX_CERTIFICATION_DATABASE
 CERTIFICATION_VARIABLES = (
     "INBOX_CERTIFICATION_DATABASE_URL", "INBOX_CERTIFICATION_DATABASE_IDENTITY",
     "MIGRATION_TEST_DATABASE_URL", "CALITRANS_ALLOW_QA_DATA", "CALITRANS_QA_DATABASE_IDENTITY",
-    "DATABASE_URL", "CERT_ADMIN_DATABASE_URL", "CERT_CLUSTER_SYSTEM_IDENTIFIER",
+    "DATABASE_URL", "CERT_ADMIN_DATABASE_URL", "CERT_CLUSTER_SYSTEM_IDENTIFIER", "CERT_EXPECTED_SERVER_ADDRESS",
 )
 LIBPQ_ROUTING = ("PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD",
                  "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR", "PGOPTIONS")
@@ -90,13 +94,33 @@ class ClusterRejected(RuntimeError):
 MAINTENANCE_DATABASES = {"postgres", "template0", "template1"}
 
 
-def verify_cluster(conn, expected_system_identifier: str, expected_major: int | None) -> int:
+def container_server_address(value: str | None) -> str | None:
+    """Validate CERT_EXPECTED_SERVER_ADDRESS: the address a disposable
+    container's PostgreSQL sees for connections arriving through its
+    published loopback port (Docker forwards them over the bridge, so
+    inet_server_addr() is the container's bridge address, not loopback).
+    Only a single private, non-loopback, non-wildcard address is accepted."""
+    if value is None or value == "":
+        return None
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError as error:
+        raise ClusterRejected("CERT_EXPECTED_SERVER_ADDRESS is not an IP address") from error
+    if address.is_loopback or address.is_unspecified or address.is_multicast or not address.is_private:
+        raise ClusterRejected("CERT_EXPECTED_SERVER_ADDRESS must be a private container address")
+    return str(address)
+
+
+def verify_cluster(conn, expected_system_identifier: str, expected_major: int | None,
+                   expected_server_address: str | None = None) -> int:
     """Before any database operation: prove the admin connection reaches
     the disposable cluster the caller just started, and that it is fresh.
 
     * system identifier (pg_control_system) equals the one the caller read
       from that cluster's own control data, out of band;
-    * the server address of this connection is loopback;
+    * the server address of this connection is loopback, or exactly the
+      container address the caller read from that container out of band
+      (ARCH-31-03: Docker reports its bridge address, never loopback);
     * the role is a superuser (it creates and drops databases);
     * no database exists beyond the maintenance databases;
     * the major version matches, when one is expected.
@@ -110,8 +134,10 @@ def verify_cluster(conn, expected_system_identifier: str, expected_major: int | 
     """)).mappings().one()
     if row["system_identifier"] != expected_system_identifier:
         raise ClusterRejected("system identifier does not match the disposable cluster")
-    if row["address"] not in LOOPBACK:
-        raise ClusterRejected("the admin connection does not reach a loopback server address")
+    allowed = LOOPBACK | ({expected_server_address} if expected_server_address else set())
+    if row["address"] not in allowed:
+        raise ClusterRejected("the admin connection reaches neither a loopback server address "
+                              "nor the expected container address")
     if not row["superuser"]:
         raise ClusterRejected("the admin role is not a superuser")
     unexpected = sorted(set(row["databases"]) - MAINTENANCE_DATABASES)
@@ -157,8 +183,13 @@ def _raise_on_signal(signum, _frame):
 
 
 def run(admin_url: str, files: list[Path], extra: list[str], *, expected_system_identifier: str,
-        expected_major: int | None = None) -> int:
+        expected_major: int | None = None, expected_server_address: str | None = None) -> int:
     admin = make_url(admin_url)
+    try:
+        expected_server_address = container_server_address(expected_server_address)
+    except ClusterRejected as rejected:
+        print(f"FAIL  {rejected}", file=sys.stderr)
+        return 1
     if admin.host not in LOOPBACK:
         print("FAIL  CERT_ADMIN_DATABASE_URL must point at a loopback address.", file=sys.stderr)
         return 1
@@ -173,7 +204,7 @@ def run(admin_url: str, files: list[Path], extra: list[str], *, expected_system_
     workdir = Path(tempfile.mkdtemp(prefix="ct-partitions-"))
     try:
         with engine.connect() as conn:
-            major = verify_cluster(conn, expected_system_identifier, expected_major)
+            major = verify_cluster(conn, expected_system_identifier, expected_major, expected_server_address)
         print(f"Verified disposable cluster: PostgreSQL {major} at {admin.host}:{admin.port}, fresh")
 
         database_files, plain_files = classify(files)
@@ -263,7 +294,8 @@ def main(argv: list[str] | None = None) -> int:
     files = ([REPO_ROOT / p for p in args.only] if args.only
              else sorted((REPO_ROOT / "tests").rglob("test_*.py")))
     return run(admin_url, files, extra, expected_system_identifier=system_identifier,
-               expected_major=int(major) if major else None)
+               expected_major=int(major) if major else None,
+               expected_server_address=os.environ.get("CERT_EXPECTED_SERVER_ADDRESS"))
 
 
 if __name__ == "__main__":

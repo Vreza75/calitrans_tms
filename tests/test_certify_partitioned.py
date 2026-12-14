@@ -71,6 +71,7 @@ def test_verify_cluster_accepts_the_fresh_disposable_cluster():
 @pytest.mark.parametrize("override, reason", [
     ({"system_identifier": "7300000000000000002"}, "system identifier"),
     ({"address": "10.0.0.5"}, "loopback"),
+    ({"address": "172.17.0.2"}, "loopback"),      # a bridge address nobody declared
     ({"address": None}, "loopback"),
     ({"superuser": False}, "superuser"),
     ({"databases": ["postgres", "template0", "template1", "calitrans_prod"]}, "not fresh"),
@@ -79,6 +80,65 @@ def test_verify_cluster_accepts_the_fresh_disposable_cluster():
 def test_verify_cluster_rejects_any_other_cluster(override, reason):
     with pytest.raises(cp.ClusterRejected, match=reason):
         cp.verify_cluster(_Conn(_Engine(_cluster(**override))), IDENTIFIER, 17)
+
+
+# --- ARCH-31-03 (final): Docker reports its bridge address, not loopback -----------
+
+BRIDGE = "172.17.0.2"
+
+
+def test_verify_cluster_accepts_the_declared_container_bridge_address():
+    cluster = _cluster(address=BRIDGE)
+    assert cp.verify_cluster(_Conn(_Engine(cluster)), IDENTIFIER, 17, BRIDGE) == 17
+
+
+@pytest.mark.parametrize("override, reason", [
+    ({"address": "172.17.0.3"}, "loopback"),       # another container than the declared one
+    ({"address": None}, "loopback"),
+    ({"system_identifier": "7300000000000000002"}, "system identifier"),
+    ({"superuser": False}, "superuser"),
+    ({"databases": ["postgres", "template0", "template1", "calitrans_prod"]}, "not fresh"),
+    ({"major": 16}, "expected 17"),
+])
+def test_declared_bridge_address_keeps_every_other_identity_check(override, reason):
+    with pytest.raises(cp.ClusterRejected, match=reason):
+        cp.verify_cluster(_Conn(_Engine(_cluster(address=BRIDGE) | override)), IDENTIFIER, 17, BRIDGE)
+
+
+@pytest.mark.parametrize("value", ["8.8.8.8", "0.0.0.0", "127.0.0.1", "::", "not-an-ip",
+                                   "172.17.0.2/16", "224.0.0.1"])
+def test_only_a_private_container_address_can_be_declared(value):
+    with pytest.raises(cp.ClusterRejected):
+        cp.container_server_address(value)
+    assert cp.container_server_address("") is None and cp.container_server_address(None) is None
+    assert cp.container_server_address("fd00::5") == "fd00::5"
+
+
+def test_invalid_declared_address_fails_before_any_connection(monkeypatch, tmp_path):
+    monkeypatch.setattr(cp, "create_engine", lambda *a, **k: pytest.fail("must not connect"))
+    assert cp.run("postgresql://u:p@127.0.0.1:5/postgres", [], [], expected_system_identifier=IDENTIFIER,
+                  expected_server_address="8.8.8.8") == 1
+
+
+def test_non_loopback_admin_url_is_rejected_even_with_a_declared_address(monkeypatch):
+    monkeypatch.setattr(cp, "create_engine", lambda *a, **k: pytest.fail("must not connect"))
+    assert cp.run(f"postgresql://u:p@{BRIDGE}:5432/postgres", [], [], expected_system_identifier=IDENTIFIER,
+                  expected_server_address=BRIDGE) == 1
+
+
+def test_main_passes_the_declared_address(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("CERT_ADMIN_DATABASE_URL", "postgresql://u:p@127.0.0.1:5/postgres")
+    monkeypatch.setenv("CERT_CLUSTER_SYSTEM_IDENTIFIER", IDENTIFIER)
+    monkeypatch.setenv("CERT_EXPECTED_SERVER_ADDRESS", BRIDGE)
+    monkeypatch.setattr(cp, "run", lambda *a, **k: seen.update(k) or 0)
+    assert cp.main(["--only", "tests/test_certify_partitioned.py"]) == 0
+    assert seen["expected_server_address"] == BRIDGE
+
+
+def test_partition_environment_never_carries_the_declared_address(monkeypatch):
+    monkeypatch.setenv("CERT_EXPECTED_SERVER_ADDRESS", BRIDGE)
+    assert "CERT_EXPECTED_SERVER_ADDRESS" not in cp._base_environment()
 
 
 def test_rejected_cluster_gets_no_database_operation(monkeypatch, tmp_path):
