@@ -2689,6 +2689,77 @@ back to exactly that value, and is not defended further.
 | Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
 | PostgreSQL 17 (`certify_expanded_suite.sh`) | **not run: no Docker daemon** (exit 1) |
 
+### ARCH-31-04 test closure (2026-12-14)
+
+The seven review probes run against `324950d` are now permanent
+regressions in `test_customer_master_acl_migration.py`. The test change is
+the only code change: no product code and no schema.
+
+| Test | Covers |
+|---|---|
+| `test_restore_refuses_a_deleted_grantor` | a grantor dropped after the migration: refused ("no longer exists"), no writes |
+| `test_restore_refuses_evidence_from_another_database` | a recorded database OID different from this one, which is how pg_dump/pg_restore or a cluster change appears: refused, no writes |
+| `test_restore_refuses_a_replaced_customers_table` | a recorded table OID different from the current `customers`: refused, no writes |
+| `test_status_reports_an_identity_failure` | `--status` exits 0 while identities hold, and 1 with "identity check failed" after a rename |
+| `test_renaming_a_role_without_truncate_also_blocks_restore` | the strict renaming rule below |
+| `test_rename_race_during_apply_is_rolled_back_by_the_identity_recheck` | a grantee renamed, and its name taken, after validation and planning: the pre-commit identity re-check rolls everything back |
+| `test_rename_race_during_apply_is_rolled_back_by_oid_verification_alone` | the same race with that re-check disabled: the OID comparison of the restored ACL alone rolls back the grant that reached the replacement role |
+
+The database- and table-OID tests simulate foreign evidence as a
+superuser: they lift the append-only trigger for one UPDATE and restore
+the original value afterwards. The race tests inject the rename between
+planning and granting by wrapping the tool's `plan` function.
+
+### Strict renaming behavior
+
+The restore validates **every principal named in the evidence**:
+- the table owner;
+- every grantor;
+- every grantee, including roles whose grants the migration never touched
+  (for example a role holding only SELECT on `customers`).
+
+**Renaming any of them blocks the whole automated rollback** until the
+role is renamed back, or an operator recovers manually. The restore never
+partially applies.
+
+This is deliberate. The final verification compares the complete ACL by
+OID, and a rename is exactly the event that makes a name-based plan
+unsafe. Operators should therefore avoid renaming database roles while
+this migration is installed. If a rename is needed, run
+`restore_customer_acl.py --status` first, and again afterwards, to see
+the effect.
+
+### Residual operational limitations
+
+1. **No automated override.** When an identity changed, recovery is manual
+   (above) and needs the owner's authorization.
+2. **Evidence is local to one database in one cluster.** After pg_dump,
+   pg_restore, pg_dumpall or a move to another cluster, the evidence is
+   refused, by design. It is usually already rejected earlier by the
+   installation binding (ARCH-31-01), because the copied
+   `schema_migrations` row has a different transaction id.
+3. **`pg_upgrade` is not verified here.** It is designed to keep role,
+   table and (from PostgreSQL 15) database OIDs. Run `--status` after an
+   upgrade before relying on the evidence.
+4. **OID wraparound.** A role dropped and recreated under the same name
+   that receives the very same OID passes validation. This requires the
+   32-bit OID counter to wrap back to exactly that value, and is not
+   defended further.
+5. **Superusers can alter the evidence.** The append-only triggers stop
+   every role, but a superuser can disable them, as the tests above do on
+   purpose. The evidence is protected against mistakes and
+   non-superusers, not against a superuser acting deliberately.
+6. **PostgreSQL 17 is not certified here.** All of the above was run on
+   PostgreSQL 16.15. PostgreSQL 17 adds the MAINTAIN table privilege to
+   default ACLs; the code compares privileges generically, but that is
+   untested here.
+
+| Check (PostgreSQL 16.15) | Result |
+|---|---|
+| Migration-specific tests (ACL, runner, guard contract, round-7 enforcement) | **58 passed, 1 skipped** (circular grants: refused by this PostgreSQL version) |
+| Combined disposable certification | **568 passed, 1 skipped** |
+| Full backend | **1,826 passed** |
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 **Resolved on master by PR #30 (`99e965b`) and now merged into PR #29.** See

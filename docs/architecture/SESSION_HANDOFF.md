@@ -135,6 +135,18 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**ARCH-31-04 test closure (2026-12-14).**
+- **Tests:** the seven review probes are now permanent regressions:
+  - a deleted grantor;
+  - foreign database and table OIDs;
+  - `--status` reporting an identity failure;
+  - a renamed role without TRUNCATE;
+  - the rename race during apply, under both safeguards.
+- **Documented:** the strict renaming behavior (renaming any recorded
+  role blocks the whole rollback) and six residual limitations.
+- **Unchanged:** no product code and no schema.
+- **Still open:** PostgreSQL 17 certification and owner approval.
+
 **ARCH-31-04 role identity (2026-12-14).**
 - **Finding:** a rollback granted TRUNCATE to a role that had taken a
   renamed grantee's name. Reproduced at `7ebe9e0`: exit 0, with the
