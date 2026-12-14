@@ -135,6 +135,22 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**CTMS-DB-RECOVERY-FINAL (2026-12-13).**
+- **ARCH-31-01:** GRANT/REVOKE take no table lock. The hardening
+  migration now freezes the customers ACL row first, with an owner
+  self-grant that changes nothing and is held to commit, so concurrent
+  ACL changes wait or make it fail atomically. It also verifies exact
+  (grantor, grantee, privilege, grantable) tuples instead of counts.
+  There is a grant-swap regression.
+- **ARCH-31-03:** the Docker wrapper declares its container's bridge
+  address (`CERT_EXPECTED_SERVER_ADDRESS`, from `docker inspect`). The
+  partitioned runner accepts loopback or exactly that private address;
+  all other identity and safety checks are unchanged.
+- **Status:** PR #31 stays draft. Owner approval of the migration is
+  pending, and PostgreSQL 17 cannot run here.
+
+Details: "CTMS-DB-RECOVERY-FINAL" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **CTMS-DB-RECOVERY-REVIEW (2026-12-13).**
 - **ARCH-31-01:** `restore_customer_acl.py` accepts only the installed
   execution (its transaction wrote the `schema_migrations` row: `xmin`

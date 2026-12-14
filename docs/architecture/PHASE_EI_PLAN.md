@@ -2441,6 +2441,104 @@ round-8 / `7b97194` installation is legacy, for example. Policy:
 | Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
 | PostgreSQL 17 | **not run: no Docker daemon** |
 
+## CTMS-DB-RECOVERY-FINAL: ARCH-31-01 concurrency and ARCH-31-03 networking (2026-12-13)
+
+Independent testing of PR #31 at `04eb43644f594ee3fb3be2980681f58e33d07fe2`
+on PostgreSQL 17.12 found two remaining defects. ARCH-31-02 (legacy
+installations) is unchanged, and so is everything else certified before.
+
+### ARCH-31-01: the ACL cannot change between capture and commit
+
+**Root cause.** `GRANT` and `REVOKE` take **no relation lock**. Every table
+lock mode on `customers`, up to ACCESS EXCLUSIVE, still lets a concurrent
+`GRANT TRUNCATE` commit (probed on PostgreSQL 16.15). They update the
+table's `pg_class` row instead. Between the evidence capture and the revoke
+loop, another session could therefore move TRUNCATE from one role to
+another. The final check compared only a **count** of revoke steps with the
+number of recorded TRUNCATE entries, so a swap kept the count, and the
+recorded rollback evidence was wrong.
+
+**Fix** (`database/customer_master_guard_hardening_migration.sql`, main DO
+block):
+1. **Freeze the ACL first (step 0).** The migration re-grants the owner a
+   privilege it already holds. This leaves the ACL unchanged but updates the
+   `pg_class` row, which the transaction then holds until it ends.
+   - A concurrent `GRANT`/`REVOKE` on `customers` waits for the migration's
+     commit (and then fails with "tuple concurrently updated").
+   - A `GRANT`/`REVOKE` already in flight makes the migration wait and then
+     fail, with nothing changed and no evidence.
+   - This works for a non-superuser owner too: an owner can always grant.
+     Locking the catalog row directly (`FOR UPDATE` on `pg_class`) is
+     superuser-only.
+   - If the owner holds no privilege on its own table, the migration
+     refuses with `42501` ("unsupported ACL configuration").
+2. **Exact tuples, not counts.** Grants are compared as sets of
+   (grantor, grantee, privilege, grantable), using mutual containment plus
+   equal cardinality, which is independent of collation. The migration
+   raises unless all of these hold:
+   - the ACL is the same before and after the freeze (otherwise
+     `40001`, "retry");
+   - the recorded entries are exactly the frozen ACL;
+   - the grants the loop revoked are exactly the recorded TRUNCATE grants;
+   - the ACL at the end is exactly the recorded non-TRUNCATE grants.
+
+   Any mismatch rolls back the whole transaction, evidence included.
+
+The schema is unchanged (no new table or column); only the DO block
+changed. The file still contains no `%`.
+
+### ARCH-31-03: the Docker wrapper rejected its own container
+
+**Root cause.** A connection through Docker's published loopback port
+reaches PostgreSQL over the bridge network, so `inet_server_addr()`
+reports the container's bridge address (for example `172.17.0.2`). The
+server-address check accepted only `127.0.0.1` or `::1`.
+
+**Fix.**
+- `scripts/certify_expanded_suite.sh` reads the container's own address
+  out of band with `docker inspect`. It requires exactly one IPv4 network
+  and exports it as `CERT_EXPECTED_SERVER_ADDRESS`.
+- `scripts/certify_partitioned.py` accepts a loopback server address or
+  **exactly** that declared address. The declared value must be a single
+  private, non-loopback, non-wildcard, non-multicast IP; otherwise the run
+  fails before connecting.
+- Every other identity and safety check is unchanged:
+  - the system identifier, read out of band, must match;
+  - the admin URL host must be loopback;
+  - the role must be a superuser;
+  - the cluster must be fresh;
+  - the major version must match;
+  - partition cleanup and its verification still run;
+  - zero-test partitions still fail.
+- The variable is stripped from partition environments.
+
+**Reproduced locally.** PostgreSQL 16 listened only on a private address
+(`192.0.2.2`), behind a loopback port forwarder, the way Docker publishes
+ports (a local harness kept outside the repository):
+- without the declaration, the run is rejected, which is the reported
+  defect;
+- with a wrong declaration, the run is rejected;
+- with the container's address, the full suite passes.
+
+### Regressions
+
+| Area | Tests |
+|---|---|
+| ARCH-31-01 | `test_concurrent_grant_swap_after_capture_waits_for_commit`: the migration is paused after capture; a TRUNCATE swap (x to y) now waits (55P03 under `lock_timeout`), and the evidence equals the pre-migration tuples exactly. **It fails on `04eb436`: the swap commits.** `test_concurrent_grant_swap_in_flight_at_capture_never_yields_wrong_evidence`: when a swap is in flight, the migration either fails atomically (and a retry records the committed ACL) or records exactly the committed ACL; it never records the pre-swap tuples. |
+| ARCH-31-03 | `tests/test_certify_partitioned.py` (37, no database): the declared bridge address is accepted; an undeclared or another container's address is rejected; with a declared address, every other rejection still applies; invalid declarations (public, wildcard, loopback, multicast, CIDR, garbage) are refused before any connection; a non-loopback admin URL is refused; `main` passes the variable; partitions never inherit it |
+
+| Check | Result |
+|---|---|
+| Migration-specific tests (ACL, runner, guard contract, round-7 enforcement) | **43 passed, 1 skipped** |
+| Partitioned expanded suite **through the bridge emulation** (identity verified, cleanup verified) | **50 of 50 partitions passed** (2,423 tests executed) |
+| Combined disposable certification | **557 passed, 1 skipped** |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication and authorization test modules (`tests/*auth*.py`) | **145 passed** |
+| Full backend | **1,826 passed**, 598 skipped |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 (`certify_expanded_suite.sh`) | **not run: no Docker daemon** (exit 1 at `docker create`) |
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 **Resolved on master by PR #30 (`99e965b`) and now merged into PR #29.** See
