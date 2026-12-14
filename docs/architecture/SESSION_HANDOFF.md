@@ -135,6 +135,22 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**ARCH-31-04 role identity (2026-12-14).**
+- **Finding:** a rollback granted TRUNCATE to a role that had taken a
+  renamed grantee's name. Reproduced at `7ebe9e0`: exit 0, with the
+  replacement role (OID 22801) in the ACL.
+- **Evidence:** it now records database, table, owner, grantor and
+  grantee OIDs (PUBLIC = 0).
+- **Restore:** `restore_customer_acl.py` validates every identity before
+  plan and apply. It refuses renamed, deleted or replaced roles, a replaced
+  table or owner, another database, and evidence without identity (exit 1,
+  no writes). It verifies the restored ACL by OID.
+- **No override:** recovery in those cases is manual.
+- **Schema change:** five nullable columns on the two evidence tables.
+  Owner approval is pending.
+
+Details: "ARCH-31-04" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **CTMS-DB-RECOVERY-FINAL (2026-12-13).**
 - **ARCH-31-01:** GRANT/REVOKE take no table lock. The hardening
   migration now freezes the customers ACL row first, with an owner

@@ -2539,6 +2539,156 @@ ports (a local harness kept outside the repository):
 | Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
 | PostgreSQL 17 (`certify_expanded_suite.sh`) | **not run: no Docker daemon** (exit 1 at `docker create`) |
 
+## ARCH-31-04: rollback restores only the original principals (2026-12-14)
+
+Finding from independent PostgreSQL 17 certification of PR #31 at
+`7ebe9e073bd5fbd3c169cfbc34f9f6c726ee2f83`: an original grantee was
+renamed and its former name given to another role. The rollback then
+granted TRUNCATE to the replacement role and returned success.
+
+### Reproduced first, at `7ebe9e0` (PostgreSQL 16.15)
+
+- The migration was installed through the runner, with PUBLIC, a direct
+  grant and the delegated chain owner → x → y.
+- y (OID 22798) was renamed, and a new role (OID 22801) took the name y.
+- `restore_customer_acl.py --apply` **exited 0**. The customers ACL gained
+  `(grantor x OID 22797, grantee 22801, TRUNCATE)`: the replacement role.
+- Its verification passed because it compared names.
+- All seven new regressions failed on that revision.
+
+### Cause
+
+The evidence recorded role **names** only. The restore tool granted by
+name, acted "as" grantors by name, and verified the result by name. A name
+is not a stable identity: `ALTER ROLE ... RENAME` keeps the OID, and a new
+role can take the freed name.
+
+### Fix
+
+**Evidence** (`database/customer_master_guard_hardening_migration.sql`;
+schema change, disclosed below):
+- The executions row also records `database_oid`, `table_oid` and
+  `table_owner_oid`.
+- Every entry also records `grantor_oid` and `grantee_oid` (0 for PUBLIC),
+  next to the names at capture.
+- The migration's own exact-tuple checks (freeze, evidence, revoked set,
+  final ACL; ARCH-31-01) now compare OIDs, not names.
+
+**Restore** (`scripts/restore_customer_acl.py`) runs the same identity
+validation **before plan and before apply**, in its own transaction.
+Every recorded identity must still be what it was at capture:
+- the database OID matches, so evidence carried into another database is
+  refused;
+- `customers` has the recorded OID, and its owner has the recorded OID;
+- every grantor, grantee and the table owner still exists **with the same
+  OID under the recorded name**. Any of these is refused:
+  - renamed (same OID, other name);
+  - deleted (OID gone);
+  - replaced (another OID now holds the name; the message names both);
+- PUBLIC must be recorded consistently: the name `PUBLIC` if and only if
+  OID 0. PUBLIC grants are restored as PUBLIC.
+
+A refusal exits **1** with **zero writes**, in plan mode as well as apply
+mode. No grant is ever made to a role that merely carries a recorded name.
+
+**Apply:**
+- It plans by OID: the grant-option holders, and parents before dependants
+  in delegated chains.
+- It grants as each validated grantor.
+- It verifies the resulting ACL **by OID** against the evidence and
+  re-validates the identities before commit. Any mismatch rolls everything
+  back, so even a rename racing the restore cannot leave a grant on
+  another role.
+
+**Older evidence:**
+- Evidence without identity (installed by PR #31 up to `7ebe9e0`) is
+  refused: "no role identity".
+- The file adds the identity columns to existing evidence tables
+  (`add column if not exists`), so a reinstall works on them. Old rows keep
+  nulls and are never used.
+
+**Status:** `--status` also reports an identity failure (exit 1).
+
+**Unchanged:**
+- ARCH-31-02 legacy detection: an installation without evidence still
+  exits 2, and nothing is synthesized.
+- The installed-execution binding (ARCH-31-01).
+- The ACL freeze and exact checks.
+- Append-only, owner-only evidence.
+- Every certification safeguard (ARCH-31-03).
+
+### No override: recovery when identities changed
+
+There is no automated override. If the tool refuses because of identity,
+an operator restores manually:
+- read the installed execution's evidence (names **and** OIDs) and the
+  installation's NOTICE output;
+- decide, with the owner's authorization, which current roles legitimately
+  stand for the recorded ones;
+- grant as those grantors, in one transaction;
+- remove the `schema_migrations` row.
+
+Renaming a role back to its recorded name (same OID) makes the automated
+restore usable again.
+
+### pg_dump/pg_restore and cluster changes
+
+Role and table OIDs are local to a cluster:
+- `pg_dumpall` and `pg_restore` recreate roles and tables with new OIDs;
+- a restored database also has a new database OID.
+
+Evidence carried by such a copy is therefore refused, by database, table
+or role identity. That is intended: the copy's principals are not proven
+to be the original ones. Evidence is valid only in the database and
+cluster where it was captured, so use the manual procedure above.
+In-place operation keeps the evidence usable:
+- minor-version updates and restarts change no OID;
+- `pg_upgrade` is designed to carry role and table OIDs over, and database
+  OIDs too from PostgreSQL 15 on. **Not verified here:** after an upgrade,
+  run `restore_customer_acl.py --status` before relying on the evidence.
+
+The residual risk is a role dropped and recreated under the same name
+receiving the very same OID. That needs the 32-bit OID counter to wrap
+back to exactly that value, and is not defended further.
+
+### Migration disclosure (schema change)
+
+| Item | Detail |
+|---|---|
+| Purpose | Stable principal identity in the rollback evidence (ARCH-31-04) |
+| SQL | `customer_acl_rollback_executions`: `database_oid oid`, `table_oid oid`, `table_owner_oid oid`. `customer_acl_rollback_entries`: `grantor_oid oid`, `grantee_oid oid`. Created with the tables; existing tables get them via `alter table ... add column if not exists`. All nullable: older rows have no identity and are refused. |
+| Database impact | Five nullable columns on two evidence tables. No business table, index or data change. The customers ACL change is as before. |
+| Existing data | Older evidence rows are kept unchanged (append-only) with nulls in the new columns. |
+| Rollback SQL | Rollback of the ACL change itself: `scripts/restore_customer_acl.py`. The columns can stay. To remove them (only together with the whole evidence feature): `alter table customer_acl_rollback_entries drop column grantor_oid, drop column grantee_oid; alter table customer_acl_rollback_executions drop column database_oid, drop column table_oid, drop column table_owner_oid;`. This runs as the table owner; the append-only triggers do not block DDL. |
+| Files | `database/customer_master_guard_hardening_migration.sql`, `scripts/restore_customer_acl.py`, `tests/integration/operations_inbox/test_customer_master_acl_migration.py`, this document, `SESSION_HANDOFF.md` |
+| Test plan | Below. **Owner approval still required before any installation.** |
+
+### Regressions (`test_customer_master_acl_migration.py`)
+
+| Case | Expectation |
+|---|---|
+| Grantee renamed | plan and apply refused ("renamed"); ACL by OID, trigger mode and `schema_migrations` unchanged |
+| Name reused by another role (the finding) | refused; the replacement role has no ACL entry and no TRUNCATE |
+| Grantor renamed, then replaced | both refused; the replacement grantor is never acted as |
+| Role deleted | refused ("no longer exists") |
+| Table owner replaced | refused |
+| Unchanged roles: delegated chain, direct grant, PUBLIC | evidence holds the right OIDs (PUBLIC = 0); plan and apply succeed; ACL equal by OID and by name; reinstall works |
+| Evidence without identity columns | refused ("role identity") |
+| Real `7ebe9e0` installation | refused, no writes; after a manual rollback the current file reinstalls on the old tables (old row kept, nulls) and restores by identity |
+| Legacy installation (ARCH-31-02) | unchanged: exit 2, nothing synthesized |
+
+| Check | Result |
+|---|---|
+| Migration-specific tests (ACL, runner, guard contract, round-7 enforcement) | **51 passed, 1 skipped** |
+| Partitioned expanded suite through the bridge emulation (identity and cleanup verified) | **50 of 50 partitions passed** (2,431 tests executed) |
+| Combined disposable certification | **561 passed, 1 skipped** |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Auth/authorization modules plus `test_certify_partitioned.py` | **182 passed** |
+| Full backend | **1,826 passed** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 (`certify_expanded_suite.sh`) | **not run: no Docker daemon** (exit 1) |
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 **Resolved on master by PR #30 (`99e965b`) and now merged into PR #29.** See
