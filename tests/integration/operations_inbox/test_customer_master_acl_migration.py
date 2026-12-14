@@ -538,3 +538,134 @@ def test_runtime_role_truncate_privilege_is_guard_drift(db):
             assert conn.execute(text("select has_table_privilege('customers', 'INSERT')")).scalar_one()
     finally:
         runtime.dispose()
+
+
+# --- ARCH-31-01 (final): the ACL cannot change between capture and commit --------
+
+def _admin_connection():
+    url = make_url(require_scratch_database_url())
+    return psycopg2.connect(host=url.host, port=url.port, dbname=url.database,
+                            user=url.username, password=url.password)
+
+
+def _run_in_background(function):
+    import threading
+
+    outcome = {}
+
+    def target():
+        try:
+            outcome["result"] = function()
+        except Exception as error:  # noqa: BLE001 - inspected by the test
+            outcome["error"] = error
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+def _wait_for_blocked_migration(monitor, timeout=30.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with monitor.cursor() as cursor:
+            cursor.execute("""
+                select count(*) from pg_stat_activity
+                where datname = current_database() and pid <> pg_backend_pid()
+                  and wait_event_type = 'Lock'
+            """)
+            if cursor.fetchone()[0]:
+                return
+        time.sleep(0.05)
+    raise AssertionError("the migration never blocked")
+
+
+def _entries(engine, execution):
+    return {(e["grantor"], e["grantee"], e["privilege"], e["is_grantable"])
+            for e in _evidence(engine, execution)[1]}
+
+
+def test_concurrent_grant_swap_after_capture_waits_for_commit(db):
+    """The migration is held after it captured the ACL (its ALTER TABLE
+    waits on a table lock); a concurrent swap (TRUNCATE moved from x to y)
+    then cannot commit before the migration does. The evidence is exactly
+    the ACL the migration revoked from: y never holds TRUNCATE unrecorded."""
+    x, y = db.role(), db.role()
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"grant truncate on customers to {x}")
+    original = set(_acl(db))
+    with db.connect() as conn:
+        executions_before = set(conn.execute(text(
+            "select execution_id from customer_acl_rollback_executions")).scalars())
+
+    holder, monitor, swapper = _admin_connection(), _admin_connection(), _admin_connection()
+    monitor.autocommit = True
+    try:
+        with holder.cursor() as cursor:                    # pauses the migration at step 2
+            cursor.execute("lock table customers in row exclusive mode")
+        thread, outcome = _run_in_background(lambda: _apply(db))
+        _wait_for_blocked_migration(monitor)
+        with pytest.raises(psycopg2.Error) as blocked, swapper.cursor() as cursor:
+            cursor.execute("set lock_timeout = '1s'")
+            cursor.execute(f"revoke truncate on customers from {x}")
+            cursor.execute(f"grant truncate on customers to {y}")
+        assert blocked.value.pgcode == "55P03"             # waits for the migration's ACL row
+        swapper.rollback()
+        holder.rollback()
+        thread.join(60)
+        assert not thread.is_alive() and "error" not in outcome, outcome.get("error")
+    finally:
+        for connection in (holder, monitor, swapper):
+            connection.close()
+
+    with db.connect() as conn:
+        (execution,) = set(conn.execute(text(
+            "select execution_id from customer_acl_rollback_executions")).scalars()) - executions_before
+    assert _entries(db, execution) == original              # exact tuples, not a count
+    assert set(_acl(db)) == {e for e in original if e[2] != "TRUNCATE"}
+    assert _truncaters(db) == []
+
+
+def test_concurrent_grant_swap_in_flight_at_capture_never_yields_wrong_evidence(db):
+    """A swap already in flight when the migration starts: the migration
+    either fails with nothing changed and no evidence, or records exactly
+    the committed ACL it revoked from. Never the pre-swap tuples."""
+    x, y = db.role(), db.role()
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"grant truncate on customers to {x}")
+    with db.connect() as conn:
+        executions_before = set(conn.execute(text(
+            "select execution_id from customer_acl_rollback_executions")).scalars())
+
+    swapper, monitor = _admin_connection(), _admin_connection()
+    monitor.autocommit = True
+    try:
+        with swapper.cursor() as cursor:                   # uncommitted swap holds the ACL row
+            cursor.execute(f"revoke truncate on customers from {x}")
+            cursor.execute(f"grant truncate on customers to {y}")
+        thread, outcome = _run_in_background(lambda: _apply(db))
+        _wait_for_blocked_migration(monitor)
+        swapper.commit()
+        thread.join(60)
+        assert not thread.is_alive()
+    finally:
+        swapper.close()
+        monitor.close()
+    swapped = set(_acl(db))
+
+    with db.connect() as conn:
+        new = set(conn.execute(text(
+            "select execution_id from customer_acl_rollback_executions")).scalars()) - executions_before
+    if "error" in outcome:                                  # refused atomically
+        assert not new
+        assert any(e[1] == y and e[2] == "TRUNCATE" for e in swapped)
+        _apply(db)                                          # a retry records the committed ACL
+        with db.connect() as conn:
+            new = set(conn.execute(text(
+                "select execution_id from customer_acl_rollback_executions")).scalars()) - executions_before
+    (execution,) = new
+    entries = _entries(db, execution)
+    assert ("postgres", y, "TRUNCATE", False) in entries and not any(e[1] == x and e[2] == "TRUNCATE"
+                                                                      for e in entries)
+    assert _truncaters(db) == []

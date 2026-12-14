@@ -160,18 +160,61 @@ $$;
 do $$
 declare
     execution uuid;
-    captured integer;
     entry record;
     grantee_sql text;
     steps integer := 0;
     leftover text;
     effective text;
     migration_role text := current_user;
+    stored text;
+    before_lock text[];
+    locked text[];
+    owner_privilege text;
+    revoked text[] := '{}';
+    recorded text[];
+    remaining text[];
 begin
+    -- 0. Freeze the customers ACL until commit (ARCH-31-01). GRANT and
+    -- REVOKE take no table lock; they update the table's pg_class row.
+    -- Re-granting the owner a privilege it already holds changes nothing,
+    -- but updates that row, which this transaction then holds until it
+    -- ends: a concurrent GRANT or REVOKE on customers waits (and then
+    -- fails with "tuple concurrently updated"); one already in flight
+    -- makes this migration fail instead. Either way nobody changes the
+    -- ACL between the capture below and commit.
+    select c.relacl::text into stored from pg_class c where c.oid = 'customers'::regclass;
+    before_lock := array(select pg_get_userbyid(a.grantor) || '|'
+                     || case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end || '|'
+                     || a.privilege_type || '|' || a.is_grantable::text
+                 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
+                 where c.oid = 'customers'::regclass);
+    select a.privilege_type into owner_privilege
+    from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
+    where c.oid = 'customers'::regclass and a.grantee = c.relowner and a.grantor = c.relowner
+    order by a.privilege_type limit 1;
+    if owner_privilege is null then
+        raise exception using errcode = 'insufficient_privilege',
+            message = 'customer_master_guard_hardening: unsupported ACL configuration: the owner of customers '
+                || 'holds no privilege on it.';
+    end if;
+    execute 'grant ' || owner_privilege || ' on table customers to '
+        || quote_ident((select pg_get_userbyid(relowner) from pg_class where oid = 'customers'::regclass));
+    locked := array(select pg_get_userbyid(a.grantor) || '|'
+                     || case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end || '|'
+                     || a.privilege_type || '|' || a.is_grantable::text
+                 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
+                 where c.oid = 'customers'::regclass);
+    if not (locked @> before_lock and before_lock @> locked
+            and cardinality(locked) = cardinality(before_lock)) then
+        raise exception using errcode = 'serialization_failure',
+            message = 'customer_master_guard_hardening: the customers ACL changed concurrently; nothing was '
+                || 'changed. Retry the migration.';
+    end if;
+
     -- 1. Rollback evidence: the complete pre-migration ACL and trigger mode.
     insert into customer_acl_rollback_executions
         (migration, table_owner, stored_acl, guard_trigger_enabled, entry_count)
-    select 'customer_master_guard_hardening_migration.sql', pg_get_userbyid(c.relowner), c.relacl::text,
+    select 'customer_master_guard_hardening_migration.sql', pg_get_userbyid(c.relowner), stored,
            (select t.tgenabled::text from pg_trigger t
             where t.tgrelid = c.oid and t.tgname = 'customers_master_write_guard' and not t.tgisinternal),
            (select count(*) from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))))
@@ -190,10 +233,13 @@ begin
     from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
     where c.oid = 'customers'::regclass;
 
-    select count(*) into captured from customer_acl_rollback_entries where execution_id = execution;
-    if captured <> (select entry_count from customer_acl_rollback_executions where execution_id = execution) then
+    -- The recorded tuples must be exactly the frozen ACL (not just as many).
+    -- (Tuples are unique, so equal cardinality plus mutual containment is set equality.)
+    recorded := array(select grantor || '|' || grantee || '|' || privilege || '|' || is_grantable::text
+                      from customer_acl_rollback_entries where execution_id = execution);
+    if not (recorded @> locked and locked @> recorded and cardinality(recorded) = cardinality(locked)) then
         raise exception using errcode = 'internal_error',
-            message = 'customer_master_guard_hardening: rollback evidence is incomplete; nothing was changed.';
+            message = 'customer_master_guard_hardening: rollback evidence does not match the ACL; nothing was changed.';
     end if;
 
     -- 2. Fire the guard ALWAYS.
@@ -231,6 +277,9 @@ begin
             -- the subtransaction if it fails).
             execute 'set local role ' || quote_ident(pg_get_userbyid(entry.grantor));
             execute 'revoke truncate on table customers from ' || grantee_sql;
+            revoked := revoked || (pg_get_userbyid(entry.grantor) || '|'
+                || case when entry.grantee = 0 then 'PUBLIC' else pg_get_userbyid(entry.grantee) end
+                || '|TRUNCATE|' || entry.is_grantable::text);
             execute 'set local role ' || quote_ident(migration_role);
         exception when insufficient_privilege or invalid_grantor then
             raise exception using errcode = 'insufficient_privilege',
@@ -276,12 +325,27 @@ begin
                 || 'TRUNCATE customers: ' || effective || '.';
     end if;
 
-    -- 4. Every revoke must be covered by this execution's evidence before
-    -- the migration may commit.
-    if steps <> (select count(*) from customer_acl_rollback_entries
-                 where execution_id = execution and revoked_by_migration) then
+    -- 4. Exact tuples before commit: the grants revoked are exactly the
+    -- recorded TRUNCATE grants, and what remains is exactly the recorded
+    -- ACL without them.
+    recorded := array(select grantor || '|' || grantee || '|' || privilege || '|' || is_grantable::text
+             from customer_acl_rollback_entries
+             where execution_id = execution and revoked_by_migration);
+    if not (revoked @> recorded and recorded @> revoked and cardinality(revoked) = cardinality(recorded)) then
         raise exception using errcode = 'internal_error',
-            message = 'customer_master_guard_hardening: revoked entries are not covered by the rollback evidence.';
+            message = 'customer_master_guard_hardening: revoked grants differ from the rollback evidence.';
+    end if;
+    remaining := array(select pg_get_userbyid(a.grantor) || '|'
+                     || case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end || '|'
+                     || a.privilege_type || '|' || a.is_grantable::text
+                 from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
+                 where c.oid = 'customers'::regclass);
+    recorded := array(select grantor || '|' || grantee || '|' || privilege || '|' || is_grantable::text
+             from customer_acl_rollback_entries
+             where execution_id = execution and not revoked_by_migration);
+    if not (remaining @> recorded and recorded @> remaining and cardinality(remaining) = cardinality(recorded)) then
+        raise exception using errcode = 'internal_error',
+            message = 'customer_master_guard_hardening: the final ACL differs from the rollback evidence.';
     end if;
 end
 $$;
