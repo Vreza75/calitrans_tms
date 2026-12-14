@@ -56,10 +56,21 @@
 --   role, including under session_replication_role = replica) and only
 --   their owner holds any privilege on them.
 --
+-- Role identity (ARCH-31-04)
+--   Names alone do not identify a principal: a role can be renamed and its
+--   former name given to another role. The evidence therefore also records
+--   the database, table and table-owner OIDs, and for every entry the
+--   grantor and grantee role OIDs (0 for PUBLIC) next to their names at
+--   capture. Every tuple comparison here uses the OIDs. The restore tool
+--   accepts the evidence only while each recorded OID still exists with
+--   its recorded name, and verifies the restored ACL by OID.
+
 -- Rollback (operator workflow)
 --   python scripts/restore_customer_acl.py --database-url ...            (plan)
 --   python scripts/restore_customer_acl.py --database-url ... --apply    (restore)
---   It reads the evidence of the latest execution (or --execution <id>),
+--   It reads the evidence of the installed execution only, validates every
+--   recorded identity (refusing renamed, deleted or replaced roles, a
+--   replaced table or owner, another database: no writes),
 --   re-grants every revoked TRUNCATE entry as its original grantor, parents
 --   first, restores the trigger's firing mode, removes this migration's
 --   schema_migrations row and verifies, in the same transaction, that the
@@ -85,6 +96,9 @@ create table if not exists customer_acl_rollback_executions (
     captured_at timestamptz not null default clock_timestamp(),
     captured_by text not null default current_user,
     table_owner text not null,
+    database_oid oid,              -- ARCH-31-04 identity columns (see Role identity above)
+    table_oid oid,
+    table_owner_oid oid,
     stored_acl text,               -- pg_class.relacl exactly as stored (null: the default ACL)
     guard_trigger_enabled text,    -- pg_trigger.tgenabled before the migration (null: no trigger)
     entry_count integer not null
@@ -95,11 +109,22 @@ create table if not exists customer_acl_rollback_entries (
     position integer not null,
     grantor text not null,
     grantee text not null,         -- PUBLIC for the public pseudo-role
+    grantor_oid oid,               -- pg_authid oid of grantor (ARCH-31-04)
+    grantee_oid oid,               -- pg_authid oid of grantee; 0 for PUBLIC
     privilege text not null,
     is_grantable boolean not null,
     revoked_by_migration boolean not null,
     primary key (execution_id, position)
 );
+
+-- ARCH-31-04: evidence tables created by an earlier version of this file
+-- gain the identity columns. Their old rows keep nulls there, which
+-- scripts/restore_customer_acl.py refuses (no identity, no restoration).
+alter table customer_acl_rollback_executions add column if not exists database_oid oid;
+alter table customer_acl_rollback_executions add column if not exists table_oid oid;
+alter table customer_acl_rollback_executions add column if not exists table_owner_oid oid;
+alter table customer_acl_rollback_entries add column if not exists grantor_oid oid;
+alter table customer_acl_rollback_entries add column if not exists grantee_oid oid;
 
 create or replace function customer_acl_rollback_append_only() returns trigger
 language plpgsql as $$
@@ -183,8 +208,7 @@ begin
     -- makes this migration fail instead. Either way nobody changes the
     -- ACL between the capture below and commit.
     select c.relacl::text into stored from pg_class c where c.oid = 'customers'::regclass;
-    before_lock := array(select pg_get_userbyid(a.grantor) || '|'
-                     || case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end || '|'
+    before_lock := array(select a.grantor::oid::text || '|' || a.grantee::oid::text || '|'
                      || a.privilege_type || '|' || a.is_grantable::text
                  from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
                  where c.oid = 'customers'::regclass);
@@ -199,8 +223,7 @@ begin
     end if;
     execute 'grant ' || owner_privilege || ' on table customers to '
         || quote_ident((select pg_get_userbyid(relowner) from pg_class where oid = 'customers'::regclass));
-    locked := array(select pg_get_userbyid(a.grantor) || '|'
-                     || case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end || '|'
+    locked := array(select a.grantor::oid::text || '|' || a.grantee::oid::text || '|'
                      || a.privilege_type || '|' || a.is_grantable::text
                  from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
                  where c.oid = 'customers'::regclass);
@@ -213,8 +236,10 @@ begin
 
     -- 1. Rollback evidence: the complete pre-migration ACL and trigger mode.
     insert into customer_acl_rollback_executions
-        (migration, table_owner, stored_acl, guard_trigger_enabled, entry_count)
-    select 'customer_master_guard_hardening_migration.sql', pg_get_userbyid(c.relowner), stored,
+        (migration, table_owner, database_oid, table_oid, table_owner_oid, stored_acl,
+         guard_trigger_enabled, entry_count)
+    select 'customer_master_guard_hardening_migration.sql', pg_get_userbyid(c.relowner),
+           (select d.oid from pg_database d where d.datname = current_database()), c.oid, c.relowner, stored,
            (select t.tgenabled::text from pg_trigger t
             where t.tgrelid = c.oid and t.tgname = 'customers_master_write_guard' and not t.tgisinternal),
            (select count(*) from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))))
@@ -222,20 +247,23 @@ begin
     returning execution_id into execution;
 
     insert into customer_acl_rollback_entries
-        (execution_id, position, grantor, grantee, privilege, is_grantable, revoked_by_migration)
+        (execution_id, position, grantor, grantee, grantor_oid, grantee_oid, privilege, is_grantable,
+         revoked_by_migration)
     select execution,
            row_number() over (order by pg_get_userbyid(a.grantor),
                                        case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end,
                                        a.privilege_type),
            pg_get_userbyid(a.grantor),
            case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end,
+           a.grantor, a.grantee,
            a.privilege_type, a.is_grantable, a.privilege_type = 'TRUNCATE'
     from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
     where c.oid = 'customers'::regclass;
 
-    -- The recorded tuples must be exactly the frozen ACL (not just as many).
+    -- The recorded tuples must be exactly the frozen ACL (not just as many),
+    -- compared by role identity (OIDs; 0 is PUBLIC), not by name.
     -- (Tuples are unique, so equal cardinality plus mutual containment is set equality.)
-    recorded := array(select grantor || '|' || grantee || '|' || privilege || '|' || is_grantable::text
+    recorded := array(select grantor_oid::text || '|' || grantee_oid::text || '|' || privilege || '|' || is_grantable::text
                       from customer_acl_rollback_entries where execution_id = execution);
     if not (recorded @> locked and locked @> recorded and cardinality(recorded) = cardinality(locked)) then
         raise exception using errcode = 'internal_error',
@@ -277,8 +305,7 @@ begin
             -- the subtransaction if it fails).
             execute 'set local role ' || quote_ident(pg_get_userbyid(entry.grantor));
             execute 'revoke truncate on table customers from ' || grantee_sql;
-            revoked := revoked || (pg_get_userbyid(entry.grantor) || '|'
-                || case when entry.grantee = 0 then 'PUBLIC' else pg_get_userbyid(entry.grantee) end
+            revoked := revoked || (entry.grantor::oid::text || '|' || entry.grantee::oid::text
                 || '|TRUNCATE|' || entry.is_grantable::text);
             execute 'set local role ' || quote_ident(migration_role);
         exception when insufficient_privilege or invalid_grantor then
@@ -328,19 +355,18 @@ begin
     -- 4. Exact tuples before commit: the grants revoked are exactly the
     -- recorded TRUNCATE grants, and what remains is exactly the recorded
     -- ACL without them.
-    recorded := array(select grantor || '|' || grantee || '|' || privilege || '|' || is_grantable::text
+    recorded := array(select grantor_oid::text || '|' || grantee_oid::text || '|' || privilege || '|' || is_grantable::text
              from customer_acl_rollback_entries
              where execution_id = execution and revoked_by_migration);
     if not (revoked @> recorded and recorded @> revoked and cardinality(revoked) = cardinality(recorded)) then
         raise exception using errcode = 'internal_error',
             message = 'customer_master_guard_hardening: revoked grants differ from the rollback evidence.';
     end if;
-    remaining := array(select pg_get_userbyid(a.grantor) || '|'
-                     || case when a.grantee = 0 then 'PUBLIC' else pg_get_userbyid(a.grantee) end || '|'
+    remaining := array(select a.grantor::oid::text || '|' || a.grantee::oid::text || '|'
                      || a.privilege_type || '|' || a.is_grantable::text
                  from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
                  where c.oid = 'customers'::regclass);
-    recorded := array(select grantor || '|' || grantee || '|' || privilege || '|' || is_grantable::text
+    recorded := array(select grantor_oid::text || '|' || grantee_oid::text || '|' || privilege || '|' || is_grantable::text
              from customer_acl_rollback_entries
              where execution_id = execution and not revoked_by_migration);
     if not (remaining @> recorded and recorded @> remaining and cardinality(remaining) = cardinality(recorded)) then

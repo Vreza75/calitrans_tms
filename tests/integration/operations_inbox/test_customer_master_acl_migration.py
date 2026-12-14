@@ -63,9 +63,12 @@ def db(env):  # noqa: F811 - env migrates and resets the disposable database
         return name
 
     engine.role = role
+    engine.created = created          # renamed and replacement roles are dropped too
     yield engine
     _restore_ownership(engine)
     with engine.begin() as conn:
+        existing = set(conn.execute(text("select rolname from pg_roles")).scalars())
+        created[:] = [name for name in dict.fromkeys(created) if name in existing]
         for name in created:                                    # test teardown only: CASCADE is fine here
             conn.exec_driver_sql(f"revoke all on all tables in schema public from {name} cascade")
         for name in reversed(created):
@@ -269,8 +272,8 @@ def _evidence(engine, execution=None):
             + ("where execution_id = :e" if execution else "order by captured_at desc limit 1")),
             {"e": execution} if execution else {}).mappings().first()
         entries = conn.execute(text(
-            "select grantor, grantee, privilege, is_grantable, revoked_by_migration "
-            "from customer_acl_rollback_entries where execution_id = :e order by position"),
+            "select grantor, grantee, grantor_oid::bigint as grantor_oid, grantee_oid::bigint as grantee_oid, "
+            "privilege, is_grantable, revoked_by_migration from customer_acl_rollback_entries where execution_id = :e order by position"),
             {"e": header["execution_id"]}).mappings().all()
     return dict(header), [dict(e) for e in entries]
 
@@ -669,3 +672,192 @@ def test_concurrent_grant_swap_in_flight_at_capture_never_yields_wrong_evidence(
     assert ("postgres", y, "TRUNCATE", False) in entries and not any(e[1] == x and e[2] == "TRUNCATE"
                                                                       for e in entries)
     assert _truncaters(db) == []
+
+
+# --- ARCH-31-04: rollback restores only the original database principals ----------
+
+def _oid_acl(engine):
+    """The customers ACL by role identity (OIDs; 0 is PUBLIC)."""
+    with engine.connect() as conn:
+        return set(conn.execute(text("""
+            select a.grantor::oid::bigint, a.grantee::oid::bigint, a.privilege_type, a.is_grantable
+            from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) as a
+            where c.oid = 'customers'::regclass
+        """)).all())
+
+
+def _oid(engine, role):
+    with engine.connect() as conn:
+        return conn.execute(text("select oid::bigint from pg_roles where rolname = :r"), {"r": role}).scalar_one()
+
+
+def _rename(db, role, new_name):
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"alter role {role} rename to {new_name}")
+    db.created.append(new_name)
+
+
+def _replacement(db, name):
+    """A different role that takes over a former role's name."""
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"create role {name}")
+    db.created.append(name)
+
+
+def _installed_with_public(db, env):
+    from scripts.run_migrations import run as run_migrations
+
+    app, x, y = _pre_migration_state(db, env)
+    with db.begin() as conn:
+        conn.exec_driver_sql("grant truncate on customers to public")
+        conn.execute(text("delete from schema_migrations where filename = :f"), {"f": MIGRATION})
+    original_acl, original_oids = _acl(db), _oid_acl(db)
+    assert run_migrations(require_scratch_database_url()) == 0
+    return app, x, y, original_acl, original_oids
+
+
+def _assert_refused_without_writes(db, url, capsys, reason):
+    """Plan and apply both refuse; the database is unchanged."""
+    from scripts.restore_customer_acl import restore
+
+    acl, oids, mode = _acl(db), _oid_acl(db), _trigger_mode(db)
+    with db.connect() as conn:
+        installed = conn.execute(text("select count(*) from schema_migrations where filename = :f"),
+                                 {"f": MIGRATION}).scalar_one()
+    capsys.readouterr()
+    assert restore(url) != 0                                               # plan refused
+    assert restore(url, apply=True) != 0                                   # apply refused
+    err = capsys.readouterr().err
+    assert reason in err, err
+    assert _acl(db) == acl and _oid_acl(db) == oids and _trigger_mode(db) == mode
+    with db.connect() as conn:
+        assert conn.execute(text("select count(*) from schema_migrations where filename = :f"),
+                            {"f": MIGRATION}).scalar_one() == installed
+
+
+def test_restore_refuses_a_renamed_grantee(env, db, capsys):
+    _, _, y, _, _ = _installed_with_public(db, env)
+    _rename(db, y, f"{y}_renamed")
+    _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "renamed")
+
+
+def test_restore_never_grants_to_a_role_that_reuses_a_grantee_name(env, db, capsys):
+    """The PostgreSQL 17 finding: the original grantee was renamed and its
+    former name given to another role. Restoration must not grant TRUNCATE
+    to the replacement."""
+    _, _, y, _, _ = _installed_with_public(db, env)
+    original = _oid(db, y)
+    _rename(db, y, f"{y}_moved")
+    _replacement(db, y)
+    replacement = _oid(db, y)
+    assert replacement != original
+    _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "renamed")
+    assert not _can(db, y, "TRUNCATE")
+    assert not [e for e in _oid_acl(db) if e[1] == replacement]
+
+
+def test_restore_refuses_a_renamed_or_replaced_grantor(env, db, capsys):
+    """x granted TRUNCATE to y. x renamed, its name given to another role:
+    acting "as x" would act as the replacement."""
+    _, x, _, _, _ = _installed_with_public(db, env)
+    _rename(db, x, f"{x}_moved")
+    _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "renamed")
+    _replacement(db, x)
+    _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "renamed")
+    assert not _can(db, x, "TRUNCATE")
+
+
+def test_restore_refuses_a_deleted_role(env, db, capsys):
+    _, _, y, _, _ = _installed_with_public(db, env)
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"drop role {y}")           # y holds nothing after the migration
+    _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "no longer exists")
+
+
+def test_restore_refuses_a_replaced_table_owner(env, db, capsys):
+    owner = db.role()
+    _installed_with_public(db, env)
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"alter table customers owner to {owner}")
+    _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "owner")
+
+
+def test_unchanged_roles_restore_exactly_by_identity_including_public_and_chains(env, db, capsys):
+    """Legitimate rollback: delegated chain owner -> x -> y, a direct grant,
+    and PUBLIC come back to exactly the original principals (OIDs)."""
+    from scripts.restore_customer_acl import restore
+    from scripts.run_migrations import run as run_migrations
+
+    url = require_scratch_database_url()
+    _, x, y, original_acl, original_oids = _installed_with_public(db, env)
+    assert any(e[1] == 0 and e[2] == "TRUNCATE" for e in original_oids)   # PUBLIC
+    assert ("postgres", x, "TRUNCATE", True) in original_acl and (x, y, "TRUNCATE", False) in original_acl
+    header, entries = _evidence(db)
+    by_name = {(e["grantor"], e["grantee"]): e for e in entries if e["privilege"] == "TRUNCATE"}
+    assert by_name[(x, y)]["grantor_oid"] == _oid(db, x) and by_name[(x, y)]["grantee_oid"] == _oid(db, y)
+    assert by_name[("postgres", "PUBLIC")]["grantee_oid"] == 0
+    assert header["table_owner_oid"] == _oid(db, "postgres")
+
+    assert restore(url) == 0
+    assert restore(url, apply=True) == 0
+    assert _oid_acl(db) == original_oids and _acl(db) == original_acl
+    assert run_migrations(url) == 0                                       # reinstall still works
+
+
+def test_evidence_without_role_identity_is_refused(env, db, capsys):
+    """Evidence recorded before role identity was captured (PR #31 up to
+    7ebe9e0) cannot prove who the principals were: refused, no writes."""
+    _installed_with_public(db, env)
+    with db.begin() as conn:                     # simulate the pre-ARCH-31-04 evidence shape
+        conn.exec_driver_sql("alter table customer_acl_rollback_entries "
+                             "drop column grantor_oid, drop column grantee_oid")
+    try:
+        _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "role identity")
+    finally:
+        with db.begin() as conn:
+            conn.exec_driver_sql("drop table customer_acl_rollback_entries, customer_acl_rollback_executions")
+            conn.execute(text("delete from schema_migrations where filename = :f"), {"f": MIGRATION})
+        from scripts.run_migrations import run as run_migrations
+        assert run_migrations(require_scratch_database_url()) == 0
+
+
+PRE_IDENTITY_REVISION = "7ebe9e073bd5fbd3c169cfbc34f9f6c726ee2f83"   # PR #31 before ARCH-31-04
+
+
+def test_pre_identity_installation_is_refused_and_upgrades_in_place(env, db, capsys):
+    """An installation by the reviewed 7ebe9e0 file (evidence without role
+    identity): restore refuses with no write; after a manual rollback the
+    current file reinstalls on the same evidence tables (identity columns
+    added, old rows kept) and that installation restores by identity."""
+    import subprocess
+
+    from scripts.restore_customer_acl import restore
+    from scripts.run_migrations import run as run_migrations
+
+    old_sql = subprocess.run(["git", "show", f"{PRE_IDENTITY_REVISION}:database/{MIGRATION}"],
+                             cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True)
+    if old_sql.returncode != 0:
+        pytest.skip(f"revision {PRE_IDENTITY_REVISION[:7]} is not available in this clone")
+    url = require_scratch_database_url()
+    app, x, y = _pre_migration_state(db, env)
+    original_acl, original_oids = _acl(db), _oid_acl(db)
+    with db.begin() as conn:                        # the evidence tables as 7ebe9e0 created them
+        conn.exec_driver_sql("drop table customer_acl_rollback_entries, customer_acl_rollback_executions")
+        conn.exec_driver_sql(old_sql.stdout)        # installs like the runner: same transaction as its row
+        conn.execute(text("insert into schema_migrations (filename) values (:f)"), {"f": MIGRATION})
+    _assert_refused_without_writes(db, url, capsys, "role identity")
+
+    with db.begin() as conn:                        # operator's manual rollback (from the NOTICE output)
+        conn.exec_driver_sql(f"grant truncate on customers to postgres, {app}")
+        conn.exec_driver_sql(f"grant truncate on customers to {x} with grant option")
+        conn.exec_driver_sql("alter table customers enable trigger customers_master_write_guard")
+        conn.execute(text("delete from schema_migrations where filename = :f"), {"f": MIGRATION})
+    _as(db, x, f"grant truncate on customers to {y}")
+    assert _oid_acl(db) == original_oids
+    assert run_migrations(url) == 0                 # current file on the old tables
+    with db.connect() as conn:
+        assert conn.execute(text("select count(*) from customer_acl_rollback_executions "
+                                 "where table_oid is null")).scalar_one() == 1      # old row kept
+    assert restore(url, apply=True) == 0
+    assert _oid_acl(db) == original_oids and _acl(db) == original_acl
+    assert run_migrations(url) == 0
