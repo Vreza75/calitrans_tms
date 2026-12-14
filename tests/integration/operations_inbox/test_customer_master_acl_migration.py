@@ -861,3 +861,133 @@ def test_pre_identity_installation_is_refused_and_upgrades_in_place(env, db, cap
     assert restore(url, apply=True) == 0
     assert _oid_acl(db) == original_oids and _acl(db) == original_acl
     assert run_migrations(url) == 0
+
+
+# --- ARCH-31-04 test closure: remaining identity branches and the apply race -------
+
+def _tampered_execution(db, column, value):
+    """Superuser-only simulation of evidence that no longer matches this
+    database: the append-only trigger is lifted for one UPDATE and restored.
+    Returns a callable that puts the original value back the same way."""
+    def update(sql_value):
+        with db.begin() as conn:
+            conn.exec_driver_sql("alter table customer_acl_rollback_executions disable trigger "
+                                 "customer_acl_rollback_executions_append_only")
+            conn.execute(text(f"update customer_acl_rollback_executions set {column} = :v "
+                              "where execution_id = :e"), {"v": sql_value, "e": execution})
+            conn.exec_driver_sql("alter table customer_acl_rollback_executions enable always trigger "
+                                 "customer_acl_rollback_executions_append_only")
+
+    header, _ = _evidence(db)
+    execution, original = header["execution_id"], header[column]
+    update(value)
+    return lambda: update(original)
+
+
+def test_restore_refuses_a_deleted_grantor(env, db, capsys):
+    """x (grantor of y's TRUNCATE) is dropped after the migration."""
+    _, x, _, _, _ = _installed_with_public(db, env)
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"drop owned by {x}")
+        conn.exec_driver_sql(f"drop role {x}")
+    _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "no longer exists")
+
+
+def test_restore_refuses_evidence_from_another_database(env, db, capsys):
+    """What pg_dump/pg_restore or a cluster change looks like to the tool:
+    the recorded database OID is not this database's."""
+    _installed_with_public(db, env)
+    restore_value = _tampered_execution(db, "database_oid", 1)
+    try:
+        _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "another database")
+    finally:
+        restore_value()
+
+
+def test_restore_refuses_a_replaced_customers_table(env, db, capsys):
+    _installed_with_public(db, env)
+    restore_value = _tampered_execution(db, "table_oid", 1)
+    try:
+        _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "not the recorded table")
+    finally:
+        restore_value()
+
+
+def test_status_reports_an_identity_failure(env, db, capsys):
+    from scripts.restore_customer_acl import main
+
+    url = require_scratch_database_url()
+    _, _, y, _, _ = _installed_with_public(db, env)
+    capsys.readouterr()
+    assert main(["--database-url", url, "--status"]) == 0
+    _rename(db, y, f"{y}_renamed")
+    capsys.readouterr()
+    assert main(["--database-url", url, "--status"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("installed_with_evidence") and "identity check failed" in out and "renamed" in out
+
+
+def test_renaming_a_role_without_truncate_also_blocks_restore(env, db, capsys):
+    """Documented strictness: every principal in the evidence must keep its
+    name, including one that only holds SELECT and is not restored to."""
+    z = db.role()
+    with db.begin() as conn:
+        conn.exec_driver_sql(f"grant select on customers to {z}")
+    _installed_with_public(db, env)
+    _rename(db, z, f"{z}_renamed")
+    _assert_refused_without_writes(db, require_scratch_database_url(), capsys, "renamed")
+
+
+def _racing_restore(db, monkeypatch, y, *, recheck_identities):
+    """Run restore --apply while y is renamed and its name taken by another
+    role after validation and planning, before the grants run."""
+    import scripts.restore_customer_acl as tool
+
+    real_plan, real_validate, calls = tool.plan, tool.validate_identities, []
+
+    def racing_plan(conn, header, entries):
+        steps = real_plan(conn, header, entries)
+        _rename(db, y, f"{y}_moved")
+        _replacement(db, y)
+        return steps
+
+    def validate(conn, header, entries):
+        calls.append(1)
+        if recheck_identities or len(calls) == 1:
+            real_validate(conn, header, entries)
+
+    monkeypatch.setattr(tool, "plan", racing_plan)
+    monkeypatch.setattr(tool, "validate_identities", validate)
+    return tool.restore(require_scratch_database_url(), apply=True), calls
+
+
+def _assert_race_rolled_back(db, y, oids):
+    replacement = _oid(db, y)
+    assert not [e for e in _oid_acl(db) if e[1] == replacement]
+    assert _oid_acl(db) == oids and not _can(db, y, "TRUNCATE")
+    with db.connect() as conn:
+        assert conn.execute(text("select count(*) from schema_migrations where filename = :f"),
+                            {"f": MIGRATION}).scalar_one() == 1
+
+
+def test_rename_race_during_apply_is_rolled_back_by_the_identity_recheck(env, db, capsys, monkeypatch):
+    _, _, y, _, _ = _installed_with_public(db, env)
+    oids = _oid_acl(db)
+    capsys.readouterr()
+    code, calls = _racing_restore(db, monkeypatch, y, recheck_identities=True)
+    assert code == 1 and len(calls) == 2
+    assert "was renamed" in capsys.readouterr().err
+    _assert_race_rolled_back(db, y, oids)
+
+
+def test_rename_race_during_apply_is_rolled_back_by_oid_verification_alone(env, db, capsys, monkeypatch):
+    """Defence in depth: with the pre-commit identity re-check disabled, the
+    OID comparison of the restored ACL still catches the grant that reached
+    the replacement role, and rolls everything back."""
+    _, _, y, _, _ = _installed_with_public(db, env)
+    oids = _oid_acl(db)
+    capsys.readouterr()
+    code, calls = _racing_restore(db, monkeypatch, y, recheck_identities=False)
+    assert code == 1 and len(calls) == 2
+    assert "Restored state differs from the evidence" in capsys.readouterr().err
+    _assert_race_rolled_back(db, y, oids)
