@@ -5,7 +5,7 @@
     "sha256": "93db6f982381567b76a786d4fa48a012907953dc0158d0887a0ac8ae330b5ddc"
   },
   "code_revision": {
-    "git_sha": "8caa81fc20eac4b5ed606b1c80419a02fcb9459d",
+    "git_sha": "db3b3c00412e42f1a5d1790437f499574c02db3e",
     "worktree_dirty": false
   },
   "conditions": {
@@ -787,14 +787,16 @@
     },
     "messages_checked": 355,
     "mutations_detected": 0,
-    "read_only_rejections": 0,
-    "server_major": 16
+    "read_only_rejections": 0
   },
   "dataset": {
     "id": "inbox_synthetic_v1",
     "items": 71,
     "sha256": "e37e8d273c2a5e29318bd485bc08b2af59dea14f20e3891e031288e013d38cfa",
     "version": "1.0.0"
+  },
+  "environment": {
+    "postgresql_major": 16
   },
   "evaluation": "EI-EVAL-01B context-aware classification, matching and routing comparison",
   "items": [
@@ -9340,26 +9342,31 @@
       "database:ambiguous": {
         "database": 0,
         "database_allowed": 287,
+        "driver_allowed": 0,
         "network": 0
       },
       "database:conflicting": {
         "database": 0,
         "database_allowed": 287,
+        "driver_allowed": 0,
         "network": 0
       },
       "database:unique": {
         "database": 0,
         "database_allowed": 287,
+        "driver_allowed": 1,
         "network": 0
       },
       "database:unique_no_reference": {
         "database": 0,
         "database_allowed": 287,
+        "driver_allowed": 0,
         "network": 0
       },
       "database:unmatched": {
         "database": 0,
         "database_allowed": 287,
+        "driver_allowed": 0,
         "network": 0
       },
       "offline": {

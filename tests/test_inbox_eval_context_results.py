@@ -38,6 +38,8 @@ def test_offline_and_controlled_conditions_reproduce_the_committed_results(setup
 def test_committed_report_records_a_clean_database_run():
     committed = json.loads(RESULTS.read_text(encoding="utf-8"))
     db = committed["database"]
+    assert committed["environment"]["postgresql_major"] in (16, 17)
+    assert "server_major" not in db and "postgresql_major" not in db
     assert db["mutations_detected"] == 0 and db["read_only_rejections"] == 0
     assert db["cleanup"]["verified"] is True
     assert db["messages_checked"] == 71 * len(SCENARIOS)
