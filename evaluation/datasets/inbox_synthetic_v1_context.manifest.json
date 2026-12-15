@@ -1,0 +1,9 @@
+{
+  "context_id": "inbox_synthetic_v1_context",
+  "version": "1.0.0",
+  "data_file": "inbox_synthetic_v1_context.json",
+  "sha256": "078f1e69fcfc8e5658bfd6b6520fcaf0f75a9d48ca1bd1bca6d5b2e25d89860c",
+  "dataset_manifest": "inbox_synthetic_v1.manifest.json",
+  "provenance": "Written for EI-EVAL-01B by the implementer session from the message text of inbox_synthetic_v1: the sender's company when it is a customer, and the bookings and containers the current message refers to as existing. Invented identifiers; no customer data. Independent spot-check pending.",
+  "intended_use": "Seed version for controlled-match and database-aware evaluation of inbox_synthetic_v1."
+}
