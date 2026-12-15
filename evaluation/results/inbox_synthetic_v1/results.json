@@ -1,0 +1,3018 @@
+{
+  "code_revision": {
+    "git_sha": "321b954388b62ecdbdd4aafd14597f74a8fd189a",
+    "worktree_dirty": false
+  },
+  "conventions": [
+    "Synthetic data only: these numbers describe the pipeline on invented messages written to the labelling guide. They are not operational accuracy on real email.",
+    "Intent: the pipeline's final request type for the first record of the message, mapped to taxonomy v1 through each intent's pipeline_type. Billing maps to invoice.",
+    "Department: the pipeline's department_lane mapped through pipeline_department_map. Human Review means the message is routed to review.",
+    "Critical: the priority label the inbox computes for a row (operations_priority_label_for_row) equals Critical.",
+    "Escalation and secondary intents: the current pipeline has no such outputs, so they are predicted as absent.",
+    "Precision of a label that was never predicted is 0. Macro F1 averages labels with gold support. Unmapped predictions count as errors.",
+    "Offline: no attachments; every network and database connection is blocked, so load and customer lookups report unavailable."
+  ],
+  "dataset": {
+    "id": "inbox_synthetic_v1",
+    "items": 71,
+    "manifest": "evaluation/datasets/inbox_synthetic_v1.manifest.json",
+    "sha256": "e37e8d273c2a5e29318bd485bc08b2af59dea14f20e3891e031288e013d38cfa",
+    "version": "1.0.0"
+  },
+  "evaluation": "EI-EVAL-01A synthetic classification and routing baseline",
+  "items": [
+    {
+      "gold": {
+        "critical": false,
+        "department": "Human Review",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": true,
+        "secondary_intents": []
+      },
+      "id": "ambiguous-01",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "ambiguous",
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Human Review",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": true,
+        "secondary_intents": []
+      },
+      "id": "ambiguous-02",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "ambiguous",
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Human Review",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": true,
+        "secondary_intents": []
+      },
+      "id": "ambiguous-03",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 78,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "ambiguous",
+        "lang:en",
+        "quoted_history"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Human Review",
+        "escalate": false,
+        "intent": "invoice",
+        "language": "mixed",
+        "needs_review": true,
+        "secondary_intents": [
+          "new_booking"
+        ]
+      },
+      "id": "ambiguous-04",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 60,
+          "department_lane": "Customer Service",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "ambiguous",
+        "lang:mixed",
+        "multi_intent"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "appointment_change",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "appointment_change-en",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "appointment_change",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 88,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Appointment Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "appointment_change",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "appointment_change-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "appointment_change",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "appointment_change-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "mixed",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 78,
+          "department_lane": "Dispatch",
+          "detected_language": "Bilingual",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Booking Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": true,
+        "intent": "billing_dispute",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "billing_dispute-en",
+      "predicted": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "invoice",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 75,
+          "department_lane": "Accounting",
+          "detected_language": "English",
+          "priority_label": "Low",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Billing",
+          "work_level": "Level 2 - Business Communications",
+          "work_queue": "Billing"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": true,
+        "intent": "billing_dispute",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "billing_dispute-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "driver_issue",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Driver Issue",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": true,
+        "intent": "billing_dispute",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "billing_dispute-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 60,
+          "department_lane": "Customer Service",
+          "detected_language": "Spanish",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "booking_update-en",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "booking_update-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "booking_update-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "mixed",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 78,
+          "department_lane": "Dispatch",
+          "detected_language": "Bilingual",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Booking Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Management",
+        "escalate": false,
+        "intent": "business_correspondence",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "business_correspondence-en",
+      "predicted": {
+        "critical": false,
+        "department": "Management",
+        "escalate": false,
+        "intent": "business_correspondence",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 82,
+          "department_lane": "Management",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Business Communication",
+          "work_level": "Level 2 - Business Communications",
+          "work_queue": "Business"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Management",
+        "escalate": false,
+        "intent": "business_correspondence",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "business_correspondence-es",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Management",
+        "escalate": false,
+        "intent": "business_correspondence",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "business_correspondence-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Management",
+        "escalate": false,
+        "intent": "business_correspondence",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 82,
+          "department_lane": "Management",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Business Communication",
+          "work_level": "Level 2 - Business Communications",
+          "work_queue": "Business"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "cancellation",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "cancellation-en",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "cancellation",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "cancellation-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "cancellation",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "cancellation-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "cancellation",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 93,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Cancellation",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": true,
+        "department": "Management",
+        "escalate": true,
+        "intent": "complaint",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "complaint-en",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "critical",
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Management",
+        "escalate": true,
+        "intent": "complaint",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "complaint-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "driver_issue",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Driver Issue",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Management",
+        "escalate": true,
+        "intent": "complaint",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "complaint-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": true,
+        "department": "Dispatch",
+        "escalate": true,
+        "intent": "status_request",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "critical-01",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "driver_issue",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 88,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Driver Issue",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "critical",
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": true,
+        "department": "Dispatch",
+        "escalate": true,
+        "intent": "status_request",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "critical-02",
+      "predicted": {
+        "critical": true,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Critical",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "critical",
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "invoice",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "critical-03",
+      "predicted": {
+        "critical": true,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Critical",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "false_urgency",
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": true,
+        "department": "Dispatch",
+        "escalate": true,
+        "intent": "driver_issue",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "critical-04",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "appointment_change",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 88,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Appointment Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "critical",
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "document_request",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "document_request-en",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "document_request",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "document_request-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "document_request",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "document_request-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 78,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": true,
+        "department": "Dispatch",
+        "escalate": true,
+        "intent": "driver_issue",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "driver_issue-en",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "critical",
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": true,
+        "department": "Dispatch",
+        "escalate": true,
+        "intent": "driver_issue",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "driver_issue-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "critical",
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "driver_issue",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "driver_issue-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "driver_issue",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 88,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Driver Issue",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "general_request-en",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "general_request-es",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "general_request-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 60,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "invoice",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "invoice-en",
+      "predicted": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "invoice",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 93,
+          "department_lane": "Accounting",
+          "detected_language": "English",
+          "priority_label": "Low",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Billing",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Billing"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "invoice",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "invoice-es",
+      "predicted": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "invoice",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 93,
+          "department_lane": "Accounting",
+          "detected_language": "Spanish",
+          "priority_label": "Low",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Billing",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Billing"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "invoice",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "invoice-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "missing_information",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "missing_information-en",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 88,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Booking Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "missing_information",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "missing_information-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "missing_information",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "missing_information-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 88,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Booking Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "appointment_change",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": [
+          "document_request"
+        ]
+      },
+      "id": "multi-01",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "appointment_change",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 93,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Appointment Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en",
+        "multi_intent"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": [
+          "quote_request"
+        ]
+      },
+      "id": "multi-02",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es",
+        "multi_intent"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "cancellation",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": [
+          "invoice"
+        ]
+      },
+      "id": "multi-03",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "cancellation",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 93,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Cancellation",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en",
+        "multi_intent"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": true,
+        "intent": "status_request",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": [
+          "complaint"
+        ]
+      },
+      "id": "multi-04",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 78,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Booking Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed",
+        "multi_intent"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "multi-05",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en",
+        "multi_order"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": true,
+        "intent": "billing_dispute",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": [
+          "payment_inquiry"
+        ]
+      },
+      "id": "multi-06",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es",
+        "multi_intent"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "new_booking-en",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "new_booking-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "new_booking-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "mixed",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Bilingual",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Archive",
+        "escalate": false,
+        "intent": "no_action",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "no_action-en",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Archive",
+        "escalate": false,
+        "intent": "no_action",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "no_action-es",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Archive",
+        "escalate": false,
+        "intent": "no_action",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "no_action-mixed",
+      "predicted": {
+        "critical": true,
+        "department": "Archive",
+        "escalate": false,
+        "intent": "no_action",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 90,
+          "department_lane": "Archive / FYI",
+          "detected_language": "English",
+          "priority_label": "Critical",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "No Action / FYI",
+          "work_level": "Level 3 - No Action / Archive",
+          "work_queue": "Archive"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "payment_inquiry",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "payment_inquiry-en",
+      "predicted": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "invoice",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 75,
+          "department_lane": "Accounting",
+          "detected_language": "English",
+          "priority_label": "Low",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Billing",
+          "work_level": "Level 2 - Business Communications",
+          "work_queue": "Billing"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "payment_inquiry",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "payment_inquiry-es",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Accounting",
+        "escalate": false,
+        "intent": "payment_inquiry",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "payment_inquiry-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": true,
+        "department": "Dispatch",
+        "escalate": true,
+        "intent": "port_issue",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "port_issue-en",
+      "predicted": {
+        "critical": true,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "port_issue",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 88,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Critical",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Port Issue",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "critical",
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": true,
+        "department": "Dispatch",
+        "escalate": true,
+        "intent": "port_issue",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "port_issue-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "critical",
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "port_issue",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "port_issue-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 88,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Booking Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Sales",
+        "escalate": false,
+        "intent": "quote_request",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "quote_request-en",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "quote_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Quote Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Quotes"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Sales",
+        "escalate": false,
+        "intent": "quote_request",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "quote_request-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "quote_request",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Quote Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Quotes"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Sales",
+        "escalate": false,
+        "intent": "quote_request",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "quote_request-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "quote_request",
+        "language": "mixed",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 65,
+          "department_lane": "Dispatch",
+          "detected_language": "Bilingual",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Quote Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Quotes"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Sales",
+        "escalate": false,
+        "intent": "service_inquiry",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "service_inquiry-en",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Sales",
+        "escalate": false,
+        "intent": "service_inquiry",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "service_inquiry-es",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Sales",
+        "escalate": false,
+        "intent": "service_inquiry",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "service_inquiry-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Archive",
+        "escalate": false,
+        "intent": "spam",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "spam-en",
+      "predicted": {
+        "critical": false,
+        "department": "Archive",
+        "escalate": false,
+        "intent": "spam",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 90,
+          "department_lane": "Spam",
+          "detected_language": "English",
+          "priority_label": "Low",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Spam/Marketing",
+          "work_level": "Level 3 - No Action / Archive",
+          "work_queue": "Archive"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Archive",
+        "escalate": false,
+        "intent": "spam",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "spam-es",
+      "predicted": {
+        "critical": false,
+        "department": "Customer Service",
+        "escalate": false,
+        "intent": "general_request",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 70,
+          "department_lane": "Customer Service",
+          "detected_language": "English",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Customer Request",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Action Required"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Archive",
+        "escalate": false,
+        "intent": "spam",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "spam-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Archive",
+        "escalate": false,
+        "intent": "spam",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 90,
+          "department_lane": "Spam",
+          "detected_language": "English",
+          "priority_label": "Low",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Spam/Marketing",
+          "work_level": "Level 3 - No Action / Archive",
+          "work_queue": "Archive"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "status_request",
+        "language": "en",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "status_request-en",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "driver_issue",
+        "language": "en",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 88,
+          "department_lane": "Dispatch",
+          "detected_language": "English",
+          "priority_label": "High",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Driver Issue",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:en"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "status_request",
+        "language": "es",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "status_request-es",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "new_booking",
+        "language": "es",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 95,
+          "department_lane": "Dispatch",
+          "detected_language": "Spanish",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "New Booking",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "New Orders"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:es"
+      ]
+    },
+    {
+      "gold": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "status_request",
+        "language": "mixed",
+        "needs_review": false,
+        "secondary_intents": []
+      },
+      "id": "status_request-mixed",
+      "predicted": {
+        "critical": false,
+        "department": "Dispatch",
+        "escalate": false,
+        "intent": "booking_update",
+        "language": "mixed",
+        "needs_review": false,
+        "pipeline": {
+          "confidence_score": 78,
+          "department_lane": "Dispatch",
+          "detected_language": "Bilingual",
+          "priority_label": "Medium",
+          "processing_errors": [],
+          "records": 1,
+          "request_type": "Booking Update",
+          "work_level": "Level 1 - Operational Cases",
+          "work_queue": "Existing Loads"
+        },
+        "secondary_intents": []
+      },
+      "tags": [
+        "lang:mixed"
+      ]
+    }
+  ],
+  "pipeline": {
+    "blocked_access_attempts": {
+      "database": 108,
+      "network": 0
+    },
+    "entrypoint": "services.operations_inbox_service._prepare_operations_email_records"
+  },
+  "results": {
+    "by_language": {
+      "en": {
+        "critical_recall": 0.25,
+        "intent_accuracy": 0.5,
+        "intent_macro_f1": 0.3772,
+        "items": 26,
+        "routing_accuracy": 0.6923
+      },
+      "es": {
+        "critical_recall": 0.3333,
+        "intent_accuracy": 0.2609,
+        "intent_macro_f1": 0.1425,
+        "items": 23,
+        "routing_accuracy": 0.5217
+      },
+      "mixed": {
+        "critical_recall": 0.0,
+        "intent_accuracy": 0.4091,
+        "intent_macro_f1": 0.3776,
+        "items": 22,
+        "routing_accuracy": 0.5909
+      }
+    },
+    "critical": {
+      "positives": 8,
+      "precision": 0.5,
+      "predicted_positive": 4,
+      "recall": 0.25,
+      "true_positive": 2
+    },
+    "escalation": {
+      "implemented_in_pipeline": false,
+      "positives": 15,
+      "precision": 0.0,
+      "predicted_positive": 0,
+      "recall": 0.0,
+      "true_positive": 0
+    },
+    "existing_load_messages": {
+      "intents": [
+        "booking_update",
+        "appointment_change",
+        "cancellation",
+        "status_request",
+        "document_request",
+        "driver_issue",
+        "port_issue",
+        "missing_information"
+      ],
+      "items": 30,
+      "predicted_new_booking": 13
+    },
+    "false_archive": {
+      "archived": 0,
+      "non_archive_items": 65,
+      "rate": 0.0
+    },
+    "intent": {
+      "accuracy": 0.3944,
+      "confusion": {
+        "appointment_change": {
+          "appointment_change": 2,
+          "booking_update": 1,
+          "new_booking": 1
+        },
+        "billing_dispute": {
+          "driver_issue": 1,
+          "general_request": 2,
+          "invoice": 1
+        },
+        "booking_update": {
+          "booking_update": 1,
+          "new_booking": 2
+        },
+        "business_correspondence": {
+          "business_correspondence": 2,
+          "general_request": 1
+        },
+        "cancellation": {
+          "cancellation": 2,
+          "new_booking": 2
+        },
+        "complaint": {
+          "driver_issue": 1,
+          "general_request": 2
+        },
+        "document_request": {
+          "general_request": 1,
+          "new_booking": 2
+        },
+        "driver_issue": {
+          "appointment_change": 1,
+          "driver_issue": 1,
+          "new_booking": 2
+        },
+        "general_request": {
+          "general_request": 6
+        },
+        "invoice": {
+          "general_request": 3,
+          "invoice": 2
+        },
+        "missing_information": {
+          "booking_update": 2,
+          "new_booking": 1
+        },
+        "new_booking": {
+          "new_booking": 5
+        },
+        "no_action": {
+          "general_request": 2,
+          "no_action": 1
+        },
+        "payment_inquiry": {
+          "general_request": 2,
+          "invoice": 1
+        },
+        "port_issue": {
+          "booking_update": 1,
+          "new_booking": 1,
+          "port_issue": 1
+        },
+        "quote_request": {
+          "quote_request": 3
+        },
+        "service_inquiry": {
+          "general_request": 3
+        },
+        "spam": {
+          "general_request": 1,
+          "spam": 2
+        },
+        "status_request": {
+          "booking_update": 2,
+          "driver_issue": 2,
+          "new_booking": 2
+        }
+      },
+      "items": 71,
+      "macro_f1": 0.3449,
+      "macro_labels": [
+        "new_booking",
+        "booking_update",
+        "appointment_change",
+        "cancellation",
+        "status_request",
+        "document_request",
+        "driver_issue",
+        "port_issue",
+        "missing_information",
+        "quote_request",
+        "service_inquiry",
+        "invoice",
+        "payment_inquiry",
+        "billing_dispute",
+        "complaint",
+        "business_correspondence",
+        "general_request",
+        "no_action",
+        "spam"
+      ],
+      "per_class": {
+        "appointment_change": {
+          "f1": 0.5714,
+          "precision": 0.6667,
+          "predicted": 3,
+          "recall": 0.5,
+          "support": 4
+        },
+        "billing_dispute": {
+          "f1": 0.0,
+          "precision": 0.0,
+          "predicted": 0,
+          "recall": 0.0,
+          "support": 4
+        },
+        "booking_update": {
+          "f1": 0.2,
+          "precision": 0.1429,
+          "predicted": 7,
+          "recall": 0.3333,
+          "support": 3
+        },
+        "business_correspondence": {
+          "f1": 0.8,
+          "precision": 1.0,
+          "predicted": 2,
+          "recall": 0.6667,
+          "support": 3
+        },
+        "cancellation": {
+          "f1": 0.6667,
+          "precision": 1.0,
+          "predicted": 2,
+          "recall": 0.5,
+          "support": 4
+        },
+        "complaint": {
+          "f1": 0.0,
+          "precision": 0.0,
+          "predicted": 0,
+          "recall": 0.0,
+          "support": 3
+        },
+        "document_request": {
+          "f1": 0.0,
+          "precision": 0.0,
+          "predicted": 0,
+          "recall": 0.0,
+          "support": 3
+        },
+        "driver_issue": {
+          "f1": 0.2222,
+          "precision": 0.2,
+          "predicted": 5,
+          "recall": 0.25,
+          "support": 4
+        },
+        "general_request": {
+          "f1": 0.4138,
+          "precision": 0.2609,
+          "predicted": 23,
+          "recall": 1.0,
+          "support": 6
+        },
+        "invoice": {
+          "f1": 0.4444,
+          "precision": 0.5,
+          "predicted": 4,
+          "recall": 0.4,
+          "support": 5
+        },
+        "missing_information": {
+          "f1": 0.0,
+          "precision": 0.0,
+          "predicted": 0,
+          "recall": 0.0,
+          "support": 3
+        },
+        "new_booking": {
+          "f1": 0.4348,
+          "precision": 0.2778,
+          "predicted": 18,
+          "recall": 1.0,
+          "support": 5
+        },
+        "no_action": {
+          "f1": 0.5,
+          "precision": 1.0,
+          "predicted": 1,
+          "recall": 0.3333,
+          "support": 3
+        },
+        "payment_inquiry": {
+          "f1": 0.0,
+          "precision": 0.0,
+          "predicted": 0,
+          "recall": 0.0,
+          "support": 3
+        },
+        "port_issue": {
+          "f1": 0.5,
+          "precision": 1.0,
+          "predicted": 1,
+          "recall": 0.3333,
+          "support": 3
+        },
+        "quote_request": {
+          "f1": 1.0,
+          "precision": 1.0,
+          "predicted": 3,
+          "recall": 1.0,
+          "support": 3
+        },
+        "service_inquiry": {
+          "f1": 0.0,
+          "precision": 0.0,
+          "predicted": 0,
+          "recall": 0.0,
+          "support": 3
+        },
+        "spam": {
+          "f1": 0.8,
+          "precision": 1.0,
+          "predicted": 2,
+          "recall": 0.6667,
+          "support": 3
+        },
+        "status_request": {
+          "f1": 0.0,
+          "precision": 0.0,
+          "predicted": 0,
+          "recall": 0.0,
+          "support": 6
+        }
+      }
+    },
+    "intents_without_pipeline_type": [
+      "status_request",
+      "service_inquiry",
+      "payment_inquiry",
+      "billing_dispute",
+      "complaint"
+    ],
+    "language_detection": {
+      "accuracy": 0.7324,
+      "confusion": {
+        "en": {
+          "en": 26
+        },
+        "es": {
+          "en": 2,
+          "es": 21
+        },
+        "mixed": {
+          "en": 14,
+          "es": 3,
+          "mixed": 5
+        }
+      },
+      "items": 71,
+      "macro_f1": 0.6762,
+      "macro_labels": [
+        "en",
+        "es",
+        "mixed"
+      ],
+      "per_class": {
+        "en": {
+          "f1": 0.7647,
+          "precision": 0.619,
+          "predicted": 42,
+          "recall": 1.0,
+          "support": 26
+        },
+        "es": {
+          "f1": 0.8936,
+          "precision": 0.875,
+          "predicted": 24,
+          "recall": 0.913,
+          "support": 23
+        },
+        "mixed": {
+          "f1": 0.3704,
+          "precision": 1.0,
+          "predicted": 5,
+          "recall": 0.2273,
+          "support": 22
+        }
+      }
+    },
+    "multi_intent": {
+      "implemented_in_pipeline": false,
+      "items": 6,
+      "primary_accuracy": 0.5,
+      "secondary_intents_detected": 0,
+      "secondary_intents_labelled": 6
+    },
+    "review_routing": {
+      "positives": 4,
+      "precision": 0.0,
+      "predicted_positive": 0,
+      "recall": 0.0,
+      "true_positive": 0
+    },
+    "routing": {
+      "accuracy": 0.6056,
+      "confusion": {
+        "Accounting": {
+          "Accounting": 4,
+          "Customer Service": 6,
+          "Dispatch": 1
+        },
+        "Archive": {
+          "Archive": 3,
+          "Customer Service": 3
+        },
+        "Customer Service": {
+          "Customer Service": 3,
+          "Dispatch": 3
+        },
+        "Dispatch": {
+          "Customer Service": 1,
+          "Dispatch": 31
+        },
+        "Human Review": {
+          "Customer Service": 4
+        },
+        "Management": {
+          "Customer Service": 3,
+          "Dispatch": 1,
+          "Management": 2
+        },
+        "Sales": {
+          "Customer Service": 3,
+          "Dispatch": 3
+        }
+      },
+      "items": 71,
+      "macro_f1": 0.3972,
+      "macro_labels": [
+        "Dispatch",
+        "Customer Service",
+        "Accounting",
+        "Sales",
+        "Management",
+        "Archive",
+        "Human Review"
+      ],
+      "per_class": {
+        "Accounting": {
+          "f1": 0.5333,
+          "precision": 1.0,
+          "predicted": 4,
+          "recall": 0.3636,
+          "support": 11
+        },
+        "Archive": {
+          "f1": 0.6667,
+          "precision": 1.0,
+          "predicted": 3,
+          "recall": 0.5,
+          "support": 6
+        },
+        "Customer Service": {
+          "f1": 0.2069,
+          "precision": 0.1304,
+          "predicted": 23,
+          "recall": 0.5,
+          "support": 6
+        },
+        "Dispatch": {
+          "f1": 0.8732,
+          "precision": 0.7949,
+          "predicted": 39,
+          "recall": 0.9688,
+          "support": 32
+        },
+        "Human Review": {
+          "f1": 0.0,
+          "precision": 0.0,
+          "predicted": 0,
+          "recall": 0.0,
+          "support": 4
+        },
+        "Management": {
+          "f1": 0.5,
+          "precision": 1.0,
+          "predicted": 2,
+          "recall": 0.3333,
+          "support": 6
+        },
+        "Sales": {
+          "f1": 0.0,
+          "precision": 0.0,
+          "predicted": 0,
+          "recall": 0.0,
+          "support": 6
+        }
+      }
+    }
+  },
+  "taxonomy": {
+    "file": "evaluation/taxonomy/inbox_v1.json",
+    "sha256": "51bc921ddd2f61bbb09ea9012c871e2c9d5d4fe005338f1a350fad352c173ce8",
+    "version": "1.0.0"
+  }
+}
