@@ -1,4 +1,4 @@
-# Operations Inbox evaluation (EI-EVAL-01A)
+# Operations Inbox evaluation (EI-EVAL-01A, EI-EVAL-01B)
 
 Measures the current classification and routing pipeline against labelled messages. It changes no production rule and reaches no database, mailbox or model provider.
 
@@ -26,3 +26,40 @@ Each concern lives apart and changes on its own:
 - **Results are pinned to code.** `tests/test_inbox_eval_offline.py` re-runs the evaluation and compares it with the committed `results.json`. A change that moves any number fails until the results are regenerated and the change is reviewed in the same PR.
 - **A changed dataset is a new version.** The loader rejects a dataset whose hash differs from its manifest.
 - **Offline by construction.** Sockets, SQLAlchemy engines, `db_client.get_engine` and psycopg connections raise while the evaluation runs. Model-provider keys are hidden. Blocked attempts are counted in the report. Load and customer lookups therefore report unavailable. Missing load context explains only part of the observed errors; see [the analysis for inbox_synthetic_v1](../docs/email_intelligence/analysis/inbox_synthetic_v1.md).
+
+## Context-aware evaluation (EI-EVAL-01B)
+
+```bash
+# needs an acknowledged disposable PostgreSQL database (the certification harness's gate)
+INBOX_CERTIFICATION_DATABASE_URL=... INBOX_CERTIFICATION_DATABASE_IDENTITY=... \
+    python scripts/evaluate_inbox_context.py [--check]
+```
+
+Compares the same messages under three conditions, keeping the EI-EVAL-01A baseline unchanged:
+
+- **offline:** as EI-EVAL-01A.
+- **controlled:** the classification-stage load matcher returns the correct load.
+- **database:** the unmodified pipeline against a seeded disposable database, in five scenarios:
+    - `unique`;
+    - `ambiguous`;
+    - `conflicting`;
+    - `unmatched`;
+    - `unique_no_reference`, a sensitivity variant.
+
+| Path | Holds |
+| --- | --- |
+| `datasets/inbox_synthetic_v1_context.json` and its manifest | Seed version: synthetic customers and loads, and each message's customer and referenced loads. Pinned by SHA-256 and tied to the dataset hash. |
+| `inbox_eval/context.py`, `conditions.py`, `comparison.py` | Seeding plan, condition runners, metrics and report |
+| `results/inbox_synthetic_v1_context/` | Generated `results.json` and `results.md` |
+
+Database safety:
+
+- **Gate:** the URL must pass `require_scratch_database_url`.
+- **Schema:** the run applies the migrations.
+- **Seeding:** each message is seeded on its own.
+- **Read-only:** the database is set to read-only transactions while the pipeline runs.
+- **Fingerprints:** every public table is fingerprinted before and after each message.
+- **Cleanup:** the run removes its seed data and setting and verifies the removal. A failed check exits 1.
+- **Network:** no network access, and no other database.
+
+Without a database, `tests/test_inbox_eval_context_results.py` still re-checks the offline and controlled conditions; the full check runs in `tests/integration/operations_inbox/test_inbox_eval_database.py`.

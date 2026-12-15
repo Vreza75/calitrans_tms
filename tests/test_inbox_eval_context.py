@@ -1,0 +1,69 @@
+"""EI-EVAL-01B: seed context, scenario seeding and the database-scoped guard."""
+import json
+import socket
+
+import pytest
+
+from evaluation.inbox_eval.context import (
+    SCENARIOS,
+    expected_load_id,
+    load_context,
+    scenario_rows,
+)
+from evaluation.inbox_eval.dataset import REPO_ROOT, DatasetError, load_dataset, load_taxonomy
+from evaluation.inbox_eval.offline import OfflineAccessBlocked, database_only
+
+CONTEXT = REPO_ROOT / "evaluation/datasets/inbox_synthetic_v1_context.manifest.json"
+
+
+@pytest.fixture(scope="module")
+def setup():
+    taxonomy = load_taxonomy(REPO_ROOT / "evaluation/taxonomy/inbox_v1.json")
+    dataset = load_dataset(REPO_ROOT / "evaluation/datasets/inbox_synthetic_v1.manifest.json", taxonomy)
+    return taxonomy, dataset, load_context(CONTEXT, dataset)
+
+
+def test_context_is_pinned_and_covers_every_message(setup):
+    _, dataset, context = setup
+    assert sorted(context.data["messages"]) == [item["id"] for item in dataset.items]
+    referring = [i for i, m in context.data["messages"].items() if m["expected_load"] is not None]
+    assert len(referring) == 33
+
+
+def test_a_changed_context_file_is_rejected(tmp_path, setup):
+    _, dataset, _ = setup
+    manifest = json.loads(CONTEXT.read_text(encoding="utf-8"))
+    data = (CONTEXT.parent / manifest["data_file"]).read_text(encoding="utf-8")
+    (tmp_path / manifest["data_file"]).write_text(data.replace("HOU8847201", "HOU8847209", 1), encoding="utf-8")
+    (tmp_path / "m.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(DatasetError, match="SHA-256"):
+        load_context(tmp_path / "m.json", dataset)
+
+
+def test_scenarios_seed_the_documented_rows(setup):
+    _, _, context = setup
+    unique = scenario_rows(context, "booking_update-en", "unique")
+    assert unique == [{"id": 1001, "booking_number": "HOU8847201", "container_number": "TGHU4827361",
+                       "reference_number": "HOU8847201", "customer": "Brazos Valley Furniture"}]
+    assert [r["id"] for r in scenario_rows(context, "booking_update-en", "ambiguous")] == [1001, 1002]
+    assert scenario_rows(context, "booking_update-en", "conflicting")[0]["customer"] == "Harbor Point Distributors"
+    assert scenario_rows(context, "booking_update-en", "unmatched") == []
+    assert scenario_rows(context, "booking_update-en", "unique_no_reference")[0]["reference_number"] is None
+    assert [expected_load_id(context, "booking_update-en", s) for s in SCENARIOS] == [1001, None, None, None, 1001]
+    assert all(expected_load_id(context, "spam-en", s) is None for s in SCENARIOS)
+
+
+def test_database_guard_allows_only_the_disposable_target():
+    import db_client
+    from sqlalchemy import create_engine
+
+    allowed = "postgresql://u:p@127.0.0.1:55432/calitrans_disposable_x"
+    attempts = {}
+    with database_only(attempts, allowed):
+        with pytest.raises(OfflineAccessBlocked):
+            db_client.get_engine("postgresql://u:p@db.example.com:5432/calitrans")
+        with pytest.raises(OfflineAccessBlocked):
+            create_engine("postgresql://u:p@127.0.0.1:55432/other_database").connect()
+        with pytest.raises(OfflineAccessBlocked):
+            socket.create_connection(("example.com", 443))
+    assert attempts["database"] == 2 and attempts["network"] == 1 and attempts["database_allowed"] == 0

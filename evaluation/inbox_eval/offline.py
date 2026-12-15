@@ -66,3 +66,59 @@ def offline(attempts: dict):
         for patch in reversed(patches):
             patch.stop()
         os.environ.update(saved_env)
+
+
+def _identity(host, port, database) -> tuple:
+    return (str(host or "").lower(), str(port or 5432), str(database or "").lower())
+
+
+@contextmanager
+def database_only(attempts: dict, allowed_url: str):
+    """Like ``offline`` (EI-EVAL-01B), but database connections to exactly
+    ``allowed_url`` (an acknowledged disposable database) are permitted.
+    Every socket stays blocked, and any engine, ``db_client.get_engine`` call
+    or psycopg connection for another target is refused and counted."""
+    from sqlalchemy.engine import Engine, make_url
+
+    allowed = make_url(allowed_url)
+    allowed_id = _identity(allowed.host, allowed.port, allowed.database)
+    attempts.setdefault("network", 0)
+    attempts.setdefault("database", 0)
+    attempts.setdefault("database_allowed", 0)
+
+    def refuse(kind: str):
+        def _refuse(*_args, **_kwargs):
+            attempts[kind] += 1
+            raise OfflineAccessBlocked(f"{kind} access is blocked during this evaluation")
+        return _refuse
+
+    def gate(original, url_of):
+        def _gated(*args, **kwargs):
+            url = url_of(*args, **kwargs)
+            if url is None or _identity(url.host, url.port, url.database) != allowed_id:
+                attempts["database"] += 1
+                raise OfflineAccessBlocked("database access outside the disposable target is blocked")
+            attempts["database_allowed"] += 1
+            return original(*args, **kwargs)
+        return _gated
+
+    import db_client
+    patches = [
+        mock.patch.object(socket.socket, "connect", refuse("network")),
+        mock.patch.object(socket.socket, "connect_ex", refuse("network")),
+        mock.patch.object(socket, "create_connection", refuse("network")),
+        mock.patch.object(socket, "getaddrinfo", refuse("network")),
+        mock.patch.object(Engine, "connect", gate(Engine.connect, lambda engine, *a, **k: engine.url)),
+        mock.patch.object(Engine, "begin", gate(Engine.begin, lambda engine, *a, **k: engine.url)),
+        mock.patch.object(db_client, "get_engine", gate(
+            db_client.get_engine, lambda database_url=None, *a, **k: make_url(database_url) if database_url else None)),
+    ]
+    saved_env = {key: os.environ.pop(key) for key in _HIDDEN_ENV if key in os.environ}
+    for patch in patches:
+        patch.start()
+    try:
+        yield attempts
+    finally:
+        for patch in reversed(patches):
+            patch.stop()
+        os.environ.update(saved_env)
