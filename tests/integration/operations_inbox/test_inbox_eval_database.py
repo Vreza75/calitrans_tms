@@ -2,7 +2,10 @@
 INBOX_CERTIFICATION_DATABASE_URL points at an acknowledged scratch database
 (see harness.require_scratch_database_url). The evaluator must never touch
 that database: it creates, uses and drops its own."""
+import hashlib
 import os
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -139,6 +142,99 @@ def test_the_evaluator_database_is_fresh_empty_and_dropped(setup):
         fresh.dispose()
     assert lifecycle == {"created": True, "dropped": True, "absent_after_drop": True}
     assert _evaluator_databases(engine) == []
+
+
+def _dump_sha256(url):
+    """SHA-256 of pg_dump --create: schema, data, database comment and settings
+    (a fixed --restrict-key, since pg_dump otherwise writes a random one)."""
+    parsed = make_url(url)
+    dump = subprocess.run(
+        [shutil.which("pg_dump"), "--create", "--no-password", "--restrict-key=eieval01b", "-h", parsed.host, "-p", str(parsed.port),
+         "-U", parsed.username, parsed.database],
+        env={"PATH": os.environ.get("PATH", ""), "PGPASSWORD": parsed.password or ""},
+        check=True, capture_output=True)
+    return hashlib.sha256(dump.stdout).hexdigest()
+
+
+@pytest.mark.skipif(not shutil.which("pg_dump"), reason="pg_dump is not installed")
+@pytest.mark.parametrize("override", ["dbname={db}", "database={db}", "options=-c%20search_path%3Dpublic",
+                                      "host=127.0.0.1&dbname={db}"])
+def test_a_connection_option_override_is_refused_and_the_acknowledged_database_is_byte_identical(setup, override):
+    """Boundary review A: at 4c9f9fb, ?dbname=<acknowledged> made the run
+    migrate and evaluate inside the acknowledged database."""
+    url, taxonomy, dataset, context, engine = setup
+    overridden = url + ("&" if "?" in url else "?") + override.format(db=make_url(url).database)
+    before = _dump_sha256(url)
+    with pytest.raises(EvaluationTargetError, match="unsupported connection parameters"):
+        conditions.run_database(dataset, taxonomy, context, overridden, scenarios=("unique",))
+    assert _dump_sha256(url) == before
+    assert _evaluator_databases(engine) == []
+
+
+class _Injected(RuntimeError):
+    pass
+
+
+def _fail_on(monkeypatch, prefix):
+    """Raise on the first SQL statement starting with ``prefix``."""
+    from sqlalchemy.engine import Connection
+
+    original = Connection.execute
+
+    def execute(self, statement, *args, **kwargs):
+        if str(statement).strip().lower().startswith(prefix):
+            raise _Injected(prefix)
+        return original(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", execute)
+
+
+@pytest.mark.parametrize("prefix,created", [
+    ("select pg_postmaster_start_time", False),          # before CREATE DATABASE
+    ("select oid from pg_database", True),               # after CREATE, before the oid is recorded
+    ("comment on database", True),                       # after CREATE, before labelling (4c9f9fb orphan)
+    ("select count(*) from information_schema.tables", True),  # after labelling, during verification
+])
+def test_failures_around_creation_leave_no_evaluator_database(setup, monkeypatch, prefix, created):
+    """Boundary review C: cleanup responsibility starts when CREATE DATABASE
+    succeeds, so a failure before or after labelling leaves nothing behind."""
+    url, *_, engine = setup
+    _fail_on(monkeypatch, prefix)
+    with pytest.raises(_Injected):
+        with evaluator_database(url):
+            pytest.fail("yielded despite the injected failure")
+    monkeypatch.undo()
+    assert _evaluator_databases(engine) == []
+
+
+def test_a_failure_inside_the_run_leaves_no_evaluator_database(setup):
+    url, *_, engine = setup
+    with pytest.raises(_Injected):
+        with evaluator_database(url) as (eval_url, lifecycle):
+            raise _Injected("during evaluation")
+    assert lifecycle == {"created": True, "dropped": True, "absent_after_drop": True}
+    assert _evaluator_databases(engine) == []
+
+
+def test_cleanup_never_drops_a_database_it_did_not_create(setup, monkeypatch):
+    """A same-named database swapped in after creation (different oid, other
+    label) is left alone, and the run reports it as not dropped."""
+    url, *_, engine = setup
+    swapped = None
+    with pytest.raises(_Injected):
+        with evaluator_database(url) as (eval_url, lifecycle):
+            swapped = make_url(eval_url).database
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                conn.execute(text(f'drop database "{swapped}" with (force)'))
+                conn.execute(text(f'create database "{swapped}"'))
+                conn.execute(text(f"comment on database \"{swapped}\" is 'operator database'"))
+            raise _Injected("after the swap")
+    try:
+        assert lifecycle["dropped"] is False and lifecycle["absent_after_drop"] is False
+        assert _evaluator_databases(engine) == [swapped]
+    finally:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(text(f'drop database "{swapped}"'))
 
 
 def test_context_evaluation_reproduces_committed_results_with_verified_cleanup(setup, capsys):

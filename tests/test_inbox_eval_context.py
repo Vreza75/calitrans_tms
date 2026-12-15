@@ -257,3 +257,38 @@ def test_sqlalchemy_gate_treats_database_names_case_sensitively():
         with pytest.raises(OfflineAccessBlocked):
             create_engine(f"postgresql://u:p@127.0.0.1:55432/{CASE_VARIANT}").connect()
     assert attempts["database"] == 1
+
+
+@pytest.mark.parametrize("query", [
+    "dbname=other", "database=other", "host=10.0.0.1", "hostaddr=10.0.0.1", "port=5432",
+    "service=prod", "options=-c%20search_path%3Dother", "target_session_attrs=any",
+    "sslmode=disable&sslmode=require",
+])
+def test_sanitized_connection_refuses_routing_parameters(query):
+    """Boundary review A: a connection option must never redirect the
+    evaluator's connections; it is refused rather than merged."""
+    from evaluation.inbox_eval.fresh_database import EvaluationTargetError, sanitized_connection
+
+    with pytest.raises(EvaluationTargetError):
+        sanitized_connection(f"{ALLOWED}?{query}")
+
+
+@pytest.mark.parametrize("url", [
+    "mysql://u:p@127.0.0.1:3306/calitrans_disposable_x",
+    "postgresql://u:p@127.0.0.1/calitrans_disposable_x",
+    "postgresql://u:p@127.0.0.1:55432/",
+])
+def test_sanitized_connection_requires_an_explicit_postgresql_target(url):
+    from evaluation.inbox_eval.fresh_database import EvaluationTargetError, sanitized_connection
+
+    with pytest.raises(EvaluationTargetError):
+        sanitized_connection(url)
+
+
+def test_sanitized_connection_keeps_only_allowed_parameters_and_case():
+    from evaluation.inbox_eval.fresh_database import sanitized_connection
+
+    url = sanitized_connection("postgresql://u:p@127.0.0.1:55432/Calitrans_Disposable_X?sslmode=disable")
+    assert (url.host, url.port, url.database, dict(url.query)) == (
+        "127.0.0.1", 55432, "Calitrans_Disposable_X", {"sslmode": "disable"})
+    assert url.set(database="calitrans_ineval_disposable_ab").database == "calitrans_ineval_disposable_ab"

@@ -182,7 +182,7 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
     from sqlalchemy.engine import make_url
     from sqlalchemy.pool import NullPool
 
-    from evaluation.inbox_eval.fresh_database import evaluator_database, qa_guard_identity
+    from evaluation.inbox_eval.fresh_database import evaluator_database, qa_guard_identity, require_current_database
     from tests.integration.operations_inbox.harness import reset_scratch_schema, scratch_database
 
     audit = {"messages_checked": 0, "mutations_detected": 0, "read_only_rejections": 0}
@@ -190,8 +190,10 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
     attempts_by_scenario: dict = {}
     with evaluator_database(url) as (eval_url, lifecycle), qa_guard_identity(url, eval_url):
         database_name = make_url(eval_url).database
-        reset_scratch_schema(eval_url)
         admin = create_engine(eval_url, poolclass=NullPool, future=True)
+        with admin.connect() as conn:  # before migrations: the connection lands in the evaluator's database
+            require_current_database(conn, database_name)
+        reset_scratch_schema(eval_url)
 
         @event.listens_for(admin, "connect")
         def _read_write(dbapi_connection, _record):  # seeding only
@@ -202,6 +204,7 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
 
         try:
             with admin.begin() as conn:
+                require_current_database(conn, database_name)  # before seeding
                 for name in context.data["customers"]:
                     conn.execute(text("insert into customers (company_name) values (:n)"), {"n": name})
                 conn.execute(text(f'alter database "{database_name}" set default_transaction_read_only = on'))
