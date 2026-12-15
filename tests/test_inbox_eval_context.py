@@ -69,6 +69,23 @@ def test_database_guard_allows_only_the_disposable_target():
     assert attempts["database"] == 2 and attempts["network"] == 1 and attempts["database_allowed"] == 0
 
 
+@pytest.mark.parametrize("connect", [
+    lambda psycopg2: psycopg2.connect(host="127.0.0.1", port=1, dbname="production_db", user="u", password="p"),
+    lambda psycopg2: psycopg2.connect("host=db.example.com port=5432 dbname=calitrans user=u"),
+    lambda psycopg2: psycopg2.connect(host="127.0.0.1", port=55432, dbname="other_database", user="u"),
+])
+def test_database_guard_refuses_direct_driver_connections_elsewhere(connect):
+    """P2-01: a direct psycopg connection that bypasses SQLAlchemy and
+    db_client is refused and counted, without reaching the driver."""
+    import psycopg2
+
+    attempts = {}
+    with database_only(attempts, "postgresql://u:p@127.0.0.1:55432/calitrans_disposable_x"):
+        with pytest.raises(OfflineAccessBlocked):
+            connect(psycopg2)
+    assert attempts["database"] == 1 and attempts["driver_allowed"] == 0
+
+
 def test_result_equivalence_ignores_environment_but_not_results():
     """P2-02: the same business results compare equal whatever PostgreSQL
     version produced them; a changed prediction still fails."""
@@ -84,3 +101,12 @@ def test_result_equivalence_ignores_environment_but_not_results():
     assert comparison.comparable(report) == comparison.comparable(other)
     other["items"][0]["predictions"]["offline"]["intent"] = "spam"
     assert comparison.comparable(report) != comparison.comparable(other)
+
+
+def test_evaluator_load_keys_cover_every_seedable_load(setup):
+    from evaluation.inbox_eval.conditions import evaluator_load_keys
+
+    _, _, context = setup
+    ids, bookings = evaluator_load_keys(context)
+    assert set(ids) == {1001, 1002, 1003, 1004, 9001, 9002, 9003}
+    assert ("HOU8847201" in bookings) and ("HOU7700101" in bookings)

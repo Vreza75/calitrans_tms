@@ -137,6 +137,72 @@ def run_controlled(dataset: Dataset, taxonomy: Taxonomy, context: Context) -> tu
 
 # --- database condition --------------------------------------------------------
 
+# Tables the migrations themselves populate (append-only migration bookkeeping
+# and ACL rollback evidence). The evaluator never writes to them.
+MIGRATION_OWNED_TABLES = ("customer_acl_rollback_entries", "customer_acl_rollback_executions", "schema_migrations")
+
+
+class ForeignDataError(RuntimeError):
+    """The disposable database holds records the evaluator did not create."""
+
+    def __init__(self, foreign: dict):
+        self.foreign = foreign
+        listed = ", ".join(f"{name} ({count})" for name, count in foreign.items())
+        super().__init__(f"the database holds records the evaluator did not create: {listed}; "
+                         "nothing was written. Use a fresh disposable database.")
+
+
+def evaluator_load_keys(context: Context) -> tuple[list[int], list[str]]:
+    """(id, booking_number) of every load the evaluator can seed."""
+    rows = list(background_rows(context))
+    for item_id in context.data["messages"]:
+        for scenario in SCENARIOS:
+            rows += scenario_rows(context, item_id, scenario)
+    keys = sorted({(row["id"], row["booking_number"]) for row in rows})
+    return [k[0] for k in keys], [k[1] for k in keys]
+
+
+_EVALUATOR_LOAD = ("load_id = 'CT-' || id::text and (id, booking_number) in "
+                   "(select * from unnest(cast(:ids as bigint[]), cast(:bookings as text[])))")
+
+
+def foreign_data(conn, context: Context, database_name: str) -> dict:
+    """Records in the database that the evaluator did not create (read-only).
+    Every public table must be empty, except migration-owned tables, seed
+    customers and evaluator-signature loads; and the database must carry no
+    default_transaction_read_only setting of its own."""
+    from sqlalchemy import text
+
+    ids, bookings = evaluator_load_keys(context)
+    foreign = {}
+    for table in [row[0] for row in conn.execute(text(_FINGERPRINT_TABLES))]:
+        if table in MIGRATION_OWNED_TABLES:
+            continue
+        if table == "customers":
+            count = conn.execute(text("select count(*) from customers where not (company_name = any(:names))"),
+                                 {"names": list(context.data["customers"])}).scalar()
+        elif table == "loads":
+            count = conn.execute(text(f"select count(*) from loads where not ({_EVALUATOR_LOAD})"),
+                                 {"ids": ids, "bookings": bookings}).scalar()
+        else:
+            count = conn.execute(text(f'select count(*) from public."{table}"')).scalar()
+        if count:
+            foreign[table] = count
+    setting = conn.execute(text(
+        "select count(*) from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase "
+        "where d.datname = :db and s.setrole = 0 and array_to_string(s.setconfig, ',') like :pattern"),
+        {"db": database_name, "pattern": "%default_transaction_read_only%"}).scalar()
+    if setting:
+        foreign["database setting default_transaction_read_only"] = setting
+    return foreign
+
+
+def _delete_evaluator_rows(conn, context: Context) -> None:
+    from sqlalchemy import text
+
+    ids, bookings = evaluator_load_keys(context)
+    conn.execute(text(f"delete from loads where {_EVALUATOR_LOAD}"), {"ids": ids, "bookings": bookings})
+
 _FINGERPRINT_TABLES = """
     select table_name from information_schema.tables
     where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name
@@ -170,22 +236,24 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
                  scenarios=SCENARIOS) -> tuple[dict, dict]:
     """Run every message in every scenario against the disposable database.
 
-    ``url`` must pass the certification harness's scratch-database gate. The
-    database defaults to read-only transactions while the pipeline runs, and
-    every public table is fingerprinted before and after each message."""
+    ``url`` must pass the certification harness's scratch-database gate.
+    Before anything is written (migrations included), the database must hold
+    no record the evaluator did not create; otherwise ForeignDataError is
+    raised and nothing is written. The evaluator then writes and deletes only
+    its own rows (seed customers and evaluator-signature loads), never
+    truncates, keeps the database read-only while the pipeline runs, and
+    fingerprints every public table before and after each message."""
     from sqlalchemy import create_engine, event, text
     from sqlalchemy.engine import make_url
     from sqlalchemy.pool import NullPool
 
     from tests.integration.operations_inbox.harness import (
-        RESETTABLE_TABLES,
         require_scratch_database_url,
         reset_scratch_schema,
         scratch_database,
     )
 
     url = require_scratch_database_url(url)
-    reset_scratch_schema(url)
     database_name = make_url(url).database
     customers = list(context.data["customers"])
     admin = create_engine(url, poolclass=NullPool, future=True)
@@ -197,12 +265,25 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
         cursor.close()
         dbapi_connection.commit()  # end the implicit transaction begun read-only
 
+    # Ownership check before any write, then again after the migrations.
+    with admin.connect() as conn:
+        foreign = foreign_data(conn, context, database_name)
+    if foreign:
+        admin.dispose()
+        raise ForeignDataError(foreign)
+    reset_scratch_schema(url)
+    with admin.connect() as conn:
+        foreign = foreign_data(conn, context, database_name)
+    if foreign:
+        admin.dispose()
+        raise ForeignDataError(foreign)
+
     audit = {"messages_checked": 0, "mutations_detected": 0, "read_only_rejections": 0}
     results: dict = {}
     attempts_by_scenario: dict = {}
     try:
         with admin.begin() as conn:
-            conn.execute(text(f"truncate table {', '.join(RESETTABLE_TABLES)} restart identity cascade"))
+            _delete_evaluator_rows(conn, context)
             conn.execute(text("delete from customers where company_name = any(:names)"), {"names": customers})
             for name in customers:
                 conn.execute(text("insert into customers (company_name) values (:n)"), {"n": name})
@@ -212,7 +293,7 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
             rows, attempts = [], {}
             for item in dataset.items:
                 with admin.begin() as conn:
-                    conn.execute(text("truncate table loads restart identity cascade"))
+                    _delete_evaluator_rows(conn, context)
                     _insert_loads(conn, background_rows(context) + scenario_rows(context, item["id"], scenario))
                 with admin.connect() as conn:
                     before = _fingerprint(conn)
@@ -231,11 +312,13 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
     finally:
         with admin.begin() as conn:
             conn.execute(text(f'alter database "{database_name}" reset default_transaction_read_only'))
-            conn.execute(text(f"truncate table {', '.join(RESETTABLE_TABLES)} restart identity cascade"))
+            _delete_evaluator_rows(conn, context)
             conn.execute(text("delete from customers where company_name = any(:names)"), {"names": customers})
+        ids, bookings = evaluator_load_keys(context)
         with admin.connect() as conn:
             audit["cleanup"] = {
-                "seeded_loads_remaining": conn.execute(text("select count(*) from loads")).scalar(),
+                "seeded_loads_remaining": conn.execute(text(f"select count(*) from loads where {_EVALUATOR_LOAD}"),
+                                                       {"ids": ids, "bookings": bookings}).scalar(),
                 "seeded_customers_remaining": conn.execute(
                     text("select count(*) from customers where company_name = any(:names)"),
                     {"names": customers}).scalar(),

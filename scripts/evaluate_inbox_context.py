@@ -8,13 +8,14 @@ Usage (from the repository root, with an acknowledged disposable database):
 
 The database URL must pass the certification harness's scratch-database gate
 (tests/integration/operations_inbox/harness.py: a disposable/test marker in
-the database name and a matching acknowledged identity). The run applies the
-migrations, seeds synthetic customers and loads per message, keeps the
-database read-only while the pipeline runs, fingerprints every table before
-and after each message, and removes its seed data afterwards. No network
-access and no other database is allowed. The PostgreSQL version is recorded
-as environment metadata and excluded from the --check comparison. Execution
-time is printed only.
+the database name and a matching acknowledged identity). Before writing
+anything, the run refuses (exit 2) a database holding any record it did not
+create. It then applies the migrations, seeds synthetic customers and loads
+per message, keeps the database read-only while the pipeline runs,
+fingerprints every table before and after each message, and deletes only its
+own rows afterwards. No network access and no other database is allowed.
+The PostgreSQL version is recorded as environment metadata and excluded from
+the --check comparison. Execution time is printed only.
 """
 from __future__ import annotations
 
@@ -69,7 +70,11 @@ def main(argv=None) -> int:
     controlled_rows, controlled_attempts = conditions.run_controlled(dataset, taxonomy, context)
     timings["controlled"] = time.monotonic() - started
     started = time.monotonic()
-    database_rows, audit = conditions.run_database(dataset, taxonomy, context, url)
+    try:
+        database_rows, audit = conditions.run_database(dataset, taxonomy, context, url)
+    except conditions.ForeignDataError as exc:
+        print(f"FAIL  {exc}", file=sys.stderr)
+        return 2
     timings["database (all scenarios, incl. migrations)"] = time.monotonic() - started
     runs = {"offline": offline_rows, "controlled": controlled_rows,
             **{f"database:{name}": rows for name, rows in database_rows.items()}}
