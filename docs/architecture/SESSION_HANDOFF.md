@@ -135,6 +135,90 @@ See [WEB_INBOX_01_NULLABLE_IDS.md](WEB_INBOX_01_NULLABLE_IDS.md).
 
 ## EI-1A + EI-PREREQ-01 integration (2026-12-08)
 
+**ARCH-31-04 test closure (2026-12-14).**
+- **Tests:** the seven review probes are now permanent regressions:
+  - a deleted grantor;
+  - foreign database and table OIDs;
+  - `--status` reporting an identity failure;
+  - a renamed role without TRUNCATE;
+  - the rename race during apply, under both safeguards.
+- **Documented:** the strict renaming behavior (renaming any recorded
+  role blocks the whole rollback) and six residual limitations.
+- **Unchanged:** no product code and no schema.
+- **Still open:** PostgreSQL 17 certification and owner approval.
+
+**ARCH-31-04 role identity (2026-12-14).**
+- **Finding:** a rollback granted TRUNCATE to a role that had taken a
+  renamed grantee's name. Reproduced at `7ebe9e0`: exit 0, with the
+  replacement role (OID 22801) in the ACL.
+- **Evidence:** it now records database, table, owner, grantor and
+  grantee OIDs (PUBLIC = 0).
+- **Restore:** `restore_customer_acl.py` validates every identity before
+  plan and apply. It refuses renamed, deleted or replaced roles, a replaced
+  table or owner, another database, and evidence without identity (exit 1,
+  no writes). It verifies the restored ACL by OID.
+- **No override:** recovery in those cases is manual.
+- **Schema change:** five nullable columns on the two evidence tables.
+  Owner approval is pending.
+
+Details: "ARCH-31-04" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**CTMS-DB-RECOVERY-FINAL (2026-12-13).**
+- **ARCH-31-01:** GRANT/REVOKE take no table lock. The hardening
+  migration now freezes the customers ACL row first, with an owner
+  self-grant that changes nothing and is held to commit, so concurrent
+  ACL changes wait or make it fail atomically. It also verifies exact
+  (grantor, grantee, privilege, grantable) tuples instead of counts.
+  There is a grant-swap regression.
+- **ARCH-31-03:** the Docker wrapper declares its container's bridge
+  address (`CERT_EXPECTED_SERVER_ADDRESS`, from `docker inspect`). The
+  partitioned runner accepts loopback or exactly that private address;
+  all other identity and safety checks are unchanged.
+- **Status:** PR #31 stays draft. Owner approval of the migration is
+  pending, and PostgreSQL 17 cannot run here.
+
+Details: "CTMS-DB-RECOVERY-FINAL" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**CTMS-DB-RECOVERY-REVIEW (2026-12-13).**
+- **ARCH-31-01:** `restore_customer_acl.py` accepts only the installed
+  execution (its transaction wrote the `schema_migrations` row: `xmin`
+  plus `applied_at` = `transaction_started_at`). Anything else is refused
+  before any change.
+- **ARCH-31-02:** an installation without matching evidence is legacy:
+  `--status` and `--apply` exit 2, and nothing is synthesized.
+- **ARCH-31-03:** `certify_partitioned.py` verifies the cluster's system
+  identifier out of band (plus loopback, superuser, fresh, major) before
+  any database operation, always drops and verifies its partition
+  databases, and fails partitions that execute no test.
+
+Details: "CTMS-DB-RECOVERY-REVIEW" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
+**CTMS-DB-MIGRATION-RECOVERY (2026-12-13)**, branch
+`fix/db-migration-recovery` from master `7b97194`.
+
+- **Finding 1:** the hardening migration now records the complete
+  pre-migration customers ACL and trigger mode in append-only evidence
+  tables, in the same transaction as its `schema_migrations` row.
+  `scripts/restore_customer_acl.py` restores it exactly (plan, then
+  `--apply`, verified, otherwise rolled back).
+- **Finding 2:** the expanded PostgreSQL suite gave 8 failures and 105
+  errors in one shared session. Root causes:
+  - environment leak of QA mode into SQLite unit tests;
+  - naive `;` SQL splitting;
+  - a load-query fixture broken since August;
+  - hidden migrated-schema dependencies;
+  - one **product** defect: reclaim cutoffs were naive UTC and depended on
+    the session TimeZone. It is now fixed with timezone-aware cutoffs.
+
+  The single-session run now passes (2,374), and the new partitioned
+  runner `scripts/certify_partitioned.py` (PostgreSQL 17 wrapper:
+  `scripts/certify_expanded_suite.sh`) gives each database module its
+  own fresh database: 50 of 50 partitions.
+
+**Blocker:** PostgreSQL 17 needs Docker, which is unavailable here.
+
+Details: "CTMS-DB-MIGRATION-RECOVERY" in [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md).
+
 **Review round 8: dependency-safe TRUNCATE revocation (2026-12-12).**
 The hardening migration failed with 2BP01 on delegated TRUNCATE grants
 (reproduced on PostgreSQL 16). It now:

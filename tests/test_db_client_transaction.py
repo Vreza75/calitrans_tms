@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import text
 
 import db_client
@@ -14,6 +15,7 @@ def sqlite_transaction(monkeypatch, tmp_path):
     secret."""
     db_path = tmp_path / "transaction_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)

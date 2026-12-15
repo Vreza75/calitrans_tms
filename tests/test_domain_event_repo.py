@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import text
 
 import db_client
@@ -20,6 +21,7 @@ MIGRATION_TEST_DATABASE_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL")
 def sqlite_domain_events(monkeypatch, tmp_path):
     db_path = tmp_path / "domain_events_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
@@ -182,9 +184,9 @@ class TestPostgresDomainEventLifecycle:
 
         sql = (Path(__file__).resolve().parent.parent / "database" / "domain_events_migration.sql").read_text()
         with db_client.get_engine(MIGRATION_TEST_DATABASE_URL).begin() as conn:
-            for statement in sql.split(";"):
-                if statement.strip():
-                    conn.execute(text(statement))
+            # The whole file in one call, as scripts/run_migrations.py applies it: a
+            # naive split on ";" breaks on semicolons inside SQL comments.
+            conn.exec_driver_sql(sql)
         yield
         db_client._ENGINE_CACHE.pop(MIGRATION_TEST_DATABASE_URL, None)
 
@@ -327,3 +329,28 @@ class TestPostgresDomainEventLifecycle:
         finally:
             txn_a.commit()
             conn_a.close()
+
+    @pytest.mark.parametrize("zone, claimed_ago, expected", [
+        ("America/Chicago", "0 minutes", 0),   # west of UTC: a fresh claim must not look stale
+        ("Asia/Tokyo", "1 hour", 1),           # east of UTC: a stale claim must not look fresh
+    ])
+    def test_reclaim_cutoff_is_independent_of_the_session_timezone(self, zone, claimed_ago, expected):
+        """Regression (CTMS-DB-MIGRATION-RECOVERY): the cutoff was a naive
+        UTC timestamp, which PostgreSQL reads in the session's TimeZone."""
+        from datetime import timedelta
+
+        key = f"pg-reclaim-tz-{zone}"
+        with db_client.transaction() as conn:
+            domain_event_repo.enqueue_domain_event(
+                conn=conn, event_type="load.status_changed", aggregate_type="load", aggregate_id="7",
+                payload={"new_status": "Dispatched"}, idempotency_key=key,
+            )
+        with db_client.transaction() as conn:
+            claimed = domain_event_repo.claim_next_pending(conn)
+        assert claimed is not None
+        with db_client.transaction() as conn:
+            conn.execute(text(f"update domain_events set claimed_at = now() - interval '{claimed_ago}' where id = :id"),
+                         {"id": claimed["id"]})
+        with db_client.transaction() as conn:
+            conn.execute(text(f"set local timezone = '{zone}'"))
+            assert domain_event_repo.reclaim_stuck_processing(conn, older_than=timedelta(minutes=10)) == expected

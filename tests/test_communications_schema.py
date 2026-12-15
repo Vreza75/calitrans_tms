@@ -19,6 +19,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _migrated_database():
+    """This module checks columns that the migrations add, so it needs a
+    migrated database rather than whatever an earlier module left behind
+    (scripts/certify_partitioned.py gives each module a fresh one)."""
+    from scripts.run_migrations import run as run_migrations
+
+    assert run_migrations(MIGRATION_TEST_DATABASE_URL) == 0
+
+
 @pytest.fixture(autouse=True)
 def _use_disposable_database(monkeypatch):
     monkeypatch.setattr(

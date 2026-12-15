@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import event, text
 
 import db_client
@@ -15,6 +16,7 @@ from db_client import SchemaNotReadyError
 def sqlite_ai_usage_db(monkeypatch, tmp_path):
     db_path = tmp_path / "ai_usage_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
@@ -80,6 +82,7 @@ def test_missing_schema_fails_cleanly_without_creating_a_table(monkeypatch) -> N
     """Neither the writer nor the reader may fall back to runtime DDL when
     ai_usage_log doesn't exist yet - both must raise a clear error."""
     url = "sqlite:///:memory:"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
 

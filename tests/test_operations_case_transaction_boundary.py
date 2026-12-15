@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import event, text
 
 import db_client
@@ -17,6 +18,7 @@ def sqlite_cases_db(monkeypatch, tmp_path):
     tests/test_operations_inbox_load_creation_atomicity.py."""
     db_path = tmp_path / "cases_transaction_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
@@ -110,6 +112,7 @@ def test_update_operations_case_rolls_back_all_mandatory_writes_on_late_failure(
     note INSERT - must roll back too."""
     db_path = tmp_path / "cases_broken_schema_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
 
@@ -186,6 +189,7 @@ def sqlite_cases_db_missing_audit_tables(monkeypatch, tmp_path):
     run unmodified against a genuinely broken audit schema."""
     db_path = tmp_path / "cases_missing_audit_tables_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
 

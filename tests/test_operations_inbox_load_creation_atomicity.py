@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import event, text
 
 import db_client
@@ -19,6 +20,7 @@ def sqlite_inbox_db(monkeypatch, tmp_path):
     the production SQL (written for Postgres) calls now() directly."""
     db_path = tmp_path / "inbox_atomicity_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)

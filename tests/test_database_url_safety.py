@@ -143,7 +143,11 @@ def test_database_url_does_not_change_when_streamlit_becomes_importable(monkeypa
 # --- Requirement 7: engine caching cannot silently select another DB ---
 
 
-def test_get_engine_returns_the_same_object_for_the_same_url():
+def test_get_engine_returns_the_same_object_for_the_same_url(monkeypatch):
+    # Engine caching, not QA mode: a certification runner's exported QA
+    # identity (a different target) must not leak into this check.
+    for name in (db_client._QA_ALLOW_ENV_VAR, db_client._QA_IDENTITY_ENV_VAR):
+        monkeypatch.delenv(name, raising=False)
     engine_a = db_client.get_engine(DISPOSABLE_URL)
     engine_b = db_client.get_engine(DISPOSABLE_URL)
     assert engine_a is engine_b

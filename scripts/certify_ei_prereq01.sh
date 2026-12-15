@@ -46,5 +46,4 @@ export MIGRATION_TEST_DATABASE_URL="$INBOX_CERTIFICATION_DATABASE_URL"
   tests/test_migration_runner.py \
   tests/test_db_client_add_row_compatibility.py \
   tests/integration/operations_inbox/test_case_006_one_booking_four_containers.py \
-  tests/integration/operations_inbox/test_movement_approval.py \
-  -k "not legacy_add_row and not add_row_resolves_to_existing_row"
+  tests/integration/operations_inbox/test_movement_approval.py

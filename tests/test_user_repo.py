@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import event, text
 
 import db_client
@@ -15,6 +16,7 @@ def sqlite_users_db(monkeypatch, tmp_path):
     real SQLite proves real commit/read behavior without needing Postgres."""
     db_path = tmp_path / "users_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
@@ -102,6 +104,7 @@ def test_missing_schema_raises_schema_not_ready_not_silent_create(monkeypatch, t
     app_users_migration.sql applied must fail loudly, not self-heal."""
     db_path = tmp_path / "no_users_table.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
 

@@ -16,6 +16,7 @@ import datetime as dt
 import os
 
 import pytest
+from tests.unit_database import leave_qa_mode
 from sqlalchemy import event, text
 
 import db_client
@@ -101,6 +102,7 @@ _INSERT_PLACEHOLDERS = (
 def sqlite_loads(monkeypatch, tmp_path):
     db_path = tmp_path / "load_query_repo_test.db"
     url = f"sqlite:///{db_path}"
+    leave_qa_mode(monkeypatch)  # private SQLite file, not the QA database
 
     monkeypatch.setattr(db_client, "get_secret", lambda name, default=None: url if name == "DATABASE_URL" else default)
     db_client._ENGINE_CACHE.pop(url, None)
@@ -231,18 +233,16 @@ class TestPostgresLoadQueries:
         db_client._ENGINE_CACHE.pop(MIGRATION_TEST_DATABASE_URL, None)
         engine = db_client.get_engine(MIGRATION_TEST_DATABASE_URL)
 
-        with engine.begin() as conn:
-            conn.execute(text("drop table if exists dispatch_messages"))
-            conn.execute(text("drop table if exists status_events"))
-            conn.execute(text("drop table if exists loads"))
+        # The read model queries migrated columns (invoice_status,
+        # driver_pay_status, ...), so the database needs every migration,
+        # not schema.sql alone; and schema.sql's own foreign keys to loads
+        # make "drop table loads" impossible after the first test. Migrate
+        # (idempotent) and reset the three tables' rows instead.
+        from scripts.run_migrations import run as run_migrations
 
-        from pathlib import Path
-
-        schema_sql = (Path(__file__).resolve().parent.parent / "database" / "schema.sql").read_text()
+        assert run_migrations(MIGRATION_TEST_DATABASE_URL) == 0
         with engine.begin() as conn:
-            for statement in schema_sql.split(";"):
-                if statement.strip():
-                    conn.execute(text(statement))
+            conn.execute(text("truncate table dispatch_messages, status_events, loads restart identity cascade"))
 
         with engine.begin() as conn:
             for row in _SAMPLE_ROWS:

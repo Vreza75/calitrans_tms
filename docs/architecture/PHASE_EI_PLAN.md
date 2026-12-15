@@ -2212,6 +2212,554 @@ driver, as a superuser or as a non-superuser login role.
 - The round-7 limitations stand: concurrent replacement of the guard
   function by its owner, and superuser DDL.
 
+## CTMS-DB-MIGRATION-RECOVERY: post-merge certification findings (2026-12-13)
+
+Base: `master` @ `7b97194507e54bcdb15c710163d8ec8c72a3d5d7` (PR #29 merged).
+Branch: `fix/db-migration-recovery`. EI-1A architecture unchanged.
+
+### Finding 1 (P2): durable ACL rollback evidence
+
+**First attempt at `7b97194`.** The runner applies
+`customer_master_guard_hardening_migration.sql` and commits it. The rollback
+GRANT statements exist only as PostgreSQL NOTICEs, which
+`scripts/run_migrations.py` discards. Nothing durable records the
+pre-migration ACL. Of the 13 ACL tests, 7 fail at `7b97194` (no evidence
+tables); the rest error in fixtures that need them.
+
+**Design (in the migration itself, no runner change):**
+- Two tables, `customer_acl_rollback_executions` (one row per execution)
+  and `customer_acl_rollback_entries` (one row per ACL entry), created if
+  missing.
+- **Before changing anything**, the migration's DO block records:
+  - the complete pre-migration ACL: every grantor, grantee (`PUBLIC`
+    included), privilege and grant option, from
+    `aclexplode(coalesce(relacl, acldefault(...)))`;
+  - the raw stored `relacl` (null when it is the default ACL);
+  - the table owner and the guard trigger's prior `tgenabled`;
+  - `xact_id = pg_current_xact_id()`. This ties the evidence to the exact
+    execution: the runner writes the `schema_migrations` row in the same
+    transaction, so its `xmin` equals the evidence's transaction id.
+- **Evidence must exist before commit.** The block checks that the entry
+  count matches, and at the end that every revoked entry is covered. Both
+  run inside the migration's single transaction, so the evidence commits
+  with the change or not at all. A failed migration leaves no evidence
+  and no change (tested).
+- **Protection.**
+  - Statement-level BEFORE UPDATE/DELETE/TRUNCATE triggers (ENABLE
+    ALWAYS) make both tables append-only for every role, superusers
+    included.
+  - All grants on them are revoked. The migration fails if any
+    non-superuser login role other than the owner could still modify
+    them; predefined `pg_*` roles are checked through their members.
+- **Operator workflow:** `scripts/restore_customer_acl.py`. It shows a plan
+  by default; `--apply` restores. It reads the latest execution that
+  revoked something (or `--execution`), reports whether the linked
+  `schema_migrations` row belongs to the same transaction, then in one
+  transaction:
+  - re-grants each revoked TRUNCATE entry as its original grantor, parents
+    before dependents;
+  - restores the trigger's firing mode;
+  - deletes the migration's `schema_migrations` row;
+  - **verifies that the ACL and the trigger mode equal the evidence
+    exactly.** Otherwise it rolls back and changes nothing.
+
+  The evidence is kept.
+
+Tests (`test_customer_master_acl_migration.py`, now 14):
+- the runner installs complete evidence in the same transaction;
+- a failed installation leaves no evidence and no change;
+- the evidence is append-only for everyone, and a non-superuser
+  application role cannot insert into or update it;
+- the operator workflow: plan, then apply, gives an exact restoration of
+  the ACL and trigger mode with zero business-data changes, and the runner
+  reinstalls (new execution), restores again and reinstalls again;
+- restoration refuses when the current ACL has drifted;
+- the earlier ACL cases (direct, delegated, inherited, non-superuser owner,
+  rejected configurations).
+
+Tests that act as a non-superuser migration owner now also give it
+ownership of the evidence objects, as a real migration role has.
+
+**Impact.**
+- The migration file is changed in place. A database that already applied
+  the round-8 version has no evidence; its rollback needs that run's
+  NOTICE output.
+- Two new tables, one function and two triggers. No change to the
+  customers table or its data.
+
+### Finding 2 (certification): expanded PostgreSQL suite
+
+**Reproduction.** The whole test tree ran in **one** pytest session against
+**one** disposable PostgreSQL 16 database, with the certification
+environment (QA mode, `MIGRATION_TEST_DATABASE_URL` equal to the Inbox
+database). Host timezone: America/Chicago. Result: **8 failed, 105
+errors**. The independent report saw 3 failures and 62 errors, presumably
+under a UTC host, where the timezone defect below is invisible. Every one
+was classified:
+
+| # | Count | Cause | Class |
+|---|---|---|---|
+| A | 73 errors and failures (15 modules) | QA mode (`CALITRANS_ALLOW_QA_DATA`), exported process-wide by the certification runner, makes `db_client`'s guard refuse the unit tests' private SQLite URLs ("missing a host or database name"). The guard is correct. | Test harness: environment leak |
+| B | 26 errors (outbox, worker-job and domain-event lifecycle tests) | The tests split migration files on `;`, and those files contain semicolons inside comments, so a comment-only chunk was sent ("can't execute an empty query"). Latent since August; these PostgreSQL classes were never in a certification list. | Test defect |
+| C | 10 errors (`test_load_query_repo`) | Its PostgreSQL fixture drops `loads` and reloads `schema.sql` alone, but inserts migration-added columns (`invoice_status`) and cannot drop `loads` once `schema.sql`'s own foreign keys exist. It fails even on its own fresh database. | Test defect (since August) |
+| D | 4 failures (migration-runner verify, two SMS-gate tests, URL-safety caching) | Knock-on effects of B (a failed re-creation left `domain_events` and `outbox_events` missing) and of A's leaked QA identity. | Test harness |
+| E | 2 failures (`reclaim_uses_claimed_at_not_created_at`, outbox and worker jobs) | **Product defect.** `reclaim_stuck_processing` (outbox, worker jobs and domain events) passed `datetime.utcnow()`, a naive value that PostgreSQL reads in the session's TimeZone. Outside UTC, every in-flight claim looked stale (west of UTC: duplicate side effects) or stale claims looked fresh (east of UTC: stuck work). The same code passes under `TZ=UTC` and fails under America/Chicago. | Product |
+| F | 3 failures, seen only in per-module isolation (`test_communications_schema`, `test_db_client_column_exists`) | They assume a migrated database left behind by earlier modules. | Test harness (hidden ordering dependency) |
+
+**Fixes.** Tests were not weakened and no guard was relaxed:
+- **A:** `tests/unit_database.leave_qa_mode(monkeypatch)` is called by each
+  fixture that targets a private SQLite file (20 sites). QA mode stays on
+  for every PostgreSQL test. The URL-safety caching test clears the
+  inherited QA identity for itself. The canonical
+  `certify_ei_prereq01.sh` no longer needs its `-k` deselection of two
+  add-row tests (the same root cause); they now run.
+- **B:** the four fixtures apply the migration file in one call, as the
+  runner does.
+- **C:** the fixture runs the migrations (idempotent) and resets its three
+  tables with `truncate ... restart identity cascade`.
+- **E:** the cutoff is now `datetime.now(timezone.utc) - older_than` in all
+  three repositories. A new regression test per repository runs the
+  reclaim under `set local timezone` America/Chicago (a fresh claim is not
+  reclaimed) and Asia/Tokyo (a stale claim is). 6 of the new tests fail on
+  `7b97194` even on a UTC host.
+- **F:** a module-scoped fixture runs the migrations first.
+- **Isolation:** `scripts/certify_partitioned.py` runs every
+  database-backed module in its own pytest process against its own
+  freshly created, verified-empty database (dropped afterwards), and every
+  other module once with no database or QA variables.
+  `scripts/certify_expanded_suite.sh` starts a disposable **PostgreSQL 17**
+  container (same controls as `certify_ei_prereq01.sh`) and runs it.
+
+**Results after the fixes (disposable PostgreSQL 16):**
+
+| Check | Result |
+|---|---|
+| Single-session expanded suite (the reviewer's method) | **2,374 passed, 1 skipped, 0 failed, 0 errors** |
+| Partitioned expanded suite (`certify_partitioned.py`) | **50 of 50 partitions passed** |
+| Combined disposable certification (no deselection) | **551 passed, 1 skipped** |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,789 passed** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 (`certify_ei_prereq01.sh`, `certify_expanded_suite.sh`) | **not run: no Docker daemon** (exit 1) |
+
+**Remaining blocker:** the PostgreSQL 17 canonical certification cannot run
+in this environment. Both PostgreSQL 17 scripts need Docker.
+
+## CTMS-DB-RECOVERY-REVIEW: ARCH-31-01, -02 and -03 (2026-12-13)
+
+Review of PR #31 at `7e7449f61b5d1af5bafa8438ec860a5fc74132a6`. The
+recovery logic, timezone corrections, database guards and EI-1A safeguards
+are unchanged.
+
+### ARCH-31-01: evidence must belong to the installed execution
+
+**Before:** `restore_customer_acl.py` took the latest execution that revoked
+anything (or any `--execution`). It printed whether a `schema_migrations`
+row came from the same transaction, but **restored either way**.
+
+**Now** it accepts only the *installed* execution: the evidence row whose
+transaction wrote the migration's `schema_migrations` row, checked two
+ways:
+- its 32-bit transaction id equals that row's `xmin`;
+- a new column, `transaction_started_at` (`now()`), equals the row's
+  `applied_at`. Both are the same transaction start.
+
+Everything else is refused **before any change**, in plan and apply mode
+alike:
+- no `schema_migrations` row (not installed);
+- an `--execution` other than the installed one, for example evidence from
+  a manual re-run outside the runner;
+- more than one claimant;
+- an altered installation record (the association no longer matches;
+  reported as legacy);
+- incomplete evidence.
+
+### ARCH-31-02: legacy installations without evidence
+
+An installation is **legacy** when its `schema_migrations` row exists but
+the evidence tables are absent, or none of their executions matches it. A
+round-8 / `7b97194` installation is legacy, for example. Policy:
+- Detect it: `restore_customer_acl.py --status` reports
+  `legacy_without_evidence` and exits **2**.
+- **Never fabricate.** No ACL history is synthesized, and nothing is
+  written.
+- Refuse restoration, again with exit 2 and a message that points to the
+  installation's own NOTICE output or another authoritative ACL record for
+  a manual rollback.
+- Re-applying the migration through the runner is not automatic (the file
+  is recorded as applied). Evidence for such a database exists only if an
+  operator deliberately rolls back manually and re-installs, at which
+  point the new installation records its own evidence.
+
+### ARCH-31-03: partitioned certification safety
+
+`scripts/certify_partitioned.py`:
+- **Verifies the cluster before any database operation**
+  (`verify_cluster`):
+  - the cluster's `pg_control_system()` system identifier must equal
+    `CERT_CLUSTER_SYSTEM_IDENTIFIER`, which the wrapper reads out of band
+    from the cluster it started (`docker exec ... psql` over the
+    container's local socket; locally, `pg_controldata`);
+  - the server address of the admin connection is loopback;
+  - the role is a superuser;
+  - only the maintenance databases exist (the cluster is fresh);
+  - the major version is `CERT_EXPECTED_POSTGRES_MAJOR` (17 in
+    `certify_expanded_suite.sh`).
+
+  A rejected cluster gets no CREATE or DROP.
+- **Always cleans up.** Each partition database is recorded before it is
+  created and dropped in a `finally`. The run's own `finally` drops every
+  recorded database again and verifies that none with the run's prefix
+  remains. This covers exceptions, `KeyboardInterrupt` and SIGTERM/SIGHUP,
+  which are converted to `SystemExit` so the `finally` blocks run. A
+  leftover database fails the run.
+- **Rejects zero-test partitions.** Each pytest process writes JUnit XML.
+  A partition passes only with exit code 0 *and* at least one executed
+  (non-skipped) test. "Nothing collected" (exit 5), "everything skipped"
+  (missing database wiring) and a missing report all fail, and so does a
+  run with no partitions.
+
+### Regressions
+
+| Area | Tests |
+|---|---|
+| ARCH-31-01 | Another execution (a manual re-run) refused, then the installed one restores exactly; an altered `applied_at` refused (legacy, exit 2); a missing installation refused (exit 1); no change in every refusal |
+| ARCH-31-02 | A genuine legacy installation (the `7b97194` file applied as the runner does), with the evidence tables absent and present: status 2, plan and apply refused, ACL, trigger and business data unchanged, nothing fabricated |
+| ARCH-31-03 | `tests/test_certify_partitioned.py` (18, no database): every identity rejection; a rejected cluster gets no CREATE or DROP; outcomes for exit 5, all-skipped, failure and a missing report; cleanup after RuntimeError, KeyboardInterrupt and SystemExit(143); a leftover database fails the run; no partitions fails |
+
+| Check | Result |
+|---|---|
+| Migration-specific tests (ACL, runner, guard contract) | **29 passed, 1 skipped** |
+| Partitioned expanded suite (identity verified, cleanup verified) | **50 of 50 partitions passed** |
+| Combined disposable certification | **555 passed, 1 skipped** |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication, session and permission tests | **256 passed** |
+| Full backend | **1,807 passed** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 | **not run: no Docker daemon** |
+
+## CTMS-DB-RECOVERY-FINAL: ARCH-31-01 concurrency and ARCH-31-03 networking (2026-12-13)
+
+Independent testing of PR #31 at `04eb43644f594ee3fb3be2980681f58e33d07fe2`
+on PostgreSQL 17.12 found two remaining defects. ARCH-31-02 (legacy
+installations) is unchanged, and so is everything else certified before.
+
+### ARCH-31-01: the ACL cannot change between capture and commit
+
+**Root cause.** `GRANT` and `REVOKE` take **no relation lock**. Every table
+lock mode on `customers`, up to ACCESS EXCLUSIVE, still lets a concurrent
+`GRANT TRUNCATE` commit (probed on PostgreSQL 16.15). They update the
+table's `pg_class` row instead. Between the evidence capture and the revoke
+loop, another session could therefore move TRUNCATE from one role to
+another. The final check compared only a **count** of revoke steps with the
+number of recorded TRUNCATE entries, so a swap kept the count, and the
+recorded rollback evidence was wrong.
+
+**Fix** (`database/customer_master_guard_hardening_migration.sql`, main DO
+block):
+1. **Freeze the ACL first (step 0).** The migration re-grants the owner a
+   privilege it already holds. This leaves the ACL unchanged but updates the
+   `pg_class` row, which the transaction then holds until it ends.
+   - A concurrent `GRANT`/`REVOKE` on `customers` waits for the migration's
+     commit (and then fails with "tuple concurrently updated").
+   - A `GRANT`/`REVOKE` already in flight makes the migration wait and then
+     fail, with nothing changed and no evidence.
+   - This works for a non-superuser owner too: an owner can always grant.
+     Locking the catalog row directly (`FOR UPDATE` on `pg_class`) is
+     superuser-only.
+   - If the owner holds no privilege on its own table, the migration
+     refuses with `42501` ("unsupported ACL configuration").
+2. **Exact tuples, not counts.** Grants are compared as sets of
+   (grantor, grantee, privilege, grantable), using mutual containment plus
+   equal cardinality, which is independent of collation. The migration
+   raises unless all of these hold:
+   - the ACL is the same before and after the freeze (otherwise
+     `40001`, "retry");
+   - the recorded entries are exactly the frozen ACL;
+   - the grants the loop revoked are exactly the recorded TRUNCATE grants;
+   - the ACL at the end is exactly the recorded non-TRUNCATE grants.
+
+   Any mismatch rolls back the whole transaction, evidence included.
+
+The schema is unchanged (no new table or column); only the DO block
+changed. The file still contains no `%`.
+
+### ARCH-31-03: the Docker wrapper rejected its own container
+
+**Root cause.** A connection through Docker's published loopback port
+reaches PostgreSQL over the bridge network, so `inet_server_addr()`
+reports the container's bridge address (for example `172.17.0.2`). The
+server-address check accepted only `127.0.0.1` or `::1`.
+
+**Fix.**
+- `scripts/certify_expanded_suite.sh` reads the container's own address
+  out of band with `docker inspect`. It requires exactly one IPv4 network
+  and exports it as `CERT_EXPECTED_SERVER_ADDRESS`.
+- `scripts/certify_partitioned.py` accepts a loopback server address or
+  **exactly** that declared address. The declared value must be a single
+  private, non-loopback, non-wildcard, non-multicast IP; otherwise the run
+  fails before connecting.
+- Every other identity and safety check is unchanged:
+  - the system identifier, read out of band, must match;
+  - the admin URL host must be loopback;
+  - the role must be a superuser;
+  - the cluster must be fresh;
+  - the major version must match;
+  - partition cleanup and its verification still run;
+  - zero-test partitions still fail.
+- The variable is stripped from partition environments.
+
+**Reproduced locally.** PostgreSQL 16 listened only on a private address
+(`192.0.2.2`), behind a loopback port forwarder, the way Docker publishes
+ports (a local harness kept outside the repository):
+- without the declaration, the run is rejected, which is the reported
+  defect;
+- with a wrong declaration, the run is rejected;
+- with the container's address, the full suite passes.
+
+### Regressions
+
+| Area | Tests |
+|---|---|
+| ARCH-31-01 | `test_concurrent_grant_swap_after_capture_waits_for_commit`: the migration is paused after capture; a TRUNCATE swap (x to y) now waits (55P03 under `lock_timeout`), and the evidence equals the pre-migration tuples exactly. **It fails on `04eb436`: the swap commits.** `test_concurrent_grant_swap_in_flight_at_capture_never_yields_wrong_evidence`: when a swap is in flight, the migration either fails atomically (and a retry records the committed ACL) or records exactly the committed ACL; it never records the pre-swap tuples. |
+| ARCH-31-03 | `tests/test_certify_partitioned.py` (37, no database): the declared bridge address is accepted; an undeclared or another container's address is rejected; with a declared address, every other rejection still applies; invalid declarations (public, wildcard, loopback, multicast, CIDR, garbage) are refused before any connection; a non-loopback admin URL is refused; `main` passes the variable; partitions never inherit it |
+
+| Check | Result |
+|---|---|
+| Migration-specific tests (ACL, runner, guard contract, round-7 enforcement) | **43 passed, 1 skipped** |
+| Partitioned expanded suite **through the bridge emulation** (identity verified, cleanup verified) | **50 of 50 partitions passed** (2,423 tests executed) |
+| Combined disposable certification | **557 passed, 1 skipped** |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Authentication and authorization test modules (`tests/*auth*.py`) | **145 passed** |
+| Full backend | **1,826 passed**, 598 skipped |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 (`certify_expanded_suite.sh`) | **not run: no Docker daemon** (exit 1 at `docker create`) |
+
+## ARCH-31-04: rollback restores only the original principals (2026-12-14)
+
+Finding from independent PostgreSQL 17 certification of PR #31 at
+`7ebe9e073bd5fbd3c169cfbc34f9f6c726ee2f83`: an original grantee was
+renamed and its former name given to another role. The rollback then
+granted TRUNCATE to the replacement role and returned success.
+
+### Reproduced first, at `7ebe9e0` (PostgreSQL 16.15)
+
+- The migration was installed through the runner, with PUBLIC, a direct
+  grant and the delegated chain owner → x → y.
+- y (OID 22798) was renamed, and a new role (OID 22801) took the name y.
+- `restore_customer_acl.py --apply` **exited 0**. The customers ACL gained
+  `(grantor x OID 22797, grantee 22801, TRUNCATE)`: the replacement role.
+- Its verification passed because it compared names.
+- All seven new regressions failed on that revision.
+
+### Cause
+
+The evidence recorded role **names** only. The restore tool granted by
+name, acted "as" grantors by name, and verified the result by name. A name
+is not a stable identity: `ALTER ROLE ... RENAME` keeps the OID, and a new
+role can take the freed name.
+
+### Fix
+
+**Evidence** (`database/customer_master_guard_hardening_migration.sql`;
+schema change, disclosed below):
+- The executions row also records `database_oid`, `table_oid` and
+  `table_owner_oid`.
+- Every entry also records `grantor_oid` and `grantee_oid` (0 for PUBLIC),
+  next to the names at capture.
+- The migration's own exact-tuple checks (freeze, evidence, revoked set,
+  final ACL; ARCH-31-01) now compare OIDs, not names.
+
+**Restore** (`scripts/restore_customer_acl.py`) runs the same identity
+validation **before plan and before apply**, in its own transaction.
+Every recorded identity must still be what it was at capture:
+- the database OID matches, so evidence carried into another database is
+  refused;
+- `customers` has the recorded OID, and its owner has the recorded OID;
+- every grantor, grantee and the table owner still exists **with the same
+  OID under the recorded name**. Any of these is refused:
+  - renamed (same OID, other name);
+  - deleted (OID gone);
+  - replaced (another OID now holds the name; the message names both);
+- PUBLIC must be recorded consistently: the name `PUBLIC` if and only if
+  OID 0. PUBLIC grants are restored as PUBLIC.
+
+A refusal exits **1** with **zero writes**, in plan mode as well as apply
+mode. No grant is ever made to a role that merely carries a recorded name.
+
+**Apply:**
+- It plans by OID: the grant-option holders, and parents before dependants
+  in delegated chains.
+- It grants as each validated grantor.
+- It verifies the resulting ACL **by OID** against the evidence and
+  re-validates the identities before commit. Any mismatch rolls everything
+  back, so even a rename racing the restore cannot leave a grant on
+  another role.
+
+**Older evidence:**
+- Evidence without identity (installed by PR #31 up to `7ebe9e0`) is
+  refused: "no role identity".
+- The file adds the identity columns to existing evidence tables
+  (`add column if not exists`), so a reinstall works on them. Old rows keep
+  nulls and are never used.
+
+**Status:** `--status` also reports an identity failure (exit 1).
+
+**Unchanged:**
+- ARCH-31-02 legacy detection: an installation without evidence still
+  exits 2, and nothing is synthesized.
+- The installed-execution binding (ARCH-31-01).
+- The ACL freeze and exact checks.
+- Append-only, owner-only evidence.
+- Every certification safeguard (ARCH-31-03).
+
+### No override: recovery when identities changed
+
+There is no automated override. If the tool refuses because of identity,
+an operator restores manually:
+- read the installed execution's evidence (names **and** OIDs) and the
+  installation's NOTICE output;
+- decide, with the owner's authorization, which current roles legitimately
+  stand for the recorded ones;
+- grant as those grantors, in one transaction;
+- remove the `schema_migrations` row.
+
+Renaming a role back to its recorded name (same OID) makes the automated
+restore usable again.
+
+### pg_dump/pg_restore and cluster changes
+
+Role and table OIDs are local to a cluster:
+- `pg_dumpall` and `pg_restore` recreate roles and tables with new OIDs;
+- a restored database also has a new database OID.
+
+Evidence carried by such a copy is therefore refused, by database, table
+or role identity. That is intended: the copy's principals are not proven
+to be the original ones. Evidence is valid only in the database and
+cluster where it was captured, so use the manual procedure above.
+In-place operation keeps the evidence usable:
+- minor-version updates and restarts change no OID;
+- `pg_upgrade` is designed to carry role and table OIDs over, and database
+  OIDs too from PostgreSQL 15 on. **Not verified here:** after an upgrade,
+  run `restore_customer_acl.py --status` before relying on the evidence.
+
+The residual risk is a role dropped and recreated under the same name
+receiving the very same OID. That needs the 32-bit OID counter to wrap
+back to exactly that value, and is not defended further.
+
+### Migration disclosure (schema change)
+
+| Item | Detail |
+|---|---|
+| Purpose | Stable principal identity in the rollback evidence (ARCH-31-04) |
+| SQL | `customer_acl_rollback_executions`: `database_oid oid`, `table_oid oid`, `table_owner_oid oid`. `customer_acl_rollback_entries`: `grantor_oid oid`, `grantee_oid oid`. Created with the tables; existing tables get them via `alter table ... add column if not exists`. All nullable: older rows have no identity and are refused. |
+| Database impact | Five nullable columns on two evidence tables. No business table, index or data change. The customers ACL change is as before. |
+| Existing data | Older evidence rows are kept unchanged (append-only) with nulls in the new columns. |
+| Rollback SQL | Rollback of the ACL change itself: `scripts/restore_customer_acl.py`. The columns can stay. To remove them (only together with the whole evidence feature): `alter table customer_acl_rollback_entries drop column grantor_oid, drop column grantee_oid; alter table customer_acl_rollback_executions drop column database_oid, drop column table_oid, drop column table_owner_oid;`. This runs as the table owner; the append-only triggers do not block DDL. |
+| Files | `database/customer_master_guard_hardening_migration.sql`, `scripts/restore_customer_acl.py`, `tests/integration/operations_inbox/test_customer_master_acl_migration.py`, this document, `SESSION_HANDOFF.md` |
+| Test plan | Below. **Owner approval still required before any installation.** |
+
+### Regressions (`test_customer_master_acl_migration.py`)
+
+| Case | Expectation |
+|---|---|
+| Grantee renamed | plan and apply refused ("renamed"); ACL by OID, trigger mode and `schema_migrations` unchanged |
+| Name reused by another role (the finding) | refused; the replacement role has no ACL entry and no TRUNCATE |
+| Grantor renamed, then replaced | both refused; the replacement grantor is never acted as |
+| Role deleted | refused ("no longer exists") |
+| Table owner replaced | refused |
+| Unchanged roles: delegated chain, direct grant, PUBLIC | evidence holds the right OIDs (PUBLIC = 0); plan and apply succeed; ACL equal by OID and by name; reinstall works |
+| Evidence without identity columns | refused ("role identity") |
+| Real `7ebe9e0` installation | refused, no writes; after a manual rollback the current file reinstalls on the old tables (old row kept, nulls) and restores by identity |
+| Legacy installation (ARCH-31-02) | unchanged: exit 2, nothing synthesized |
+
+| Check | Result |
+|---|---|
+| Migration-specific tests (ACL, runner, guard contract, round-7 enforcement) | **51 passed, 1 skipped** |
+| Partitioned expanded suite through the bridge emulation (identity and cleanup verified) | **50 of 50 partitions passed** (2,431 tests executed) |
+| Combined disposable certification | **561 passed, 1 skipped** |
+| Eleven Inbox CASE suites | **49 passed** |
+| Live browser: EI-1A and Web Inbox | **5 passed** each, two runs |
+| Auth/authorization modules plus `test_certify_partitioned.py` | **182 passed** |
+| Full backend | **1,826 passed** |
+| Web | tsc and eslint clean; vitest **122 passed**; `api:generate` unchanged |
+| PostgreSQL 17 (`certify_expanded_suite.sh`) | **not run: no Docker daemon** (exit 1) |
+
+### ARCH-31-04 test closure (2026-12-14)
+
+The seven review probes run against `324950d` are now permanent
+regressions in `test_customer_master_acl_migration.py`. The test change is
+the only code change: no product code and no schema.
+
+| Test | Covers |
+|---|---|
+| `test_restore_refuses_a_deleted_grantor` | a grantor dropped after the migration: refused ("no longer exists"), no writes |
+| `test_restore_refuses_evidence_from_another_database` | a recorded database OID different from this one, which is how pg_dump/pg_restore or a cluster change appears: refused, no writes |
+| `test_restore_refuses_a_replaced_customers_table` | a recorded table OID different from the current `customers`: refused, no writes |
+| `test_status_reports_an_identity_failure` | `--status` exits 0 while identities hold, and 1 with "identity check failed" after a rename |
+| `test_renaming_a_role_without_truncate_also_blocks_restore` | the strict renaming rule below |
+| `test_rename_race_during_apply_is_rolled_back_by_the_identity_recheck` | a grantee renamed, and its name taken, after validation and planning: the pre-commit identity re-check rolls everything back |
+| `test_rename_race_during_apply_is_rolled_back_by_oid_verification_alone` | the same race with that re-check disabled: the OID comparison of the restored ACL alone rolls back the grant that reached the replacement role |
+
+The database- and table-OID tests simulate foreign evidence as a
+superuser: they lift the append-only trigger for one UPDATE and restore
+the original value afterwards. The race tests inject the rename between
+planning and granting by wrapping the tool's `plan` function.
+
+### Strict renaming behavior
+
+The restore validates **every principal named in the evidence**:
+- the table owner;
+- every grantor;
+- every grantee, including roles whose grants the migration never touched
+  (for example a role holding only SELECT on `customers`).
+
+**Renaming any of them blocks the whole automated rollback** until the
+role is renamed back, or an operator recovers manually. The restore never
+partially applies.
+
+This is deliberate. The final verification compares the complete ACL by
+OID, and a rename is exactly the event that makes a name-based plan
+unsafe. Operators should therefore avoid renaming database roles while
+this migration is installed. If a rename is needed, run
+`restore_customer_acl.py --status` first, and again afterwards, to see
+the effect.
+
+### Residual operational limitations
+
+1. **No automated override.** When an identity changed, recovery is manual
+   (above) and needs the owner's authorization.
+2. **Evidence is local to one database in one cluster.** After pg_dump,
+   pg_restore, pg_dumpall or a move to another cluster, the evidence is
+   refused, by design. It is usually already rejected earlier by the
+   installation binding (ARCH-31-01), because the copied
+   `schema_migrations` row has a different transaction id.
+3. **`pg_upgrade` is not verified here.** It is designed to keep role,
+   table and (from PostgreSQL 15) database OIDs. Run `--status` after an
+   upgrade before relying on the evidence.
+4. **OID wraparound.** A role dropped and recreated under the same name
+   that receives the very same OID passes validation. This requires the
+   32-bit OID counter to wrap back to exactly that value, and is not
+   defended further.
+5. **Superusers can alter the evidence.** The append-only triggers stop
+   every role, but a superuser can disable them, as the tests above do on
+   purpose. The evidence is protected against mistakes and
+   non-superusers, not against a superuser acting deliberately.
+6. **PostgreSQL 17 is not certified here.** All of the above was run on
+   PostgreSQL 16.15. PostgreSQL 17 adds the MAINTAIN table privilege to
+   default ACLs; the code compares privileges generically, but that is
+   untested here.
+
+| Check (PostgreSQL 16.15) | Result |
+|---|---|
+| Migration-specific tests (ACL, runner, guard contract, round-7 enforcement) | **58 passed, 1 skipped** (circular grants: refused by this PostgreSQL version) |
+| Combined disposable certification | **568 passed, 1 skipped** |
+| Full backend | **1,826 passed** |
+
 ## Known issue: mixed-null Inbox list (pre-existing, P2)
 
 **Resolved on master by PR #30 (`99e965b`) and now merged into PR #29.** See
