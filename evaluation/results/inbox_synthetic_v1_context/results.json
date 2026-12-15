@@ -5,7 +5,7 @@
     "sha256": "93db6f982381567b76a786d4fa48a012907953dc0158d0887a0ac8ae330b5ddc"
   },
   "code_revision": {
-    "git_sha": "db3b3c00412e42f1a5d1790437f499574c02db3e",
+    "git_sha": "7a6290a1a01ea220168e5c77564d715f8f8976d5",
     "worktree_dirty": false
   },
   "conditions": {
@@ -780,9 +780,8 @@
   ],
   "database": {
     "cleanup": {
-      "read_only_default_remaining": 0,
-      "seeded_customers_remaining": 0,
-      "seeded_loads_remaining": 0,
+      "evaluator_database_absent": true,
+      "evaluator_database_dropped": true,
       "verified": true
     },
     "messages_checked": 355,
