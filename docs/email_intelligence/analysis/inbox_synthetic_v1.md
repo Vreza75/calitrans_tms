@@ -59,6 +59,6 @@ What the probe confirms, for all 13 messages:
 
 ## Next step
 
-**Database-aware evaluation (EI-EVAL-01B).** The same dataset runs against a seeded disposable database with synthetic loads and customers, so the full matching and customer-authority path executes. It will show how much load context changes in practice. It is not expected to resolve every error: the probe indicates at least 8 of these 13 stay New Booking unless the rules change.
+**Database-aware evaluation (EI-EVAL-01B).** The same dataset runs against a seeded disposable database with synthetic loads and customers, so the full matching and customer-authority path executes. It will measure what load context changes in practice. The controlled synthetic-match probe observed 8 of these 13 messages still classified as New Booking. The probe replaced only the load matcher, so the outcome on the full database-backed path is unknown until that evaluation runs.
 
 Any rule change is then measured on a new dataset version, not on these messages.
