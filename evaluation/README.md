@@ -55,11 +55,13 @@ Compares the same messages under three conditions, keeping the EI-EVAL-01A basel
 Database safety:
 
 - **Gate:** the URL must pass `require_scratch_database_url`.
+- **Ownership check before any write:** every public table must be empty except migration-owned tables, the seed customers and evaluator-signature loads, and the database must carry no read-only setting of its own. Otherwise the run exits 2 and writes nothing. Use a fresh scratch database; a shared certification database that holds other tests' records is refused.
 - **Schema:** the run applies the migrations.
 - **Seeding:** each message is seeded on its own.
 - **Read-only:** the database is set to read-only transactions while the pipeline runs.
 - **Fingerprints:** every public table is fingerprinted before and after each message.
-- **Cleanup:** the run removes its seed data and setting and verifies the removal. A failed check exits 1.
-- **Network:** no network access, and no other database.
+- **Cleanup:** the run deletes only its own rows (never truncates), resets its setting and verifies the removal. A failed check exits 1.
+- **Network and other databases:** no network access. Engines, `db_client.get_engine` and direct psycopg connections to any other target are refused and counted.
+- **Environment:** the PostgreSQL version is recorded in `environment` and excluded from `--check`, so the same results reproduce on PostgreSQL 16 and 17.
 
-Without a database, `tests/test_inbox_eval_context_results.py` still re-checks the offline and controlled conditions; the full check runs in `tests/integration/operations_inbox/test_inbox_eval_database.py`.
+Without a database, `tests/test_inbox_eval_context_results.py` still re-checks the offline and controlled conditions; the full check and the refusal regressions run in `tests/integration/operations_inbox/test_inbox_eval_database.py` (the full check skips, with a reason, in a database that holds other tests' records).

@@ -12,6 +12,11 @@ Branch `feat/ei-eval-01b` from master `f3c054c`. Requirements reference: EI-GAP-
     - Correct load links: 17 of 33 in the database condition, all `needs_confirmation`, none authorized.
 - **Analysis:** observations and hypotheses are in [analysis/inbox_synthetic_v1_context.md](../email_intelligence/analysis/inbox_synthetic_v1_context.md).
 - **Unchanged:** the EI-EVAL-01A baseline (reproduced exactly) and every production rule. The run made 0 mutations, and cleanup was verified.
+- **Review HOLD remediated (2026-12-15):**
+    - **P2-01:** the evaluator refuses foreign records before any write, deletes only its own rows, and the guard refuses direct psycopg connections.
+    - **P2-02:** the PostgreSQL version is environment metadata, excluded from `--check`.
+    - **P2-03:** the analysis states that only `appointment_change-es` was fixed by the controlled match.
+    - Metrics and predictions are unchanged. PostgreSQL 17 has not been run here.
 
 ## EI-EVAL-01A synthetic evaluation baseline (2026-12-15)
 

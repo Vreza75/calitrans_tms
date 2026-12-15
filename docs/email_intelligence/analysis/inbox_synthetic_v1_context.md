@@ -14,13 +14,15 @@ Database context changed intent classification for 2 of the 71 messages. Departm
 | Messages referring to a load, classified New Booking | 13 of 33 | 8 of 33 | 11 of 33 |
 | Correct load links / all links | 0 / 0 | 0 / 0 | 17 / 17 |
 
-- **controlled:** only the classification-stage matcher returns the correct load. Of the 13 baseline New Booking errors, 8 remain, matching the PR #32 review probe. Intent was fixed for 2 messages and changed to another wrong intent for 3. No load link survives, because the customer-authority step still runs offline.
+- **controlled:** only the classification-stage matcher returns the correct load. Of the 13 baseline New Booking errors, 8 remain, matching the PR #32 review probe. Intent was fixed for 2 messages (`appointment_change-es`, `booking_update-en`) and changed to another wrong intent for 3 (`cancellation-en` and `driver_issue-en` to Booking Update, `port_issue-es` to Appointment Update). No load link survives, because the customer-authority step still runs offline.
 - **database:unique:** the unmodified pipeline against a seeded disposable PostgreSQL database.
   - Intent was fixed for `booking_update-en` and changed, still wrong, for `cancellation-en` (now Booking Update).
   - 17 of the 33 messages referring to a load are linked to the correct load; none to a wrong one.
   - Every link has state `needs_confirmation:customer_unconfirmed`. None is authorized.
 - **Still New Booking with a correct link:** 4 messages received the correct link yet are still classified New Booking: `booking_update-es`, `cancellation-es`, `document_request-en`, `missing_information-es`.
-- **Fixed by the controlled match but not by the database:** 3 messages, `appointment_change-es`, `driver_issue-en` and `port_issue-es`. The database run produced no link for them.
+- **Changed by the controlled match but not by the database:** 3 messages. The database run produced no link for any of them, and all three stayed New Booking.
+  - Only `appointment_change-es` reached its correct intent under the controlled match.
+  - `driver_issue-en` changed to Booking Update and `port_issue-es` to Appointment Update: different wrong intents, not fixes.
 - **16 messages referring to a load got no link:**
   - 13 end in `conflicting_identifiers`: the extracted identifiers include a value no seeded load column holds.
     - For container-only messages the parser sets `Reference Number` to the container number.
@@ -40,6 +42,7 @@ Database context changed intent classification for 2 of the 71 messages. Departm
   - 355 message runs (71 messages, 5 scenarios) with the database read-only.
   - 0 table changes detected and 0 read-only rejections.
   - Cleanup verified: no seeded loads, customers or read-only setting remain.
+  - Since the review remediation, the evaluator refuses a database holding any record it did not create, before writing anything, and it deletes only its own rows.
 
 ## Hypotheses (not verified)
 
