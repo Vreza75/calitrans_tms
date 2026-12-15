@@ -5,9 +5,10 @@
                message's correct load (or no match). Only that one call is
                replaced, as in the PR #32 review probe; the later
                customer-authority step still runs offline.
-- database:    the real pipeline, unmodified, against an acknowledged
-               disposable PostgreSQL database seeded per message and scenario
-               (see context.py), read-only while the pipeline runs.
+- database:    the real pipeline, unmodified, against a fresh database the
+               evaluator creates (and drops) on the acknowledged disposable
+               server (see fresh_database.py), seeded per message and
+               scenario (see context.py), read-only while the pipeline runs.
 
 The pipeline is never modified. ``predict_with_context`` observes the
 classification-stage ``resolve_load_match`` call (and, in the controlled
@@ -137,72 +138,6 @@ def run_controlled(dataset: Dataset, taxonomy: Taxonomy, context: Context) -> tu
 
 # --- database condition --------------------------------------------------------
 
-# Tables the migrations themselves populate (append-only migration bookkeeping
-# and ACL rollback evidence). The evaluator never writes to them.
-MIGRATION_OWNED_TABLES = ("customer_acl_rollback_entries", "customer_acl_rollback_executions", "schema_migrations")
-
-
-class ForeignDataError(RuntimeError):
-    """The disposable database holds records the evaluator did not create."""
-
-    def __init__(self, foreign: dict):
-        self.foreign = foreign
-        listed = ", ".join(f"{name} ({count})" for name, count in foreign.items())
-        super().__init__(f"the database holds records the evaluator did not create: {listed}; "
-                         "nothing was written. Use a fresh disposable database.")
-
-
-def evaluator_load_keys(context: Context) -> tuple[list[int], list[str]]:
-    """(id, booking_number) of every load the evaluator can seed."""
-    rows = list(background_rows(context))
-    for item_id in context.data["messages"]:
-        for scenario in SCENARIOS:
-            rows += scenario_rows(context, item_id, scenario)
-    keys = sorted({(row["id"], row["booking_number"]) for row in rows})
-    return [k[0] for k in keys], [k[1] for k in keys]
-
-
-_EVALUATOR_LOAD = ("load_id = 'CT-' || id::text and (id, booking_number) in "
-                   "(select * from unnest(cast(:ids as bigint[]), cast(:bookings as text[])))")
-
-
-def foreign_data(conn, context: Context, database_name: str) -> dict:
-    """Records in the database that the evaluator did not create (read-only).
-    Every public table must be empty, except migration-owned tables, seed
-    customers and evaluator-signature loads; and the database must carry no
-    default_transaction_read_only setting of its own."""
-    from sqlalchemy import text
-
-    ids, bookings = evaluator_load_keys(context)
-    foreign = {}
-    for table in [row[0] for row in conn.execute(text(_FINGERPRINT_TABLES))]:
-        if table in MIGRATION_OWNED_TABLES:
-            continue
-        if table == "customers":
-            count = conn.execute(text("select count(*) from customers where not (company_name = any(:names))"),
-                                 {"names": list(context.data["customers"])}).scalar()
-        elif table == "loads":
-            count = conn.execute(text(f"select count(*) from loads where not ({_EVALUATOR_LOAD})"),
-                                 {"ids": ids, "bookings": bookings}).scalar()
-        else:
-            count = conn.execute(text(f'select count(*) from public."{table}"')).scalar()
-        if count:
-            foreign[table] = count
-    setting = conn.execute(text(
-        "select count(*) from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase "
-        "where d.datname = :db and s.setrole = 0 and array_to_string(s.setconfig, ',') like :pattern"),
-        {"db": database_name, "pattern": "%default_transaction_read_only%"}).scalar()
-    if setting:
-        foreign["database setting default_transaction_read_only"] = setting
-    return foreign
-
-
-def _delete_evaluator_rows(conn, context: Context) -> None:
-    from sqlalchemy import text
-
-    ids, bookings = evaluator_load_keys(context)
-    conn.execute(text(f"delete from loads where {_EVALUATOR_LOAD}"), {"ids": ids, "bookings": bookings})
-
 _FINGERPRINT_TABLES = """
     select table_name from information_schema.tables
     where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name
@@ -234,102 +169,71 @@ def _insert_loads(conn, rows: list[dict]) -> None:
 
 def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: str,
                  scenarios=SCENARIOS) -> tuple[dict, dict]:
-    """Run every message in every scenario against the disposable database.
+    """Run every message in every scenario in a fresh evaluator-owned database.
 
-    ``url`` must pass the certification harness's scratch-database gate.
-    Before anything is written (migrations included), the database must hold
-    no record the evaluator did not create; otherwise ForeignDataError is
-    raised and nothing is written. The evaluator then writes and deletes only
-    its own rows (seed customers and evaluator-signature loads), never
-    truncates, keeps the database read-only while the pipeline runs, and
-    fingerprints every public table before and after each message."""
+    ``url`` must pass the certification harness's scratch-database gate. It is
+    used only to create, verify and drop a new, empty database on the same
+    server (see fresh_database.py); nothing in the acknowledged database is
+    read or written, and row ownership is never inferred from values. Inside
+    the evaluator's own database the seed is replaced per message, the
+    database is read-only while the pipeline runs, and every public table is
+    fingerprinted before and after each message."""
     from sqlalchemy import create_engine, event, text
     from sqlalchemy.engine import make_url
     from sqlalchemy.pool import NullPool
 
-    from tests.integration.operations_inbox.harness import (
-        require_scratch_database_url,
-        reset_scratch_schema,
-        scratch_database,
-    )
-
-    url = require_scratch_database_url(url)
-    database_name = make_url(url).database
-    customers = list(context.data["customers"])
-    admin = create_engine(url, poolclass=NullPool, future=True)
-
-    @event.listens_for(admin, "connect")
-    def _read_write(dbapi_connection, _record):  # seeding and cleanup only
-        cursor = dbapi_connection.cursor()
-        cursor.execute("set session characteristics as transaction read write")
-        cursor.close()
-        dbapi_connection.commit()  # end the implicit transaction begun read-only
-
-    # Ownership check before any write, then again after the migrations.
-    with admin.connect() as conn:
-        foreign = foreign_data(conn, context, database_name)
-    if foreign:
-        admin.dispose()
-        raise ForeignDataError(foreign)
-    reset_scratch_schema(url)
-    with admin.connect() as conn:
-        foreign = foreign_data(conn, context, database_name)
-    if foreign:
-        admin.dispose()
-        raise ForeignDataError(foreign)
+    from evaluation.inbox_eval.fresh_database import evaluator_database, qa_guard_identity
+    from tests.integration.operations_inbox.harness import reset_scratch_schema, scratch_database
 
     audit = {"messages_checked": 0, "mutations_detected": 0, "read_only_rejections": 0}
     results: dict = {}
     attempts_by_scenario: dict = {}
-    try:
-        with admin.begin() as conn:
-            _delete_evaluator_rows(conn, context)
-            conn.execute(text("delete from customers where company_name = any(:names)"), {"names": customers})
-            for name in customers:
-                conn.execute(text("insert into customers (company_name) values (:n)"), {"n": name})
-            conn.execute(text(f'alter database "{database_name}" set default_transaction_read_only = on'))
-            server_major = int(conn.execute(text("show server_version_num")).scalar()) // 10000
-        for scenario in scenarios:
-            rows, attempts = [], {}
-            for item in dataset.items:
-                with admin.begin() as conn:
-                    _delete_evaluator_rows(conn, context)
-                    _insert_loads(conn, background_rows(context) + scenario_rows(context, item["id"], scenario))
-                with admin.connect() as conn:
-                    before = _fingerprint(conn)
-                with scratch_database(url), database_only(attempts, url):
-                    prediction = predict_with_context(item, taxonomy)
-                with admin.connect() as conn:
-                    after = _fingerprint(conn)
-                audit["messages_checked"] += 1
-                if before != after:
-                    audit["mutations_detected"] += 1
-                audit["read_only_rejections"] += prediction["context"]["read_only_rejections"]
-                rows.append(_row(item, prediction, expected_load_id(context, item["id"], scenario),
-                                 context.message(item["id"])["customer"]))
-            results[scenario] = rows
-            attempts_by_scenario[scenario] = dict(sorted(attempts.items()))
-    finally:
-        with admin.begin() as conn:
-            conn.execute(text(f'alter database "{database_name}" reset default_transaction_read_only'))
-            _delete_evaluator_rows(conn, context)
-            conn.execute(text("delete from customers where company_name = any(:names)"), {"names": customers})
-        ids, bookings = evaluator_load_keys(context)
-        with admin.connect() as conn:
-            audit["cleanup"] = {
-                "seeded_loads_remaining": conn.execute(text(f"select count(*) from loads where {_EVALUATOR_LOAD}"),
-                                                       {"ids": ids, "bookings": bookings}).scalar(),
-                "seeded_customers_remaining": conn.execute(
-                    text("select count(*) from customers where company_name = any(:names)"),
-                    {"names": customers}).scalar(),
-                "read_only_default_remaining": conn.execute(text(
-                    "select count(*) from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase "
-                    "where d.datname = :db and s.setrole = 0 "
-                    "and array_to_string(s.setconfig, ',') like :pattern"),
-                    {"db": database_name, "pattern": "%default_transaction_read_only%"}).scalar(),
-            }
-        admin.dispose()
-    audit["cleanup"]["verified"] = not any(audit["cleanup"].values())
+    with evaluator_database(url) as (eval_url, lifecycle), qa_guard_identity(url, eval_url):
+        database_name = make_url(eval_url).database
+        reset_scratch_schema(eval_url)
+        admin = create_engine(eval_url, poolclass=NullPool, future=True)
+
+        @event.listens_for(admin, "connect")
+        def _read_write(dbapi_connection, _record):  # seeding only
+            cursor = dbapi_connection.cursor()
+            cursor.execute("set session characteristics as transaction read write")
+            cursor.close()
+            dbapi_connection.commit()  # end the implicit transaction begun read-only
+
+        try:
+            with admin.begin() as conn:
+                for name in context.data["customers"]:
+                    conn.execute(text("insert into customers (company_name) values (:n)"), {"n": name})
+                conn.execute(text(f'alter database "{database_name}" set default_transaction_read_only = on'))
+                server_major = int(conn.execute(text("show server_version_num")).scalar()) // 10000
+            for scenario in scenarios:
+                rows, attempts = [], {}
+                for item in dataset.items:
+                    with admin.begin() as conn:  # the evaluator owns every row in this database
+                        conn.execute(text("delete from loads"))
+                        _insert_loads(conn, background_rows(context) + scenario_rows(context, item["id"], scenario))
+                    with admin.connect() as conn:
+                        before = _fingerprint(conn)
+                    with scratch_database(eval_url), database_only(attempts, eval_url):
+                        prediction = predict_with_context(item, taxonomy)
+                    with admin.connect() as conn:
+                        after = _fingerprint(conn)
+                    audit["messages_checked"] += 1
+                    if before != after:
+                        audit["mutations_detected"] += 1
+                    audit["read_only_rejections"] += prediction["context"]["read_only_rejections"]
+                    rows.append(_row(item, prediction, expected_load_id(context, item["id"], scenario),
+                                     context.message(item["id"])["customer"]))
+                results[scenario] = rows
+                attempts_by_scenario[scenario] = dict(sorted(attempts.items()))
+        finally:
+            admin.dispose()
+            import db_client  # the pipeline's cached engines for this database, before it is dropped
+            for key in [key for key in db_client._ENGINE_CACHE if key[0] == eval_url]:
+                db_client._ENGINE_CACHE.pop(key).dispose()
+    audit["cleanup"] = {"evaluator_database_dropped": lifecycle["dropped"],
+                        "evaluator_database_absent": lifecycle["absent_after_drop"]}
+    audit["cleanup"]["verified"] = all(audit["cleanup"].values())
     audit["blocked_access_attempts"] = attempts_by_scenario
     audit["postgresql_major"] = server_major  # environment metadata, not a result
     return results, audit

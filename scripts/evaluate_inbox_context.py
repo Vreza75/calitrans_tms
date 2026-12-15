@@ -8,12 +8,15 @@ Usage (from the repository root, with an acknowledged disposable database):
 
 The database URL must pass the certification harness's scratch-database gate
 (tests/integration/operations_inbox/harness.py: a disposable/test marker in
-the database name and a matching acknowledged identity). Before writing
-anything, the run refuses (exit 2) a database holding any record it did not
-create. It then applies the migrations, seeds synthetic customers and loads
-per message, keeps the database read-only while the pipeline runs,
-fingerprints every table before and after each message, and deletes only its
-own rows afterwards. No network access and no other database is allowed.
+the database name and a matching acknowledged identity). The acknowledged
+database is never read or written: its connection only creates a fresh,
+empty, uniquely named database on the same server (the role needs CREATEDB;
+otherwise, or if the name exists, the run refuses with exit 2). The run
+applies the migrations there, seeds synthetic customers and loads per
+message, keeps it read-only while the pipeline runs, fingerprints every table
+before and after each message, and drops the whole database afterwards. No
+network access and no other database is allowed; direct driver connections
+with unrecognized or conflicting routing parameters are refused.
 The PostgreSQL version is recorded as environment metadata and excluded from
 the --check comparison. Execution time is printed only.
 """
@@ -33,6 +36,7 @@ if str(REPO_ROOT) not in sys.path:
 from evaluation.inbox_eval import comparison, conditions  # noqa: E402
 from evaluation.inbox_eval.context import load_context  # noqa: E402
 from evaluation.inbox_eval.dataset import DatasetError, load_dataset, load_taxonomy  # noqa: E402
+from evaluation.inbox_eval.fresh_database import EvaluationTargetError  # noqa: E402
 
 DEFAULT_MANIFEST = REPO_ROOT / "evaluation/datasets/inbox_synthetic_v1.manifest.json"
 DEFAULT_CONTEXT = REPO_ROOT / "evaluation/datasets/inbox_synthetic_v1_context.manifest.json"
@@ -72,7 +76,7 @@ def main(argv=None) -> int:
     started = time.monotonic()
     try:
         database_rows, audit = conditions.run_database(dataset, taxonomy, context, url)
-    except conditions.ForeignDataError as exc:
+    except EvaluationTargetError as exc:
         print(f"FAIL  {exc}", file=sys.stderr)
         return 2
     timings["database (all scenarios, incl. migrations)"] = time.monotonic() - started

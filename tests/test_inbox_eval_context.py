@@ -103,15 +103,6 @@ def test_result_equivalence_ignores_environment_but_not_results():
     assert comparison.comparable(report) != comparison.comparable(other)
 
 
-def test_evaluator_load_keys_cover_every_seedable_load(setup):
-    from evaluation.inbox_eval.conditions import evaluator_load_keys
-
-    _, _, context = setup
-    ids, bookings = evaluator_load_keys(context)
-    assert set(ids) == {1001, 1002, 1003, 1004, 9001, 9002, 9003}
-    assert ("HOU8847201" in bookings) and ("HOU7700101" in bookings)
-
-
 ALLOWED = "postgresql://u:p@127.0.0.1:55432/calitrans_disposable_x"
 
 
@@ -196,3 +187,43 @@ def test_driver_target_accepts_only_the_exact_allowed_target(args, kwargs):
     from evaluation.inbox_eval.offline import _identity, driver_target
 
     assert driver_target(args, kwargs, "127.0.0.1") == _identity("127.0.0.1", 55432, "calitrans_disposable_x")
+
+
+ACKNOWLEDGED = "postgresql://u:p@127.0.0.1:55432/calitrans_disposable_x"
+EVALUATOR = "postgresql://u:p@127.0.0.1:55432/calitrans_ineval_disposable_ab12"
+
+
+def test_qa_guard_identity_moves_only_the_acknowledged_identity(monkeypatch):
+    import os
+
+    from evaluation.inbox_eval.fresh_database import qa_guard_identity
+
+    monkeypatch.setenv("CALITRANS_ALLOW_QA_DATA", "YES_I_UNDERSTAND_QA_DATA_ONLY")
+    monkeypatch.setenv("CALITRANS_QA_DATABASE_IDENTITY", "127.0.0.1:55432/calitrans_disposable_x")
+    with qa_guard_identity(ACKNOWLEDGED, EVALUATOR):
+        assert os.environ["CALITRANS_QA_DATABASE_IDENTITY"] == "127.0.0.1:55432/calitrans_ineval_disposable_ab12"
+    assert os.environ["CALITRANS_QA_DATABASE_IDENTITY"] == "127.0.0.1:55432/calitrans_disposable_x"
+
+
+def test_qa_guard_identity_refuses_an_identity_for_another_database(monkeypatch):
+    import os
+
+    from evaluation.inbox_eval.fresh_database import EvaluationTargetError, qa_guard_identity
+
+    monkeypatch.setenv("CALITRANS_ALLOW_QA_DATA", "YES_I_UNDERSTAND_QA_DATA_ONLY")
+    monkeypatch.setenv("CALITRANS_QA_DATABASE_IDENTITY", "127.0.0.1:5433/calitrans_qa_test")
+    with pytest.raises(EvaluationTargetError):
+        with qa_guard_identity(ACKNOWLEDGED, EVALUATOR):
+            pytest.fail("rewrote an identity naming another database")
+    assert os.environ["CALITRANS_QA_DATABASE_IDENTITY"] == "127.0.0.1:5433/calitrans_qa_test"
+
+
+def test_qa_guard_identity_is_inert_when_the_guard_is_off(monkeypatch):
+    import os
+
+    from evaluation.inbox_eval.fresh_database import qa_guard_identity
+
+    monkeypatch.delenv("CALITRANS_ALLOW_QA_DATA", raising=False)
+    monkeypatch.delenv("CALITRANS_QA_DATABASE_IDENTITY", raising=False)
+    with qa_guard_identity(ACKNOWLEDGED, EVALUATOR):
+        assert "CALITRANS_QA_DATABASE_IDENTITY" not in os.environ
