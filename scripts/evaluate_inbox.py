@@ -6,8 +6,9 @@ Usage (from the repository root):
     python scripts/evaluate_inbox.py --check    # recompute; exit 1 if results differ
 
 Runs the current Operations Inbox pipeline over a labelled dataset with every
-network and database connection blocked. Reads no secrets and writes only the
-two result files. Exit 2 means the taxonomy, manifest or dataset is invalid.
+network and database connection blocked. Importing the application may load
+its local configuration, but no credential is used: every connection is refused
+and model-provider keys are hidden. Writes only the two result files. Exit 2 means the taxonomy, manifest or dataset is invalid.
 """
 from __future__ import annotations
 
