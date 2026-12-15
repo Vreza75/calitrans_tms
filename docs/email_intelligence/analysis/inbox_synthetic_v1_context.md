@@ -41,8 +41,8 @@ Database context changed intent classification for 2 of the 71 messages. Departm
 - **Safety:**
   - 355 message runs (71 messages, 5 scenarios) with the database read-only.
   - 0 table changes detected and 0 read-only rejections.
-  - Cleanup verified: no seeded loads, customers or read-only setting remain.
-  - Since the review remediation, the evaluator refuses a database holding any record it did not create, before writing anything, and it deletes only its own rows.
+  - Cleanup verified: the evaluator's own database was dropped and is absent.
+  - Since the final P2-01 remediation, the evaluator runs in a fresh database it creates and drops; it never writes to the acknowledged database.
 
 ## Hypotheses (not verified)
 

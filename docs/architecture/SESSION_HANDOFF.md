@@ -13,7 +13,7 @@ Branch `feat/ei-eval-01b` from master `f3c054c`. Requirements reference: EI-GAP-
 - **Analysis:** observations and hypotheses are in [analysis/inbox_synthetic_v1_context.md](../email_intelligence/analysis/inbox_synthetic_v1_context.md).
 - **Unchanged:** the EI-EVAL-01A baseline (reproduced exactly) and every production rule. The run made 0 mutations, and cleanup was verified.
 - **Review HOLD remediated (2026-12-15):**
-    - **P2-01:** the evaluator refuses foreign records before any write, deletes only its own rows, and the guard refuses direct psycopg connections.
+    - **P2-01 (final, `8319612`, `7a6290a`):** the evaluator creates, uses and drops a fresh `calitrans_ineval_disposable_<token>` database and never writes to the acknowledged one; it no longer infers row ownership from values. The driver guard refuses unrecognized or conflicting routing (`hostaddr`, `service`, multi-host, routing variables). The first round's signature-based ownership check (`db3b3c0`) was replaced: matching-signature operator records were deleted at `241fd44`.
     - **P2-02:** the PostgreSQL version is environment metadata, excluded from `--check`.
     - **P2-03:** the analysis states that only `appointment_change-es` was fixed by the controlled match.
     - Metrics and predictions are unchanged. PostgreSQL 17 has not been run here.

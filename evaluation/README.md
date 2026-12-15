@@ -55,13 +55,15 @@ Compares the same messages under three conditions, keeping the EI-EVAL-01A basel
 Database safety:
 
 - **Gate:** the URL must pass `require_scratch_database_url`.
-- **Ownership check before any write:** every public table must be empty except migration-owned tables, the seed customers and evaluator-signature loads, and the database must carry no read-only setting of its own. Otherwise the run exits 2 and writes nothing. Use a fresh scratch database; a shared certification database that holds other tests' records is refused.
-- **Schema:** the run applies the migrations.
+- **Own database, never the acknowledged one:** the acknowledged database is never read or written. Its connection only creates a new database, `calitrans_ineval_disposable_<random token>`, from `template0` on the same server, labelled with the token. Row ownership is never inferred from customer names, booking numbers or load IDs.
+- **Fail closed before any write:** an existing database of that name (targets are never reused) or a role without `CREATEDB` exits 2 with nothing written. The new database must be empty and on the same server instance (postmaster start time, port, version and, where readable, system identifier).
+- **QA guard:** when `CALITRANS_ALLOW_QA_DATA` is on, its single identity must name the acknowledged database; it is moved to the evaluator's database while the pipeline runs and restored afterwards. Any other identity is refused.
+- **Schema:** the run applies the migrations in its own database.
 - **Seeding:** each message is seeded on its own.
 - **Read-only:** the database is set to read-only transactions while the pipeline runs.
 - **Fingerprints:** every public table is fingerprinted before and after each message.
-- **Cleanup:** the run deletes only its own rows (never truncates), resets its setting and verifies the removal. A failed check exits 1.
-- **Network and other databases:** no network access. Engines, `db_client.get_engine` and direct psycopg connections to any other target are refused and counted.
+- **Cleanup:** the run drops its database (`WITH (FORCE)`) only if the label carries its token, and verifies the database is gone. A failed check exits 1.
+- **Network and other databases:** no network access. Engines, `db_client.get_engine` and direct psycopg connections to any other target are refused and counted. A direct connection is also refused when it carries an unrecognized parameter (`service`, `target_session_attrs`, ...), a `hostaddr` other than the allowed host's own address, a multi-host list, conflicting DSN and keyword values, or no explicit host, port and dbname. libpq routing variables (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGSERVICE`, `PGSERVICEFILE`, `PGSYSCONFDIR`) are removed while the guard is active.
 - **Environment:** the PostgreSQL version is recorded in `environment` and excluded from `--check`, so the same results reproduce on PostgreSQL 16 and 17.
 
-Without a database, `tests/test_inbox_eval_context_results.py` still re-checks the offline and controlled conditions; the full check and the refusal regressions run in `tests/integration/operations_inbox/test_inbox_eval_database.py` (the full check skips, with a reason, in a database that holds other tests' records).
+Without a database, `tests/test_inbox_eval_context_results.py` still re-checks the offline and controlled conditions; the full check and the ownership regressions run in `tests/integration/operations_inbox/test_inbox_eval_database.py`, which need a role with `CREATEDB` on the disposable server.
