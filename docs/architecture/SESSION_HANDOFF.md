@@ -1,5 +1,14 @@
 # Session Handoff
 
+## EI-EVAL-01A synthetic evaluation baseline (2026-12-15)
+
+Branch `feat/ei-eval-01a` from master `a18e0f4`. Requirements reference: the accepted EI-GAP-01 assessment. Project-native equivalents of toolkit PB-005, PB-001 and PB-003; the toolkit is not adopted.
+
+- **Taxonomy v1** (owner-approved 2026-12-15): [docs/email_intelligence/TAXONOMY_V1.md](../email_intelligence/TAXONOMY_V1.md), with a bilingual [labelling guide](../email_intelligence/LABELLING_GUIDE.md).
+- **Evaluation:** `python scripts/evaluate_inbox.py`, with layout and rules in [evaluation/README.md](../../evaluation/README.md). It is offline (database and network blocked and counted) and changes no production rule.
+- **Synthetic baseline** (71 messages, evaluator commit `321b954`): intent accuracy 39.4%, macro F1 0.345, routing accuracy 60.6%, critical recall 25.0%, escalation recall 0%, false-archive rate 0%. Full results are in [evaluation/results/inbox_synthetic_v1/results.md](../../evaluation/results/inbox_synthetic_v1/results.md).
+- **Not operational accuracy.** Main limit: 13 of 30 existing-load messages read as New Booking offline, because there is no load to match. Labels need an owner or independent spot-check.
+
 ## WEB-INBOX-01 (2026-12-08)
 
 The draft branch `fix/web-inbox-01-nullable-ids` (from master `566abb0`)
