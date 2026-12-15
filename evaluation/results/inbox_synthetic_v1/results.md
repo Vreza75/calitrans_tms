@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Code revision | `321b954388b62ecdbdd4aafd14597f74a8fd189a` |
+| Results generated at | `321b954388b62ecdbdd4aafd14597f74a8fd189a` |
 | Dataset | inbox_synthetic_v1 v1.0.0, 71 items, SHA-256 `e37e8d273c2a5e29318bd485bc08b2af59dea14f20e3891e031288e013d38cfa` |
 | Taxonomy | v1.0.0, SHA-256 `51bc921ddd2f61bbb09ea9012c871e2c9d5d4fe005338f1a350fad352c173ce8` |
 | Pipeline | `services.operations_inbox_service._prepare_operations_email_records`, offline |
@@ -110,7 +110,7 @@ Rows are labelled intents; each cell lists what the pipeline predicted and how o
 
 ## Limits of this baseline
 
-- **No existing loads offline.** 13 of 30 messages about an existing load were classified as New Booking. The booking-confirmation rule stands down only when a load is already matched, and offline there is no load to match. A seeded disposable database is needed to separate rule errors from missing context.
+- **Existing-load messages called New Booking.** 13 of 30 messages about an existing load were classified as New Booking. Offline, no load can be matched, but this report does not establish why each message was misclassified. Observed errors, controlled-probe evidence and unresolved causes are in `docs/email_intelligence/analysis/inbox_synthetic_v1.md`.
 - **New intents.** 5 intents have no pipeline equivalent; their recall is 0 by construction.
 - **Synthetic labels.** One labeller wrote and labelled every message; an owner or independent spot-check is pending.
 

@@ -13,9 +13,9 @@ from evaluation.inbox_eval.adapter import ENTRYPOINT, predict
 from evaluation.inbox_eval.dataset import REPO_ROOT, LANGUAGES, Dataset, Taxonomy
 from evaluation.inbox_eval.offline import offline
 
-# Intents that concern a load Calitrans already has. Offline there is no load
-# to match, and the booking-confirmation rule only stands down for a matched
-# load, so these messages can be read as new bookings (reported separately).
+# Intents that concern a load Calitrans already has. How many of these the
+# pipeline calls New Booking is reported as an observation; the report does
+# not attribute a cause (see the dataset's analysis document).
 EXISTING_LOAD_INTENTS = ("booking_update", "appointment_change", "cancellation", "status_request",
                          "document_request", "driver_issue", "port_issue", "missing_information")
 
@@ -161,7 +161,7 @@ def to_markdown(report: dict) -> str:
         "",
         "| Field | Value |",
         "| --- | --- |",
-        f"| Code revision | `{rev['git_sha']}`{' (uncommitted changes)' if rev['worktree_dirty'] else ''} |",
+        f"| Results generated at | `{rev['git_sha']}`{' (uncommitted changes)' if rev['worktree_dirty'] else ''} |",
         f"| Dataset | {ds['id']} v{ds['version']}, {ds['items']} items, SHA-256 `{ds['sha256']}` |",
         f"| Taxonomy | v{report['taxonomy']['version']}, SHA-256 `{report['taxonomy']['sha256']}` |",
         f"| Pipeline | `{report['pipeline']['entrypoint']}`, offline |",
@@ -221,10 +221,11 @@ def to_markdown(report: dict) -> str:
         lines.append(f"| {gold} | {cells} |")
     el = r["existing_load_messages"]
     lines += ["", "## Limits of this baseline", "",
-              f"- **No existing loads offline.** {el['predicted_new_booking']} of {el['items']} messages about an "
-              "existing load were classified as New Booking. The booking-confirmation rule stands down only when "
-              "a load is already matched, and offline there is no load to match. A seeded disposable database is "
-              "needed to separate rule errors from missing context.",
+              f"- **Existing-load messages called New Booking.** {el['predicted_new_booking']} of {el['items']} "
+              "messages about an existing load were classified as New Booking. Offline, no load can be matched, "
+              "but this report does not establish why each message was misclassified. Observed errors, "
+              "controlled-probe evidence and unresolved causes are in "
+              f"`docs/email_intelligence/analysis/{ds['id']}.md`.",
               f"- **New intents.** {len(r['intents_without_pipeline_type'])} intents have no pipeline equivalent; "
               "their recall is 0 by construction.",
               "- **Synthetic labels.** One labeller wrote and labelled every message; an owner or independent "
