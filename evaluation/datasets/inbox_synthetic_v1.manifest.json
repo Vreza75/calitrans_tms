@@ -1,0 +1,12 @@
+{
+  "dataset_id": "inbox_synthetic_v1",
+  "version": "1.0.0",
+  "data_file": "inbox_synthetic_v1.jsonl",
+  "sha256": "e37e8d273c2a5e29318bd485bc08b2af59dea14f20e3891e031288e013d38cfa",
+  "items": 71,
+  "taxonomy_file": "evaluation/taxonomy/inbox_v1.json",
+  "taxonomy_version": "1.0.0",
+  "provenance": "Synthetic messages written for EI-EVAL-01A. Invented companies, people, addresses, phone numbers and identifiers; sender domains use the reserved .example TLD. Public port and terminal names only. No customer data.",
+  "labelled_by": "Implementer session (Claude) against docs/email_intelligence/LABELLING_GUIDE.md, before the pipeline was run on it. Owner or independent spot-check pending.",
+  "intended_use": "Regression testing and a synthetic baseline. Not an estimate of operational accuracy on real email."
+}

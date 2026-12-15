@@ -1,5 +1,15 @@
 # Session Handoff
 
+## EI-EVAL-01A synthetic evaluation baseline (2026-12-15)
+
+Branch `feat/ei-eval-01a` from master `a18e0f4`. Requirements reference: the accepted EI-GAP-01 assessment. Project-native equivalents of toolkit PB-005, PB-001 and PB-003; the toolkit is not adopted.
+
+- **Taxonomy v1** (owner-approved 2026-12-15): [docs/email_intelligence/TAXONOMY_V1.md](../email_intelligence/TAXONOMY_V1.md), with a bilingual [labelling guide](../email_intelligence/LABELLING_GUIDE.md).
+- **Evaluation:** `python scripts/evaluate_inbox.py`, with layout and rules in [evaluation/README.md](../../evaluation/README.md). It is offline (database and network blocked and counted) and changes no production rule.
+- **Synthetic baseline** (71 messages, evaluator commit `321b954`): intent accuracy 39.4%, macro F1 0.345, routing accuracy 60.6%, critical recall 25.0%, escalation recall 0%, false-archive rate 0%. Full results are in [evaluation/results/inbox_synthetic_v1/results.md](../../evaluation/results/inbox_synthetic_v1/results.md).
+- **Not operational accuracy.** Labels need an owner or independent spot-check.
+- **P2 closed (2026-12-15).** 13 of 30 existing-load messages were classified as New Booking. In a controlled probe with a successful load match, 8 of the 13 stayed New Booking and only 2 became correct. Missing load context is therefore only a partial cause. Observed errors, probe evidence and unresolved causes are in [analysis/inbox_synthetic_v1.md](../email_intelligence/analysis/inbox_synthetic_v1.md). Metrics and results.json are unchanged. `--check` now also validates results.md.
+
 ## WEB-INBOX-01 (2026-12-08)
 
 The draft branch `fix/web-inbox-01-nullable-ids` (from master `566abb0`)
