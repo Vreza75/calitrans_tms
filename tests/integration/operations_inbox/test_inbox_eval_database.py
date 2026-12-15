@@ -140,7 +140,7 @@ def test_the_evaluator_database_is_fresh_empty_and_dropped(setup):
             assert conn.execute(text("select count(*) from information_schema.tables "
                                      "where table_schema = 'public'")).scalar() == 0
         fresh.dispose()
-    assert lifecycle == {"created": True, "dropped": True, "absent_after_drop": True}
+    assert lifecycle == {"created": True, "dropped": True, "absent_after_drop": True, "unresolved": None}
     assert _evaluator_databases(engine) == []
 
 
@@ -189,15 +189,24 @@ def _fail_on(monkeypatch, prefix):
     monkeypatch.setattr(Connection, "execute", execute)
 
 
-@pytest.mark.parametrize("prefix,created", [
-    ("select pg_postmaster_start_time", False),          # before CREATE DATABASE
-    ("select oid from pg_database", True),               # after CREATE, before the oid is recorded
-    ("comment on database", True),                       # after CREATE, before labelling (4c9f9fb orphan)
-    ("select count(*) from information_schema.tables", True),  # after labelling, during verification
+def _admin(engine):
+    return engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+
+
+def _drop_all(engine, names):
+    with _admin(engine) as conn:
+        for name in names:
+            conn.execute(text(f'drop database if exists "{name}" with (force)'))
+
+
+@pytest.mark.parametrize("prefix", [
+    "select pg_postmaster_start_time",                # before CREATE DATABASE
+    "comment on database",                            # after CREATE and the oid, before labelling
+    "select count(*) from information_schema.tables",  # after labelling, during verification
 ])
-def test_failures_around_creation_leave_no_evaluator_database(setup, monkeypatch, prefix, created):
-    """Boundary review C: cleanup responsibility starts when CREATE DATABASE
-    succeeds, so a failure before or after labelling leaves nothing behind."""
+def test_failures_around_creation_leave_no_evaluator_database(setup, monkeypatch, prefix):
+    """Boundary review C: once the oid is recorded, a failure before or after
+    labelling still drops the database the run created."""
     url, *_, engine = setup
     _fail_on(monkeypatch, prefix)
     with pytest.raises(_Injected):
@@ -212,29 +221,155 @@ def test_a_failure_inside_the_run_leaves_no_evaluator_database(setup):
     with pytest.raises(_Injected):
         with evaluator_database(url) as (eval_url, lifecycle):
             raise _Injected("during evaluation")
-    assert lifecycle == {"created": True, "dropped": True, "absent_after_drop": True}
+    assert lifecycle == {"created": True, "dropped": True, "absent_after_drop": True, "unresolved": None}
     assert _evaluator_databases(engine) == []
 
 
-def test_cleanup_never_drops_a_database_it_did_not_create(setup, monkeypatch):
-    """A same-named database swapped in after creation (different oid, other
-    label) is left alone, and the run reports it as not dropped."""
+def test_an_unknown_oid_preserves_a_replacement_and_keeps_the_original_failure(setup, monkeypatch):
+    """Safety closure A, reproduced at a947559: the run fails before it
+    records the oid, and meanwhile its database is renamed away and a
+    replacement created under its name. The replacement was dropped. Now
+    nothing is dropped, the original failure is raised and the unresolved
+    cleanup is reported on it."""
+    from sqlalchemy.engine import Connection
+
+    url, *_, engine = setup
+    original = Connection.execute
+    names = {}
+
+    def execute(self, statement, *args, **kwargs):
+        sql = str(statement).strip().lower()
+        if sql.startswith("create database"):
+            names["evaluator"] = str(statement).split('"')[1]
+        if sql.startswith("select oid from pg_database") and "evaluator" in names and "moved" not in names:
+            names["moved"] = "operator_moved_" + names["evaluator"][-12:]
+            with _admin(engine) as conn:
+                original(conn, text(f'alter database "{names["evaluator"]}" rename to "{names["moved"]}"'))
+                original(conn, text(f'create database "{names["evaluator"]}"'))
+                original(conn, text(f"comment on database \"{names['evaluator']}\" is 'replacement'"))
+            raise _Injected("before the oid is recorded")
+        return original(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", execute)
+    try:
+        with pytest.raises(_Injected) as failure:
+            with evaluator_database(url):
+                pytest.fail("yielded despite the injected failure")
+        monkeypatch.undo()
+        assert any("cleanup unresolved" in note and "oid was never recorded" in note
+                   for note in getattr(failure.value, "__notes__", ()))
+        with engine.connect() as conn:
+            assert conn.execute(text("select shobj_description(oid, 'pg_database') from pg_database "
+                                     "where datname = :n"), {"n": names["evaluator"]}).scalar() == "replacement"
+            assert conn.execute(text("select count(*) from pg_database where datname = :n"),
+                                {"n": names["moved"]}).scalar() == 1
+    finally:
+        monkeypatch.undo()
+        _drop_all(engine, [names.get("evaluator", "-"), names.get("moved", "-")])
+
+
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_rename_and_replace_after_creation_drops_nothing(setup, body_fails):
+    """Safety closure A: with the oid recorded, a rename-and-replace between
+    creation and cleanup leaves both databases in place. A successful run
+    raises CleanupUnresolvedError; a failed run keeps its own failure and
+    carries the cleanup report as a note."""
+    from evaluation.inbox_eval.fresh_database import CleanupUnresolvedError
+
+    url, *_, engine = setup
+    names = {}
+    expected = _Injected if body_fails else CleanupUnresolvedError
+    try:
+        with pytest.raises(expected) as raised:
+            with evaluator_database(url) as (eval_url, lifecycle):
+                names["evaluator"] = make_url(eval_url).database
+                names["moved"] = "operator_moved_" + names["evaluator"][-12:]
+                with _admin(engine) as conn:
+                    conn.execute(text(f'alter database "{names["evaluator"]}" rename to "{names["moved"]}"'))
+                    conn.execute(text(f'create database "{names["evaluator"]}"'))
+                if body_fails:
+                    raise _Injected("after the rename and replace")
+        report = str(raised.value) if not body_fails else " ".join(raised.value.__notes__)
+        assert "cleanup unresolved" in report and names["moved"] in report
+        assert lifecycle["dropped"] is False and lifecycle["unresolved"]
+        with engine.connect() as conn:
+            for name in names.values():
+                assert conn.execute(text("select count(*) from pg_database where datname = :n"),
+                                    {"n": name}).scalar() == 1
+    finally:
+        _drop_all(engine, names.values())
+
+
+def test_a_replacement_after_the_original_was_dropped_is_preserved(setup):
     url, *_, engine = setup
     swapped = None
-    with pytest.raises(_Injected):
+    with pytest.raises(_Injected) as raised:
         with evaluator_database(url) as (eval_url, lifecycle):
             swapped = make_url(eval_url).database
-            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            with _admin(engine) as conn:
                 conn.execute(text(f'drop database "{swapped}" with (force)'))
                 conn.execute(text(f'create database "{swapped}"'))
-                conn.execute(text(f"comment on database \"{swapped}\" is 'operator database'"))
             raise _Injected("after the swap")
     try:
-        assert lifecycle["dropped"] is False and lifecycle["absent_after_drop"] is False
+        assert lifecycle["dropped"] is False and lifecycle["absent_after_drop"] is True
+        assert any("a different database now holds" in note for note in raised.value.__notes__)
         assert _evaluator_databases(engine) == [swapped]
     finally:
-        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-            conn.execute(text(f'drop database "{swapped}"'))
+        _drop_all(engine, [swapped])
+
+
+@pytest.mark.parametrize("variable", ["PGHOSTADDR", "PGHOST", "PGPORT", "PGDATABASE", "PGSERVICE", "PGOPTIONS"])
+def test_routing_environment_is_refused_before_any_connection(setup, monkeypatch, variable):
+    """Safety closure B, reproduced at a947559: PGHOSTADDR redirected the
+    administrative connection, and the evaluator database was created on
+    another server. Now the run refuses before connecting at all."""
+    url, *_, engine = setup
+    connections = []
+    from sqlalchemy.engine import Engine
+
+    original_connect = Engine.connect
+    monkeypatch.setattr(Engine, "connect", lambda self, *a, **k: connections.append(self.url) or
+                        original_connect(self, *a, **k))
+    monkeypatch.setenv(variable, "127.0.0.2")
+    with pytest.raises(EvaluationTargetError, match=variable):
+        with evaluator_database(url):
+            pytest.fail("connected despite a routing variable")
+    monkeypatch.undo()
+    assert connections == [] and _evaluator_databases(engine) == []
+
+
+def test_a_connection_to_another_server_address_is_refused_before_creation(setup, monkeypatch):
+    """Safety closure B: the administrative connection must report the
+    acknowledged server address and port before anything is created."""
+    import ipaddress
+
+    from evaluation.inbox_eval import fresh_database
+
+    url, *_, engine = setup
+    monkeypatch.setattr(fresh_database, "expected_addresses", lambda _url: {ipaddress.ip_address("192.0.2.1")})
+    with pytest.raises(EvaluationTargetError, match="different server address"):
+        with evaluator_database(url):
+            pytest.fail("accepted a different server address")
+    assert _evaluator_databases(engine) == []
+
+
+def test_a_database_differing_only_by_case_is_not_acknowledged(setup, monkeypatch):
+    """Safety closure C, reproduced at a947559: with the optional QA guard
+    off, a URL naming the upper-case variant of the acknowledged database was
+    accepted. PostgreSQL treats them as distinct databases."""
+    url, taxonomy, dataset, context, engine = setup
+    other = make_url(url).database.upper()
+    with _admin(engine) as conn:
+        conn.execute(text(f'create database "{other}"'))
+    try:
+        monkeypatch.delenv("CALITRANS_ALLOW_QA_DATA", raising=False)
+        monkeypatch.delenv("CALITRANS_QA_DATABASE_IDENTITY", raising=False)
+        variant = make_url(url).set(database=other).render_as_string(hide_password=False)
+        with pytest.raises(EvaluationTargetError, match="case-sensitive"):
+            conditions.run_database(dataset, taxonomy, context, variant, scenarios=("unique",))
+        assert _evaluator_databases(engine) == []
+    finally:
+        _drop_all(engine, [other])
 
 
 def test_context_evaluation_reproduces_committed_results_with_verified_cleanup(setup, capsys):

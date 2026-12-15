@@ -4,44 +4,63 @@ The evaluator never writes to the acknowledged scratch database and never
 infers row ownership. Instead:
 
 1. The acknowledged URL must pass the certification harness's unchanged gate
-   (``require_scratch_database_url``) and carry no connection parameter
-   that could route elsewhere (only db_client's QA allow-list of query
-   parameters is accepted). Both connection URLs are rebuilt from that
-   sanitized configuration; the acknowledged one is used only as an
-   administrative connection and must report it is connected there.
-2. A new database with a random, never-reused name
-   (``calitrans_ineval_disposable_<token>``, carrying the disposable marker) is created
-   from ``template0``. Cleanup responsibility starts the moment CREATE
-   DATABASE succeeds (the name did not exist, so this run made it): its oid
-   is recorded and it is labelled with the token. An existing database of
-   that name is refused; nothing is ever reused.
-3. The new database must report ``current_database()`` equal to the
-   generated name, be on the same server instance as the acknowledged one
-   (postmaster start time, port, version and, where readable, the system
-   identifier) and be empty before anything is written.
-4. On exit, after success or failure, the database is dropped whole when it
-   is still the one this run created (same oid, and no label other than this
-   run's token); its absence is verified. Nothing else is ever dropped.
+   (``require_scratch_database_url``) and, at this boundary, match the
+   acknowledged identity exactly: PostgreSQL database names are
+   case-sensitive, whatever the optional QA guard does. It must carry no
+   connection parameter that could route elsewhere (only db_client's QA
+   allow-list of query parameters is accepted), and no libpq routing
+   environment variable (PGHOSTADDR, PGHOST, PGSERVICE, ...) may be set
+   before the first connection. Both connection URLs are rebuilt from that
+   sanitized configuration.
+2. The administrative connection must report the acknowledged server
+   address, port and ``current_database()``; it is used only to create and
+   drop the evaluator's database.
+3. A new database with a random, never-reused name
+   (``calitrans_ineval_disposable_<token>``, carrying the disposable marker)
+   is created from ``template0``, its oid is recorded, and it is labelled
+   with the token. An existing database of that name is refused.
+4. The new database must report ``current_database()`` equal to the
+   generated name, be on the same server instance and address as the
+   acknowledged one (postmaster start time, address, port, version and,
+   where readable, the system identifier) and be empty before anything is
+   written.
+5. On exit, after success or failure, the database is dropped only when its
+   recorded oid is known and the database under its name still has that
+   oid. Otherwise (oid never recorded, renamed, replaced) every database is
+   preserved and cleanup is reported unresolved: added as a note to the
+   original failure, or raised as CleanupUnresolvedError when the run
+   itself succeeded. Nothing else is ever dropped.
 """
 from __future__ import annotations
 
+import os
 import secrets
 from contextlib import contextmanager
 
 LABEL_PREFIX = "calitrans-inbox-eval:"
 NAME_PREFIX = "calitrans_ineval_disposable_"
+IDENTITY_ENV_VAR = "INBOX_CERTIFICATION_DATABASE_IDENTITY"
+# libpq reads these when a parameter is not given explicitly (PGHOSTADDR even
+# when host is given), so they could redirect the administrative connection.
+ROUTING_ENV = ("PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR",
+               "PGOPTIONS", "PGTARGETSESSIONATTRS", "PGLOADBALANCEHOSTS")
 
 
 class EvaluationTargetError(RuntimeError):
     """The evaluation target is not a fresh, evaluator-owned database."""
 
 
+class CleanupUnresolvedError(EvaluationTargetError):
+    """The evaluator database could not be proven to be the one this run
+    created, so it was preserved for manual review."""
+
+
 def _instance(conn) -> dict:
     from sqlalchemy import text
 
     identity = dict(conn.execute(text(
-        "select pg_postmaster_start_time()::text as started, inet_server_port() as port, "
-        "current_setting('server_version_num') as version")).mappings().one())
+        "select pg_postmaster_start_time()::text as started, host(inet_server_addr()) as address, "
+        "inet_server_port() as port, current_setting('server_version_num') as version")).mappings().one())
     try:
         identity["system_identifier"] = str(conn.execute(
             text("select system_identifier from pg_control_system()")).scalar())
@@ -53,6 +72,37 @@ def _instance(conn) -> dict:
 
 def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+
+
+def require_exact_acknowledgement(url) -> None:
+    """The acknowledged identity must name this database exactly. Host names
+    compare case-insensitively; database names, as in PostgreSQL, do not."""
+    expected = os.environ.get(IDENTITY_ENV_VAR, "").strip()
+    host_port, _, database = expected.rpartition("/")
+    actual_host_port = f"{url.host.lower()}:{url.port}"
+    if host_port.lower() != actual_host_port or database != url.database:
+        raise EvaluationTargetError(
+            f"{IDENTITY_ENV_VAR} does not name this database exactly (database names are case-sensitive); "
+            "nothing was written")
+
+
+def require_no_routing_environment() -> None:
+    present = [name for name in ROUTING_ENV if os.environ.get(name)]
+    if present:
+        raise EvaluationTargetError("libpq routing environment variables are set (" + ", ".join(present)
+                                    + "); they can redirect the connection. Nothing was written.")
+
+
+def expected_addresses(url) -> set:
+    """Server addresses the acknowledged host denotes."""
+    import ipaddress
+    import socket
+
+    try:
+        return {ipaddress.ip_address(url.host)}
+    except ValueError:
+        return {ipaddress.ip_address(info[4][0])
+                for info in socket.getaddrinfo(url.host, url.port, type=socket.SOCK_STREAM)}
 
 
 def sanitized_connection(acknowledged_url: str):
@@ -90,6 +140,26 @@ def require_current_database(conn, expected: str) -> None:
         raise EvaluationTargetError("connected to a different database than the one validated; nothing was written")
 
 
+def _cleanup(conn, name: str, created_oid, audit: dict) -> str | None:
+    """Drop the evaluator database only when its recorded oid still holds its
+    name. Returns why cleanup is unresolved, or None."""
+    from sqlalchemy import text
+
+    if created_oid is None:
+        return "the created database's oid was never recorded, so ownership cannot be proven"
+    holder = conn.execute(text("select oid from pg_database where datname = :n"), {"n": name}).scalar()
+    if holder == created_oid:
+        conn.execute(text(f"drop database {_quote(name)} with (force)"))
+        audit["dropped"] = True
+    ours_remaining = conn.execute(text("select datname from pg_database where oid = :o"), {"o": created_oid}).scalar()
+    audit["absent_after_drop"] = ours_remaining is None
+    if ours_remaining is not None:
+        return f"the created database is now named {ours_remaining!r}"
+    if holder is not None and holder != created_oid:
+        return "a different database now holds the evaluator database's name"
+    return None
+
+
 @contextmanager
 def evaluator_database(acknowledged_url: str, *, token: str | None = None):
     """Yield ``(url, audit)`` for a freshly created database; drop it on exit."""
@@ -99,6 +169,9 @@ def evaluator_database(acknowledged_url: str, *, token: str | None = None):
     from tests.integration.operations_inbox.harness import require_scratch_database_url
 
     acknowledged = sanitized_connection(require_scratch_database_url(acknowledged_url))
+    require_exact_acknowledgement(acknowledged)
+    require_no_routing_environment()
+    addresses = expected_addresses(acknowledged)
     token = token or secrets.token_hex(6)
     if not token.isalnum() or len(token) > 24:
         raise EvaluationTargetError("invalid evaluator database token")
@@ -108,11 +181,17 @@ def evaluator_database(acknowledged_url: str, *, token: str | None = None):
     admin = create_engine(acknowledged, poolclass=NullPool, isolation_level="AUTOCOMMIT", future=True)
     created = False
     created_oid = None
-    audit = {"created": False, "dropped": False, "absent_after_drop": False}
+    original = None
+    audit = {"created": False, "dropped": False, "absent_after_drop": False, "unresolved": None}
     try:
         with admin.connect() as conn:
             require_current_database(conn, acknowledged.database)
             server = _instance(conn)
+            import ipaddress
+            if (server["address"] is None or ipaddress.ip_address(server["address"]) not in addresses
+                    or server["port"] != acknowledged.port):
+                raise EvaluationTargetError("the administrative connection reached a different server address or "
+                                            "port than acknowledged; nothing was written")
             if conn.execute(text("select count(*) from pg_database where datname = :n"), {"n": name}).scalar():
                 raise EvaluationTargetError("an evaluation database with this name already exists; "
                                             "evaluation targets are never reused. Nothing was written.")
@@ -122,7 +201,6 @@ def evaluator_database(acknowledged_url: str, *, token: str | None = None):
                 raise EvaluationTargetError(
                     "could not create an evaluator-owned database (the acknowledged role needs CREATEDB); "
                     "nothing was written") from exc
-            # CREATE DATABASE succeeded on a name that did not exist: this run owns it from here on.
             created = audit["created"] = True
             created_oid = conn.execute(text("select oid from pg_database where datname = :n"), {"n": name}).scalar()
             conn.execute(text(f"comment on database {_quote(name)} is :label"), {"label": label})
@@ -140,20 +218,26 @@ def evaluator_database(acknowledged_url: str, *, token: str | None = None):
         finally:
             fresh.dispose()
         yield target.render_as_string(hide_password=False), audit
+    except BaseException as exc:
+        original = exc
+        raise
     finally:
+        problem = None
         if created:
-            with admin.connect() as conn:
-                row = conn.execute(text(
-                    "select oid, shobj_description(oid, 'pg_database') from pg_database where datname = :n"),
-                    {"n": name}).first()
-                ours = (row is not None and (created_oid is None or row[0] == created_oid)
-                        and row[1] in (None, label))
-                if ours:
-                    conn.execute(text(f"drop database {_quote(name)} with (force)"))
-                    audit["dropped"] = True
-                audit["absent_after_drop"] = not conn.execute(
-                    text("select count(*) from pg_database where datname = :n"), {"n": name}).scalar()
+            try:
+                with admin.connect() as conn:
+                    problem = _cleanup(conn, name, created_oid, audit)
+            except Exception as exc:  # keep the original failure; report this one
+                problem = f"cleanup failed ({type(exc).__name__})"
         admin.dispose()
+        if problem:
+            audit["unresolved"] = problem
+            message = (f"evaluator database cleanup unresolved for {name}: {problem}. "
+                       "Every database was preserved for manual review.")
+            if original is not None:
+                original.add_note(message)
+            else:
+                raise CleanupUnresolvedError(message)
 
 
 _QA_ALLOW = "CALITRANS_ALLOW_QA_DATA"

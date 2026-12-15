@@ -292,3 +292,36 @@ def test_sanitized_connection_keeps_only_allowed_parameters_and_case():
     assert (url.host, url.port, url.database, dict(url.query)) == (
         "127.0.0.1", 55432, "Calitrans_Disposable_X", {"sslmode": "disable"})
     assert url.set(database="calitrans_ineval_disposable_ab").database == "calitrans_ineval_disposable_ab"
+
+
+@pytest.mark.parametrize("acknowledged,url,accepted", [
+    ("127.0.0.1:55432/calitrans_disposable_x", "postgresql://u@127.0.0.1:55432/calitrans_disposable_x", True),
+    ("LOCALHOST:55432/calitrans_disposable_x", "postgresql://u@localhost:55432/calitrans_disposable_x", True),
+    ("127.0.0.1:55432/calitrans_disposable_x", "postgresql://u@127.0.0.1:55432/CALITRANS_DISPOSABLE_X", False),
+    ("127.0.0.1:55432/Calitrans_Disposable_X", "postgresql://u@127.0.0.1:55432/calitrans_disposable_x", False),
+    ("127.0.0.1:55432/calitrans_disposable_x", "postgresql://u@127.0.0.1:55433/calitrans_disposable_x", False),
+])
+def test_acknowledgement_is_exact_and_case_sensitive_for_database_names(monkeypatch, acknowledged, url, accepted):
+    from sqlalchemy.engine import make_url
+
+    from evaluation.inbox_eval.fresh_database import EvaluationTargetError, require_exact_acknowledgement
+
+    monkeypatch.setenv("INBOX_CERTIFICATION_DATABASE_IDENTITY", acknowledged)
+    if accepted:
+        require_exact_acknowledgement(make_url(url))
+    else:
+        with pytest.raises(EvaluationTargetError, match="case-sensitive"):
+            require_exact_acknowledgement(make_url(url))
+
+
+@pytest.mark.parametrize("variable", ["PGHOSTADDR", "PGHOST", "PGPORT", "PGDATABASE", "PGSERVICE",
+                                      "PGSERVICEFILE", "PGSYSCONFDIR", "PGOPTIONS", "PGTARGETSESSIONATTRS"])
+def test_routing_environment_is_refused_by_name(monkeypatch, variable):
+    from evaluation.inbox_eval.fresh_database import ROUTING_ENV, EvaluationTargetError, require_no_routing_environment
+
+    for name in ROUTING_ENV:
+        monkeypatch.delenv(name, raising=False)
+    require_no_routing_environment()
+    monkeypatch.setenv(variable, "10.255.255.1")
+    with pytest.raises(EvaluationTargetError, match=variable):
+        require_no_routing_environment()
