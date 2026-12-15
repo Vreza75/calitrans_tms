@@ -136,6 +136,14 @@ def to_json(report: dict) -> str:
     return json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
 
 
+def _ordered(section: dict) -> list:
+    """Label order for tables: the stored macro_labels (taxonomy order), then
+    any other label alphabetically. Independent of dictionary order, so a
+    fresh run and the saved JSON render identically."""
+    labels = list(section["macro_labels"])
+    return labels + sorted(label for label in section["per_class"] if label not in labels)
+
+
 def _pct(value) -> str:
     return f"{value * 100:.1f}%"
 
@@ -191,12 +199,14 @@ def to_markdown(report: dict) -> str:
               "| Intent | Support | Predicted | Precision | Recall | F1 |",
               "| --- | --- | --- | --- | --- | --- |"]
     new = set(r["intents_without_pipeline_type"])
-    for label, c in r["intent"]["per_class"].items():
+    for label in _ordered(r["intent"]):
+        c = r["intent"]["per_class"][label]
         name = f"`{label}`" + (" *new*" if label in new else "")
         lines.append(f"| {name} | {c['support']} | {c['predicted']} | {c['precision']:.3f} | {c['recall']:.3f} | {c['f1']:.3f} |")
     lines += ["", "## Per department", "", "| Department | Support | Predicted | Precision | Recall | F1 |",
               "| --- | --- | --- | --- | --- | --- |"]
-    for label, c in r["routing"]["per_class"].items():
+    for label in _ordered(r["routing"]):
+        c = r["routing"]["per_class"][label]
         lines.append(f"| {label} | {c['support']} | {c['predicted']} | {c['precision']:.3f} | {c['recall']:.3f} | {c['f1']:.3f} |")
     lines += ["", "## Intent confusion matrix", "",
               "Rows are labelled intents; each cell lists what the pipeline predicted and how often. "

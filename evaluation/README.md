@@ -4,7 +4,7 @@ Measures the current classification and routing pipeline against labelled messag
 
 ```bash
 python scripts/evaluate_inbox.py           # writes results/inbox_synthetic_v1/results.json and results.md
-python scripts/evaluate_inbox.py --check   # exit 1 if a fresh run differs from the committed results
+python scripts/evaluate_inbox.py --check   # exit 1 if results.json or results.md differ from a fresh run
 ```
 
 ## Layout

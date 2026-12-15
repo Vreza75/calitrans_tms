@@ -3,7 +3,7 @@
 Usage (from the repository root):
 
     python scripts/evaluate_inbox.py            # write results.json and results.md
-    python scripts/evaluate_inbox.py --check    # recompute; exit 1 if results differ
+    python scripts/evaluate_inbox.py --check    # recompute; exit 1 if results.json or results.md differ
 
 Runs the current Operations Inbox pipeline over a labelled dataset with every
 network and database connection blocked. Importing the application may load
@@ -56,7 +56,15 @@ def main(argv=None) -> int:
             print("FAIL  results differ from the committed results.json; re-run without --check "
                   "and review the change", file=sys.stderr)
             return 1
-        print("OK    results match the committed results.json")
+        # The Markdown is rendered from these results at the recorded code
+        # revision, so a stale or hand-edited results.md is caught too.
+        markdown_path = output / "results.md"
+        expected_markdown = report_module.to_markdown({**result, "code_revision": committed["code_revision"]})
+        if not markdown_path.exists() or markdown_path.read_text(encoding="utf-8") != expected_markdown:
+            print("FAIL  results.md does not match the rendering of results.json; re-render it and review "
+                  "the change", file=sys.stderr)
+            return 1
+        print("OK    results.json and results.md match a fresh run")
         return 0
     output.mkdir(parents=True, exist_ok=True)
     (output / "results.json").write_text(report_module.to_json(result), encoding="utf-8")
