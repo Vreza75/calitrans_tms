@@ -110,3 +110,89 @@ def test_evaluator_load_keys_cover_every_seedable_load(setup):
     ids, bookings = evaluator_load_keys(context)
     assert set(ids) == {1001, 1002, 1003, 1004, 9001, 9002, 9003}
     assert ("HOU8847201" in bookings) and ("HOU7700101" in bookings)
+
+
+ALLOWED = "postgresql://u:p@127.0.0.1:55432/calitrans_disposable_x"
+
+
+@pytest.mark.parametrize("connect", [
+    # Final P2-01 finding B: a conflicting hostaddr routes libpq elsewhere.
+    lambda pg: pg.connect(host="127.0.0.1", hostaddr="10.255.255.1", port=55432,
+                          dbname="calitrans_disposable_x", user="u", connect_timeout=1),
+    lambda pg: pg.connect("host=127.0.0.1 hostaddr=10.255.255.1 port=55432 dbname=calitrans_disposable_x user=u"),
+    lambda pg: pg.connect("postgresql://u@127.0.0.1:55432/calitrans_disposable_x?hostaddr=10.255.255.1"),
+    lambda pg: pg.connect("host=127.0.0.1 port=55432 dbname=calitrans_disposable_x user=u", hostaddr="10.255.255.1"),
+    lambda pg: pg.connect(host="127.0.0.1", hostaddr="localhost", port=55432, dbname="calitrans_disposable_x"),
+    # Other routing parameters and DSN variations.
+    lambda pg: pg.connect(host="127.0.0.1", port=55432, dbname="calitrans_disposable_x", service="prod"),
+    lambda pg: pg.connect("service=prod host=127.0.0.1 port=55432 dbname=calitrans_disposable_x"),
+    lambda pg: pg.connect("host=127.0.0.1,db.example.com port=55432,5432 dbname=calitrans_disposable_x"),
+    lambda pg: pg.connect("postgresql://u@127.0.0.1:55432,db.example.com:5432/calitrans_disposable_x"),
+    lambda pg: pg.connect("host=127.0.0.1 port=55432 dbname=calitrans_disposable_x target_session_attrs=any"),
+    lambda pg: pg.connect("host=127.0.0.1 port=55432 dbname=calitrans_disposable_x", host="db.example.com"),
+    lambda pg: pg.connect("host=127.0.0.1 port=55432 dbname=calitrans_disposable_x", dbname="production"),
+    lambda pg: pg.connect(host="127.0.0.1", port=55432, dbname="calitrans_disposable_x", database="production"),
+    lambda pg: pg.connect("this is not a dsn"),
+    lambda pg: pg.connect(b"host=127.0.0.1 port=55432 dbname=calitrans_disposable_x"),
+    # Missing parameters would fall back to libpq defaults and environment.
+    lambda pg: pg.connect("dbname=calitrans_disposable_x"),
+    lambda pg: pg.connect(host="127.0.0.1", dbname="calitrans_disposable_x"),
+    lambda pg: pg.connect(""),
+])
+def test_database_guard_refuses_conflicting_or_unrecognized_routing(connect):
+    import psycopg2
+
+    attempts = {}
+    with database_only(attempts, ALLOWED):
+        with pytest.raises(OfflineAccessBlocked):
+            connect(psycopg2)
+    assert attempts["database"] == 1 and attempts["driver_allowed"] == 0
+
+
+def test_database_guard_refuses_sqlalchemy_routing_overrides():
+    """URL query parameters and connect_args reach the driver gate."""
+    from sqlalchemy import create_engine
+
+    attempts = {}
+    with database_only(attempts, ALLOWED):
+        with pytest.raises(OfflineAccessBlocked):
+            create_engine(ALLOWED + "?hostaddr=10.255.255.1").connect()
+        with pytest.raises(OfflineAccessBlocked):
+            create_engine(ALLOWED, connect_args={"hostaddr": "10.255.255.1"}).connect()
+        with pytest.raises(OfflineAccessBlocked):
+            create_engine(ALLOWED + "?service=prod").connect()
+    assert attempts["database"] == 3 and attempts["driver_allowed"] == 0
+
+
+@pytest.mark.parametrize("variable", ["PGHOSTADDR", "PGSERVICE", "PGHOST", "PGPORT", "PGDATABASE", "PGSERVICEFILE"])
+def test_database_guard_removes_and_refuses_routing_environment(monkeypatch, variable):
+    import os
+
+    import psycopg2
+
+    monkeypatch.setenv(variable, "10.255.255.1")
+    attempts = {}
+    with database_only(attempts, ALLOWED):
+        assert variable not in os.environ  # libpq cannot read it during the run
+        os.environ[variable] = "10.255.255.1"  # set again by code under evaluation
+        try:
+            with pytest.raises(OfflineAccessBlocked):
+                psycopg2.connect(host="127.0.0.1", port=55432, dbname="calitrans_disposable_x", user="u")
+        finally:
+            del os.environ[variable]
+    assert os.environ[variable] == "10.255.255.1"  # restored afterwards
+    assert attempts["database"] == 1
+
+
+@pytest.mark.parametrize("args,kwargs", [
+    ((), {"host": "127.0.0.1", "port": 55432, "dbname": "calitrans_disposable_x", "user": "u", "password": "p"}),
+    (("host=127.0.0.1 port=55432 dbname=calitrans_disposable_x user=u",), {}),
+    (("postgresql://u:p@127.0.0.1:55432/calitrans_disposable_x?connect_timeout=5",), {}),
+    # db_client.get_engine pins hostaddr to the validated loopback host itself.
+    ((), {"host": "127.0.0.1", "hostaddr": "127.0.0.1", "port": "55432", "database": "calitrans_disposable_x"}),
+    (("host=127.0.0.1 port=55432 dbname=calitrans_disposable_x",), {"hostaddr": "127.0.0.1", "sslmode": "disable"}),
+])
+def test_driver_target_accepts_only_the_exact_allowed_target(args, kwargs):
+    from evaluation.inbox_eval.offline import _identity, driver_target
+
+    assert driver_target(args, kwargs, "127.0.0.1") == _identity("127.0.0.1", 55432, "calitrans_disposable_x")
