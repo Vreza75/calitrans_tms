@@ -1,0 +1,53 @@
+{
+  "taxonomy_id": "calitrans-inbox",
+  "version": "1.0.0",
+  "status": "approved by the owner (Vreza75) on 2026-12-15 in the EI-EVAL-01A task conversation",
+  "description": "Primary intent of the current message (not quoted history), the department that should act on it, and attributes. Canonical, machine-readable taxonomy for evaluation. docs/email_intelligence/TAXONOMY_V1.md explains each entry.",
+  "departments": [
+    "Dispatch",
+    "Customer Service",
+    "Accounting",
+    "Sales",
+    "Management",
+    "Archive",
+    "Human Review"
+  ],
+  "intents": [
+    {"id": "new_booking", "group": "dispatch", "en": "New booking", "es": "Nueva reserva", "department": "Dispatch", "pipeline_type": "New Booking", "beie_intent": "action_request"},
+    {"id": "booking_update", "group": "dispatch", "en": "Booking update", "es": "Actualización de reserva", "department": "Dispatch", "pipeline_type": "Booking Update", "beie_intent": "change_request"},
+    {"id": "appointment_change", "group": "dispatch", "en": "Appointment or terminal change", "es": "Cambio de cita o terminal", "department": "Dispatch", "pipeline_type": "Appointment Update", "beie_intent": "change_request"},
+    {"id": "cancellation", "group": "dispatch", "en": "Cancellation", "es": "Cancelación", "department": "Dispatch", "pipeline_type": "Cancellation", "beie_intent": "cancellation"},
+    {"id": "status_request", "group": "dispatch", "en": "Driver or delivery status request", "es": "Solicitud de estatus", "department": "Dispatch", "pipeline_type": null, "beie_intent": "information_request"},
+    {"id": "document_request", "group": "dispatch", "en": "POD or document request", "es": "Solicitud de POD o documentos", "department": "Dispatch", "pipeline_type": "POD Request", "beie_intent": "action_request"},
+    {"id": "driver_issue", "group": "dispatch", "en": "Driver or truck issue", "es": "Problema con chofer o camión", "department": "Dispatch", "pipeline_type": "Driver Issue", "beie_intent": "issue_report"},
+    {"id": "port_issue", "group": "dispatch", "en": "Port or terminal issue", "es": "Problema en puerto o terminal", "department": "Dispatch", "pipeline_type": "Port Issue", "beie_intent": "issue_report"},
+    {"id": "missing_information", "group": "dispatch", "en": "Missing information", "es": "Información faltante", "department": "Customer Service", "pipeline_type": "Missing Information", "beie_intent": "information_request"},
+    {"id": "quote_request", "group": "commercial", "en": "Quote request", "es": "Solicitud de cotización", "department": "Sales", "pipeline_type": "Quote Request", "beie_intent": "information_request"},
+    {"id": "service_inquiry", "group": "commercial", "en": "Service inquiry", "es": "Consulta de servicio", "department": "Sales", "pipeline_type": null, "beie_intent": "information_request"},
+    {"id": "invoice", "group": "accounting", "en": "Invoice or billing request", "es": "Factura o solicitud de facturación", "department": "Accounting", "pipeline_type": "Billing", "beie_intent": "action_request"},
+    {"id": "payment_inquiry", "group": "accounting", "en": "Payment inquiry", "es": "Consulta de pago", "department": "Accounting", "pipeline_type": null, "beie_intent": "information_request"},
+    {"id": "billing_dispute", "group": "accounting", "en": "Billing dispute", "es": "Disputa de facturación", "department": "Accounting", "pipeline_type": null, "beie_intent": "issue_report"},
+    {"id": "complaint", "group": "management", "en": "Customer complaint", "es": "Queja del cliente", "department": "Management", "pipeline_type": null, "beie_intent": "issue_report"},
+    {"id": "business_correspondence", "group": "management", "en": "General business correspondence", "es": "Correspondencia general", "department": "Management", "pipeline_type": "Business Communication", "beie_intent": "status_update"},
+    {"id": "general_request", "group": "customer_service", "en": "Other customer request", "es": "Otra solicitud del cliente", "department": "Customer Service", "pipeline_type": "Customer Request", "beie_intent": "action_request"},
+    {"id": "no_action", "group": "archive", "en": "No action or FYI", "es": "Sin acción o informativo", "department": "Archive", "pipeline_type": "No Action / FYI", "beie_intent": "status_update"},
+    {"id": "spam", "group": "archive", "en": "Spam or marketing", "es": "Spam o publicidad", "department": "Archive", "pipeline_type": "Spam/Marketing", "beie_intent": "other"}
+  ],
+  "attributes": {
+    "language": {"values": ["en", "es", "mixed"], "description": "Language of the current message only. mixed = both languages in the current message."},
+    "critical": {"type": "boolean", "description": "Same-business-day operational or commercial risk; see TAXONOMY_V1.md."},
+    "escalate": {"type": "boolean", "description": "Management (Margie) must see it: complaints, billing disputes, legal or insurance matters, and critical exceptions that put service or charges at risk."},
+    "needs_review": {"type": "boolean", "description": "A labeller cannot assign one primary intent or department from the message alone. Expected department is then Human Review."},
+    "secondary_intents": {"type": "list of intent ids", "description": "Other intents in the same current message, in order of appearance."}
+  },
+  "pipeline_department_map": {
+    "Dispatch": "Dispatch",
+    "Customer Service": "Customer Service",
+    "Accounting": "Accounting",
+    "Sales": "Sales",
+    "Management": "Management",
+    "Human Review": "Human Review",
+    "Archive / FYI": "Archive",
+    "Spam": "Archive"
+  }
+}
