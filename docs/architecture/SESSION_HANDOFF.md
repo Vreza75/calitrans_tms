@@ -1,5 +1,18 @@
 # Session Handoff
 
+## EI-EVAL-01B context-aware evaluation (2026-12-15)
+
+Branch `feat/ei-eval-01b` from master `f3c054c`. Requirements reference: EI-GAP-01 and taxonomy v1. Project-native equivalents of toolkit PB-001, PB-002, PB-003 and PB-005; the toolkit is not adopted.
+
+- **What it does:** `python scripts/evaluate_inbox_context.py` compares offline, controlled-match and database-aware conditions on the 71 synthetic messages. It needs an acknowledged disposable PostgreSQL database; details are in [evaluation/README.md](../../evaluation/README.md).
+- **Results** ([results.md](../../evaluation/results/inbox_synthetic_v1_context/results.md)):
+    - Intent accuracy: 39.4% offline, 42.2% controlled, 40.8% database.
+    - Routing accuracy: 60.6% in all three.
+    - Messages referring to a load and called New Booking: 13, 8 and 11 of 33.
+    - Correct load links: 17 of 33 in the database condition, all `needs_confirmation`, none authorized.
+- **Analysis:** observations and hypotheses are in [analysis/inbox_synthetic_v1_context.md](../email_intelligence/analysis/inbox_synthetic_v1_context.md).
+- **Unchanged:** the EI-EVAL-01A baseline (reproduced exactly) and every production rule. The run made 0 mutations, and cleanup was verified.
+
 ## EI-EVAL-01A synthetic evaluation baseline (2026-12-15)
 
 Branch `feat/ei-eval-01a` from master `a18e0f4`. Requirements reference: the accepted EI-GAP-01 assessment. Project-native equivalents of toolkit PB-005, PB-001 and PB-003; the toolkit is not adopted.
