@@ -12,7 +12,9 @@ the database name and a matching acknowledged identity). The run applies the
 migrations, seeds synthetic customers and loads per message, keeps the
 database read-only while the pipeline runs, fingerprints every table before
 and after each message, and removes its seed data afterwards. No network
-access and no other database is allowed. Execution time is printed only.
+access and no other database is allowed. The PostgreSQL version is recorded
+as environment metadata and excluded from the --check comparison. Execution
+time is printed only.
 """
 from __future__ import annotations
 
@@ -74,8 +76,10 @@ def main(argv=None) -> int:
     attempts = {"offline": dict(sorted(offline_attempts.items())),
                 "controlled": dict(sorted(controlled_attempts.items())),
                 **{f"database:{name}": a for name, a in audit.pop("blocked_access_attempts").items()}}
+    environment = {"postgresql_major": audit.pop("postgresql_major")}
     report = comparison.build_report(dataset, taxonomy, context, runs, audit, attempts,
-                                     output_dir_relative=str(output.relative_to(REPO_ROOT)) + "/")
+                                     output_dir_relative=str(output.relative_to(REPO_ROOT)) + "/",
+                                     environment=environment)
     for name, seconds in timings.items():
         print(f"time  {name}: {seconds:.1f} s (measured)")
     if not audit["cleanup"]["verified"] or audit["mutations_detected"]:
@@ -86,7 +90,7 @@ def main(argv=None) -> int:
         if comparison.comparable(committed) != comparison.comparable(report):
             print("FAIL  results differ from the committed results.json", file=sys.stderr)
             return 1
-        expected_md = comparison.to_markdown({**report, "code_revision": committed["code_revision"]})
+        expected_md = comparison.to_markdown(comparison.with_metadata_of(report, committed))
         if (output / "results.md").read_text(encoding="utf-8") != expected_md:
             print("FAIL  results.md does not match the rendering of results.json", file=sys.stderr)
             return 1

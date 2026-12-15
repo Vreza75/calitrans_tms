@@ -67,3 +67,20 @@ def test_database_guard_allows_only_the_disposable_target():
         with pytest.raises(OfflineAccessBlocked):
             socket.create_connection(("example.com", 443))
     assert attempts["database"] == 2 and attempts["network"] == 1 and attempts["database_allowed"] == 0
+
+
+def test_result_equivalence_ignores_environment_but_not_results():
+    """P2-02: the same business results compare equal whatever PostgreSQL
+    version produced them; a changed prediction still fails."""
+    import copy
+
+    from evaluation.inbox_eval import comparison
+
+    report = {"code_revision": {"git_sha": "a"}, "environment": {"postgresql_major": 16},
+              "items": [{"id": "x", "predictions": {"offline": {"intent": "invoice"}}}]}
+    other = copy.deepcopy(report)
+    other["environment"]["postgresql_major"] = 17
+    other["code_revision"]["git_sha"] = "b"
+    assert comparison.comparable(report) == comparison.comparable(other)
+    other["items"][0]["predictions"]["offline"]["intent"] = "spam"
+    assert comparison.comparable(report) != comparison.comparable(other)

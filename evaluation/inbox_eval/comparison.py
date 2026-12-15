@@ -165,7 +165,8 @@ def baseline_check(offline_rows: list[dict]) -> dict:
 
 
 def build_report(dataset: Dataset, taxonomy: Taxonomy, context: Context, conditions: dict,
-                 database_audit: dict, attempts: dict, *, output_dir_relative: str) -> dict:
+                 database_audit: dict, attempts: dict, *, output_dir_relative: str,
+                 environment: dict | None = None) -> dict:
     per_item = []
     for item in dataset.items:
         entry = {"id": item["id"], "gold": item["labels"],
@@ -176,6 +177,9 @@ def build_report(dataset: Dataset, taxonomy: Taxonomy, context: Context, conditi
     report = {
         "evaluation": "EI-EVAL-01B context-aware classification, matching and routing comparison",
         "code_revision": code_revision(output_dir_relative),
+        # Where the results were produced. Recorded, but not part of result
+        # equivalence: the same predictions must hold on PostgreSQL 16 and 17.
+        "environment": dict(sorted((environment or {}).items())),
         "dataset": {"id": dataset.dataset_id, "version": dataset.version, "sha256": dataset.sha256,
                     "items": len(dataset.items)},
         "taxonomy": {"version": taxonomy.version, "sha256": taxonomy.sha256},
@@ -221,7 +225,8 @@ def to_markdown(report: dict) -> str:
         f"SHA-256 `{report['seed_context']['sha256']}` |",
         f"| EI-EVAL-01A baseline | `{report['baseline']['file']}` (SHA-256 `{report['baseline']['sha256']}`); "
         f"offline condition reproduces it: {'yes' if report['baseline']['offline_condition_reproduces_baseline'] else 'NO'} |",
-        f"| Database | PostgreSQL {db['server_major']}, disposable; {db['messages_checked']} message runs; "
+        f"| Database | PostgreSQL {report['environment'].get('postgresql_major', 'unknown')} (where these results "
+        f"were generated), disposable; {db['messages_checked']} message runs; "
         f"mutations detected {db['mutations_detected']}; read-only rejections {db['read_only_rejections']}; "
         f"cleanup verified: {'yes' if db['cleanup']['verified'] else 'NO'} |",
         "",
@@ -301,8 +306,18 @@ def to_markdown(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+METADATA_KEYS = ("code_revision", "environment")
+
+
 def comparable(report: dict) -> dict:
-    return {key: value for key, value in report.items() if key != "code_revision"}
+    """The report without where and from which revision it was produced:
+    the business results that must reproduce on any supported environment."""
+    return {key: value for key, value in report.items() if key not in METADATA_KEYS}
+
+
+def with_metadata_of(report: dict, committed: dict) -> dict:
+    """A fresh report carrying the committed metadata, for rendering checks."""
+    return {**report, **{key: committed[key] for key in METADATA_KEYS if key in committed}}
 
 
 def to_json(report: dict) -> str:

@@ -207,7 +207,7 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
             for name in customers:
                 conn.execute(text("insert into customers (company_name) values (:n)"), {"n": name})
             conn.execute(text(f'alter database "{database_name}" set default_transaction_read_only = on'))
-            audit["server_major"] = int(conn.execute(text("show server_version_num")).scalar()) // 10000
+            server_major = int(conn.execute(text("show server_version_num")).scalar()) // 10000
         for scenario in scenarios:
             rows, attempts = [], {}
             for item in dataset.items:
@@ -248,4 +248,5 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
         admin.dispose()
     audit["cleanup"]["verified"] = not any(audit["cleanup"].values())
     audit["blocked_access_attempts"] = attempts_by_scenario
+    audit["postgresql_major"] = server_major  # environment metadata, not a result
     return results, audit
