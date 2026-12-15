@@ -227,3 +227,33 @@ def test_qa_guard_identity_is_inert_when_the_guard_is_off(monkeypatch):
     monkeypatch.delenv("CALITRANS_QA_DATABASE_IDENTITY", raising=False)
     with qa_guard_identity(ACKNOWLEDGED, EVALUATOR):
         assert "CALITRANS_QA_DATABASE_IDENTITY" not in os.environ
+
+
+CASE_VARIANT = "CALITRANS_DISPOSABLE_X"
+
+
+@pytest.mark.parametrize("connect", [
+    lambda pg: pg.connect(host="127.0.0.1", port=55432, dbname=CASE_VARIANT, user="u"),
+    lambda pg: pg.connect(f"postgresql://u@127.0.0.1:55432/{CASE_VARIANT}"),
+    lambda pg: pg.connect(f"host=127.0.0.1 port=55432 dbname={CASE_VARIANT} user=u"),
+])
+def test_database_guard_treats_database_names_case_sensitively(connect):
+    """Boundary review B: PostgreSQL database names are case-sensitive, so a
+    database differing only by case is another database and is refused."""
+    import psycopg2
+
+    attempts = {}
+    with database_only(attempts, ALLOWED):
+        with pytest.raises(OfflineAccessBlocked):
+            connect(psycopg2)
+    assert attempts["database"] == 1 and attempts["driver_allowed"] == 0
+
+
+def test_sqlalchemy_gate_treats_database_names_case_sensitively():
+    from sqlalchemy import create_engine
+
+    attempts = {}
+    with database_only(attempts, ALLOWED):
+        with pytest.raises(OfflineAccessBlocked):
+            create_engine(f"postgresql://u:p@127.0.0.1:55432/{CASE_VARIANT}").connect()
+    assert attempts["database"] == 1

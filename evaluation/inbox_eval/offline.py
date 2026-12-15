@@ -69,7 +69,8 @@ def offline(attempts: dict):
 
 
 def _identity(host, port, database) -> tuple:
-    return (str(host or "").lower(), str(port or 5432), str(database or "").lower())
+    # Host names are case-insensitive; PostgreSQL database names are not.
+    return (str(host or "").lower(), str(port or 5432), str(database or ""))
 
 
 # Direct-driver connection parameters the gate understands. Anything else
