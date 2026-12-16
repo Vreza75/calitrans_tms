@@ -30,10 +30,12 @@ Each concern lives apart and changes on its own:
 ## Context-aware evaluation (EI-EVAL-01B)
 
 ```bash
-# needs an acknowledged disposable PostgreSQL database (the certification harness's gate)
-INBOX_CERTIFICATION_DATABASE_URL=... INBOX_CERTIFICATION_DATABASE_IDENTITY=... \
-    python scripts/evaluate_inbox_context.py [--check]
+# check: a fresh PostgreSQL 17 cluster and database from the certified runner (PR #31)
+bash scripts/certify_expanded_suite.sh \
+    --only tests/integration/operations_inbox/test_inbox_eval_database_run.py
 ```
+
+See [Regenerating results](#regenerating-results) for the write form.
 
 Compares the same messages under three conditions, keeping the EI-EVAL-01A baseline unchanged:
 
@@ -52,20 +54,30 @@ Compares the same messages under three conditions, keeping the EI-EVAL-01A basel
 | `inbox_eval/context.py`, `conditions.py`, `comparison.py` | Seeding plan, condition runners, metrics and report |
 | `results/inbox_synthetic_v1_context/` | Generated `results.json` and `results.md` |
 
-Database safety:
+Database safety. The certified runner owns provisioning, isolation and teardown; the evaluator only seeds, runs and measures:
 
-- **Gate:** the URL must pass `require_scratch_database_url`.
-- **Own database, never the acknowledged one:** the acknowledged database is never read or written. Its connection only creates a new database, `calitrans_ineval_disposable_<random token>`, from `template0` on the same server, labelled with the token. Row ownership is never inferred from customer names, booking numbers or load IDs.
-- **Sanitized connection:** both connection URLs are rebuilt from the acknowledged URL's validated host, port, user and database. A query parameter outside db_client's QA allow-list (`sslmode`, `connect_timeout`, `application_name`, `client_encoding`), such as `dbname`, `host`, `hostaddr`, `port`, `service` or `options`, exits 2 with nothing written. `current_database()` must equal the expected name before migrations and before seeding.
-- **Exact acknowledgement and routing:** at the evaluator boundary, `INBOX_CERTIFICATION_DATABASE_IDENTITY` must name the database exactly (database names are case-sensitive, even with the optional QA guard off). Before the first connection the run refuses any libpq routing variable (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGSERVICE`, `PGSERVICEFILE`, `PGSYSCONFDIR`, `PGOPTIONS`, `PGTARGETSESSIONATTRS`, `PGLOADBALANCEHOSTS`), and the administrative connection must report the acknowledged server address, port and database.
-- **Fail closed before any write:** an existing database of that name (targets are never reused) or a role without `CREATEDB` exits 2 with nothing written. The new database must be empty and on the same server instance (postmaster start time, port, version and, where readable, system identifier).
-- **QA guard:** when `CALITRANS_ALLOW_QA_DATA` is on, its single identity must name the acknowledged database; it is moved to the evaluator's database while the pipeline runs and restored afterwards. Any other identity is refused.
-- **Schema:** the run applies the migrations in its own database.
-- **Seeding:** each message is seeded on its own.
-- **Read-only:** the database is set to read-only transactions while the pipeline runs.
-- **Fingerprints:** every public table is fingerprinted before and after each message.
-- **Cleanup:** after success or any failure, the run drops its database (`WITH (FORCE)`) only when it recorded the database's oid and that oid still holds the name, then verifies the oid is gone. If the oid is unknown, or the database was renamed or replaced, nothing is dropped and cleanup is reported unresolved: as a note on the original failure, or as a failure (exit 1) of an otherwise successful run.
+- **Runner (`scripts/certify_partitioned.py`, under `scripts/certify_expanded_suite.sh`):** verifies the cluster (system identifier read out of band, server address, superuser, no databases beyond the maintenance ones), gives each database test module its own freshly created, verified-empty database with the certification environment, strips libpq routing variables, and drops every database afterwards, verifying none remains. Teardown evidence is the runner's output (`Cleanup verified: ...`), not part of the results.
+- **Evaluator boundary (`inbox_eval/database_target.py`), all before any write; a refusal exits 2 and writes nothing:**
+    - the harness gate `require_scratch_database_url`;
+    - a sanitized URL: explicit single host, port and database, and only db_client's QA allow-list of query parameters (`sslmode`, `connect_timeout`, `application_name`, `client_encoding`); `dbname`, `host`, `hostaddr`, `port`, `service`, `options` and others are refused, never merged;
+    - exact acknowledgement: `INBOX_CERTIFICATION_DATABASE_IDENTITY` names the database exactly (database names are case-sensitive, even with the optional QA guard off);
+    - no libpq routing variable (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGSERVICE`, `PGSERVICEFILE`, `PGSYSCONFDIR`, `PGOPTIONS`, `PGTARGETSESSIONATTRS`, `PGLOADBALANCEHOSTS`);
+    - `current_database()` is the acknowledged database;
+    - **fresh target:** no user relations, routines, types, schemas, extensions or database-level settings. An ordinary shared or previously used database is refused. Row ownership is never inferred.
+- **Evaluator run:** applies the migrations, seeds each message on its own, sets the database to read-only transactions while the pipeline runs, fingerprints every public table before and after each message, and resets its read-only setting. It never creates or drops databases. The seeded database is left to the runner's teardown; a second run in it is refused as not fresh.
+- **Evaluator evidence in `results.json`:** `database.messages_checked`, `mutations_detected`, `read_only_rejections` and `target` (`fresh_before_migrations`, `read_only_setting_reset`); `database.teardown` names the runner that owns cleanup.
 - **Network and other databases:** no network access. Engines, `db_client.get_engine` and direct psycopg connections to any other target are refused and counted. A direct connection is also refused when it carries an unrecognized parameter (`service`, `target_session_attrs`, ...), a `hostaddr` other than the allowed host's own address, a multi-host list, conflicting DSN and keyword values, or no explicit host, port and dbname. Database names are compared case-sensitively, as PostgreSQL does. libpq routing variables (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGSERVICE`, `PGSERVICEFILE`, `PGSYSCONFDIR`) are removed while the guard is active.
 - **Environment:** the PostgreSQL version is recorded in `environment` and excluded from `--check`, so the same results reproduce on PostgreSQL 16 and 17.
 
-Without a database, `tests/test_inbox_eval_context_results.py` still re-checks the offline and controlled conditions; the full check and the ownership regressions run in `tests/integration/operations_inbox/test_inbox_eval_database.py`, which need a role with `CREATEDB` on the disposable server.
+Without a database, `tests/test_inbox_eval_context_results.py` still re-checks the offline and controlled conditions. The boundary refusals run in `tests/integration/operations_inbox/test_inbox_eval_database.py` (each leaves its target exactly as found, checked by `pg_dump` hash where a compatible `pg_dump` is installed, and by a SQL snapshot). The end-to-end run is `tests/integration/operations_inbox/test_inbox_eval_database_run.py`; outside a fresh database it skips, and the runner counts a partition with no executed test as failed.
+
+### Regenerating results
+
+Only in the certified environment, from a clean worktree (the results record the commit):
+
+```bash
+EI_EVAL_CONTEXT_WRITE_RESULTS=1 bash scripts/certify_expanded_suite.sh \
+    --only tests/integration/operations_inbox/test_inbox_eval_database_run.py
+```
+
+The runner provisions and removes the cluster and database; the test writes `results/inbox_synthetic_v1_context/results.json` and `results.md`. Without the variable, the same command is the `--check`.

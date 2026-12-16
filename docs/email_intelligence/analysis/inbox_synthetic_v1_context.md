@@ -41,8 +41,8 @@ Database context changed intent classification for 2 of the 71 messages. Departm
 - **Safety:**
   - 355 message runs (71 messages, 5 scenarios) with the database read-only.
   - 0 table changes detected and 0 read-only rejections.
-  - Cleanup verified: the evaluator's own database was dropped and is absent.
-  - Since the final P2-01 remediation, the evaluator runs in a fresh database it creates and drops; it never writes to the acknowledged database.
+  - The target was fresh before migrations and the read-only setting was reset afterwards.
+  - The evaluator runs only in a fresh database provisioned and removed by the certified runner (`scripts/certify_partitioned.py`); it creates and drops no databases itself.
 
 ## Hypotheses (not verified)
 
