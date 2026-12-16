@@ -17,7 +17,7 @@ from sqlalchemy.pool import NullPool
 
 from evaluation.inbox_eval import conditions
 from evaluation.inbox_eval.context import load_context
-from evaluation.inbox_eval.database_target import EvaluationTargetError
+from evaluation.inbox_eval.database_target import RUNNER_AUTHORIZATION_ENV, EvaluationTargetError
 from evaluation.inbox_eval.dataset import REPO_ROOT, load_dataset, load_taxonomy
 
 pytestmark = pytest.mark.skipif(
@@ -71,6 +71,13 @@ def _run(setup, url):
     return conditions.run_database(dataset, taxonomy, context, url, scenarios=("unique",))
 
 
+requires_runner = pytest.mark.skipif(
+    not os.environ.get(RUNNER_AUTHORIZATION_ENV),
+    reason="needs the run-scoped authorization issued by scripts/certify_partitioned.py",
+)
+
+
+@requires_runner
 @pytest.mark.parametrize("plant,remove", [
     # Operator records whose values match the evaluator's seed signatures,
     # including a load with a null load_id: refused as not fresh, untouched.
@@ -145,3 +152,65 @@ def test_a_database_differing_only_by_case_is_not_acknowledged(setup, monkeypatc
     finally:
         with _admin(engine) as conn:
             conn.execute(text(f'drop database "{other}" with (force)'))
+
+
+def _spy_connections(monkeypatch):
+    from sqlalchemy.engine import Engine
+
+    connections = []
+    original_connect = Engine.connect
+    monkeypatch.setattr(Engine, "connect", lambda self, *a, **k: connections.append(self.url) or
+                        original_connect(self, *a, **k))
+    return connections
+
+
+@pytest.mark.parametrize("forged", [
+    None,                                   # direct evaluator execution, outside the runner
+    "1", "true", "YES",                     # a user-settable flag is not authorization
+    "{db}",                                 # no nonce
+    "{db}:" + "a" * 63,                     # malformed nonce
+    "{db}:" + "A" * 64,                     # malformed nonce (case)
+    "other_database:" + "a" * 64,           # authorization for another database
+    "{upper}:" + "a" * 64,                  # authorization for a database differing only by case
+])
+def test_execution_without_runner_authorization_is_refused_before_connecting(setup, monkeypatch, forged):
+    """Runner boundary P2-A, reproduced at c08a1fe: a fresh database provisioned
+    outside the runner was accepted, migrated and left seeded."""
+    url, *_, engine = setup
+    database = make_url(url).database
+    before = _snapshot(url, engine)
+    if forged is None:
+        monkeypatch.delenv(RUNNER_AUTHORIZATION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(RUNNER_AUTHORIZATION_ENV, forged.format(db=database, upper=database.upper()))
+    connections = _spy_connections(monkeypatch)
+    with pytest.raises(EvaluationTargetError, match="direct evaluator execution is not authorized"):
+        _run(setup, url)
+    monkeypatch.undo()
+    assert connections == [] and _snapshot(url, engine) == before
+
+
+def test_a_well_formed_authorization_not_issued_for_this_database_is_refused_read_only(setup, monkeypatch):
+    """A guessed or replayed value names this database but does not match the
+    label the runner stored on it: refused after a read-only check."""
+    import secrets
+
+    url, *_, engine = setup
+    before = _snapshot(url, engine)
+    monkeypatch.setenv(RUNNER_AUTHORIZATION_ENV, f"{make_url(url).database}:{secrets.token_hex(32)}")
+    with pytest.raises(EvaluationTargetError, match="does not match the database's runner label"):
+        _run(setup, url)
+    monkeypatch.undo()
+    assert _snapshot(url, engine) == before
+
+
+@requires_runner
+def test_the_runner_authorization_matches_this_database_label(setup):
+    """Positive: the value issued for this partition matches the label the
+    runner stored on exactly this database."""
+    from evaluation.inbox_eval.database_target import require_runner_authorization, require_runner_label
+
+    url, *_, engine = setup
+    authorization = require_runner_authorization(make_url(url))
+    with engine.connect() as conn:
+        require_runner_label(conn, authorization)

@@ -10,8 +10,10 @@ provisioned by the certified runner; run it through the runner's test module
         --only tests/integration/operations_inbox/test_inbox_eval_database_run.py
 
 The first form is the --check (exit 1 if results.json or results.md differ
-from a fresh run); the second writes them. Called directly, the script needs
-INBOX_CERTIFICATION_DATABASE_URL and INBOX_CERTIFICATION_DATABASE_IDENTITY.
+from a fresh run); the second writes them. Called directly, outside the
+runner, it exits 2 without connecting: the database condition needs the
+run-scoped CERT_PARTITION_AUTHORIZATION the runner issues for exactly the
+database it provisioned.
 
 The evaluator does not create, drop or clean up databases. Before any write
 it requires the certification harness's scratch-database gate, a sanitized

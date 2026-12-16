@@ -285,3 +285,46 @@ def test_routing_environment_is_refused_by_name(monkeypatch, variable):
     monkeypatch.setenv(variable, "10.255.255.1")
     with pytest.raises(EvaluationTargetError, match=variable):
         require_no_routing_environment()
+
+
+AUTHORIZED_DB = "calitrans_disposable_ab12_0"
+NONCE = "0123456789abcdef" * 4
+
+
+@pytest.mark.parametrize("value,accepted", [
+    (f"{AUTHORIZED_DB}:{NONCE}", True),
+    ("", False), ("1", False), ("true", False), (AUTHORIZED_DB, False),
+    (f"{AUTHORIZED_DB}:{NONCE[:-1]}", False), (f"{AUTHORIZED_DB}:{NONCE.upper()}", False),
+    (f"{AUTHORIZED_DB}:{NONCE} ", False), (f"other_db:{NONCE}", False),
+    (f"{AUTHORIZED_DB.upper()}:{NONCE}", False),
+])
+def test_runner_authorization_is_run_scoped_and_names_the_database_exactly(monkeypatch, value, accepted):
+    from sqlalchemy.engine import make_url
+
+    from evaluation.inbox_eval.database_target import (RUNNER_AUTHORIZATION_ENV, EvaluationTargetError,
+                                                       require_runner_authorization)
+
+    monkeypatch.setenv(RUNNER_AUTHORIZATION_ENV, value)
+    url = make_url(f"postgresql://u@127.0.0.1:55432/{AUTHORIZED_DB}")
+    if accepted:
+        assert require_runner_authorization(url) == value
+    else:
+        with pytest.raises(EvaluationTargetError, match="not authorized"):
+            require_runner_authorization(url)
+
+
+def test_evaluator_and_runner_agree_on_the_authorization_contract():
+    import importlib.util
+
+    from evaluation.inbox_eval import database_target
+    from evaluation.inbox_eval.dataset import REPO_ROOT
+
+    spec = importlib.util.spec_from_file_location("certify_partitioned", REPO_ROOT / "scripts/certify_partitioned.py")
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    assert runner.PARTITION_AUTHORIZATION == database_target.RUNNER_AUTHORIZATION_ENV
+    assert runner.PARTITION_LABEL_PREFIX == database_target.RUNNER_LABEL_PREFIX
+    assert runner.PARTITION_AUTHORIZATION in runner.CERTIFICATION_VARIABLES  # inherited values are stripped
+    authorization = f"{AUTHORIZED_DB}:{NONCE}"
+    assert runner.partition_label(authorization) == database_target.RUNNER_LABEL_PREFIX + __import__(
+        "hashlib").sha256(authorization.encode()).hexdigest()

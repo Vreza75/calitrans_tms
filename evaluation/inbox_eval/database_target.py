@@ -21,13 +21,22 @@ target, and refuses otherwise without mutating anything:
   whatever the optional QA guard does);
 - no libpq routing environment variable;
 - ``current_database()`` is the acknowledged database;
+- runner authorization, before any connection: the run-scoped value
+  CERT_PARTITION_AUTHORIZATION that the runner issues for exactly this
+  database ("<database>:<random 256-bit hex>") must be present and name this
+  database; direct evaluator execution outside the runner is refused here;
+- after connecting, read-only: the database carries the runner's label for
+  that value (the SHA-256 the runner stores on it when creating it);
 - the database is fresh: no user schema objects, extensions or
   database-level settings. An ordinary shared or previously used database
   is refused; ownership of rows is never inferred.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
+import re
 
 IDENTITY_ENV_VAR = "INBOX_CERTIFICATION_DATABASE_IDENTITY"
 # libpq reads these when a parameter is not given explicitly (PGHOSTADDR even
@@ -35,6 +44,11 @@ IDENTITY_ENV_VAR = "INBOX_CERTIFICATION_DATABASE_IDENTITY"
 ROUTING_ENV = ("PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR",
                "PGOPTIONS", "PGTARGETSESSIONATTRS", "PGLOADBALANCEHOSTS")
 RUNNER = "scripts/certify_partitioned.py"
+# Must match scripts/certify_partitioned.py (PARTITION_AUTHORIZATION,
+# PARTITION_LABEL_PREFIX); a test pins the two together.
+RUNNER_AUTHORIZATION_ENV = "CERT_PARTITION_AUTHORIZATION"
+RUNNER_LABEL_PREFIX = "certify_partitioned:"
+_AUTHORIZATION = re.compile(r"(?P<database>[^:\s]+):(?P<nonce>[0-9a-f]{64})")
 
 
 class EvaluationTargetError(RuntimeError):
@@ -81,6 +95,33 @@ def require_no_routing_environment() -> None:
                                     + "); they can redirect the connection. Nothing was written.")
 
 
+def require_runner_authorization(url) -> str:
+    """Before any connection: the runner's run-scoped authorization for
+    exactly this database. Returns it."""
+    value = os.environ.get(RUNNER_AUTHORIZATION_ENV, "")
+    match = _AUTHORIZATION.fullmatch(value)
+    if not match or match["database"] != url.database:
+        raise EvaluationTargetError(
+            f"direct evaluator execution is not authorized: the database condition runs only in a database "
+            f"provisioned by the certified runner ({RUNNER}), which issues {RUNNER_AUTHORIZATION_ENV} for that "
+            "database. Nothing was connected or written.")
+    return value
+
+
+def require_runner_label(conn, authorization: str) -> None:
+    """Read-only: the connected database carries the runner's label for this
+    authorization (only its SHA-256 is stored on the database)."""
+    from sqlalchemy import text
+
+    label = conn.execute(text("select shobj_description(oid, 'pg_database') from pg_database "
+                              "where datname = current_database()")).scalar()
+    expected = RUNNER_LABEL_PREFIX + hashlib.sha256(authorization.encode()).hexdigest()
+    if not hmac.compare_digest(str(label or ""), expected):
+        raise EvaluationTargetError(
+            f"{RUNNER_AUTHORIZATION_ENV} does not match the database's runner label: this database was not "
+            f"provisioned for this run by {RUNNER}. Nothing was written.")
+
+
 def require_current_database(conn, expected: str) -> None:
     from sqlalchemy import text
 
@@ -122,10 +163,17 @@ def require_fresh(conn) -> None:
 
 def validated_target(url: str):
     """Every check that needs no connection, in order; returns the
-    sanitized connection URL."""
+    sanitized connection URL and the runner authorization."""
     from tests.integration.operations_inbox.harness import require_scratch_database_url
 
     target = sanitized_connection(require_scratch_database_url(url))
     require_exact_acknowledgement(target)
     require_no_routing_environment()
-    return target
+    return target, require_runner_authorization(target)
+
+
+def require_authorized_fresh_target(conn, database: str, authorization: str) -> None:
+    """Every read-only check on the connected target, before any write."""
+    require_current_database(conn, database)
+    require_runner_label(conn, authorization)
+    require_fresh(conn)

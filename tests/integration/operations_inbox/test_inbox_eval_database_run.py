@@ -7,18 +7,23 @@ database and tears it down (see evaluation/README.md):
         --only tests/integration/operations_inbox/test_inbox_eval_database_run.py
 
 With EI_EVAL_CONTEXT_WRITE_RESULTS=1 the run writes results.json and
-results.md instead of checking them. Outside a fresh database the test
-skips; the runner counts a partition without an executed test as failed."""
+results.md instead of checking them. The target is validated, runner
+authorization included, before any engine exists; without the runner's
+authorization the test skips (the runner counts a partition without an
+executed test as failed). An authorized database that is not labelled or
+not fresh fails."""
 import os
 import sys
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine
 from sqlalchemy.pool import NullPool
 
 from evaluation.inbox_eval import conditions
 from evaluation.inbox_eval.context import load_context
-from evaluation.inbox_eval.database_target import EvaluationTargetError, require_fresh
+from evaluation.inbox_eval.database_target import (EvaluationTargetError, require_authorized_fresh_target,
+                                                   validated_target)
 from evaluation.inbox_eval.dataset import REPO_ROOT, load_dataset, load_taxonomy
 
 pytestmark = pytest.mark.skipif(
@@ -27,16 +32,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_context_evaluation_in_a_fresh_runner_database(capsys):
-    from tests.integration.operations_inbox.harness import require_scratch_database_url
-
-    url = require_scratch_database_url()
-    engine = create_engine(url, poolclass=NullPool, future=True)
-    try:
-        with engine.connect() as conn:
-            require_fresh(conn)
+def test_context_evaluation_in_a_fresh_runner_database(capsys, monkeypatch):
+    connected = []
+    original_connect = Engine.connect
+    monkeypatch.setattr(Engine, "connect", lambda self, *a, **k: connected.append(self.url) or
+                        original_connect(self, *a, **k))
+    try:  # every check that needs no connection, before any engine exists
+        target, authorization = validated_target(os.environ["INBOX_CERTIFICATION_DATABASE_URL"])
     except EvaluationTargetError as refused:
-        pytest.skip(f"not a fresh runner-provisioned database: {refused}")
+        assert connected == []
+        pytest.skip(f"not a runner-provisioned database for this run: {refused}")
+    assert connected == []
+    monkeypatch.undo()
+    url = target.render_as_string(hide_password=False)
+    engine = create_engine(target, poolclass=NullPool, future=True)
+    try:
+        with engine.connect() as conn:  # read-only; a failure here fails the test
+            require_authorized_fresh_target(conn, target.database, authorization)
     finally:
         engine.dispose()
 

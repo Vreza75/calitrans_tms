@@ -174,9 +174,11 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
 
     The evaluator does not create, drop or clean up databases: the certified
     runner owns provisioning, isolation and teardown (database_target.py).
-    Before any write (migrations included) the target must pass
-    database_target's checks and be fresh; otherwise EvaluationTargetError
-    is raised and nothing is written. The run then migrates, seeds per
+    Before any connection the target must pass database_target's checks,
+    including the runner's run-scoped authorization for exactly this
+    database; before any write (migrations included) it must carry the
+    runner's label and be fresh. Otherwise EvaluationTargetError is raised
+    and nothing is written. The run then migrates, seeds per
     message (every row in a fresh database is the evaluator's), keeps the
     database read-only while the pipeline runs, fingerprints every public
     table before and after each message, and resets its read-only setting.
@@ -185,17 +187,17 @@ def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: st
     from sqlalchemy import create_engine, event, text
     from sqlalchemy.pool import NullPool
 
-    from evaluation.inbox_eval.database_target import require_current_database, require_fresh, validated_target
+    from evaluation.inbox_eval.database_target import (require_authorized_fresh_target, require_current_database,
+                                                       validated_target)
     from tests.integration.operations_inbox.harness import reset_scratch_schema, scratch_database
 
-    target = validated_target(url)
+    target, authorization = validated_target(url)  # before any connection
     database_name = target.database
     target_url = target.render_as_string(hide_password=False)
     admin = create_engine(target, poolclass=NullPool, future=True)
     try:
         with admin.connect() as conn:  # read-only checks, before any write
-            require_current_database(conn, database_name)
-            require_fresh(conn)
+            require_authorized_fresh_target(conn, database_name, authorization)
     except Exception:
         admin.dispose()
         raise

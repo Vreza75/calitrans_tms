@@ -42,6 +42,7 @@ Exit code 0 when every partition passed, 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import os
 import secrets
@@ -63,7 +64,18 @@ CERTIFICATION_VARIABLES = (
     "INBOX_CERTIFICATION_DATABASE_URL", "INBOX_CERTIFICATION_DATABASE_IDENTITY",
     "MIGRATION_TEST_DATABASE_URL", "CALITRANS_ALLOW_QA_DATA", "CALITRANS_QA_DATABASE_IDENTITY",
     "DATABASE_URL", "CERT_ADMIN_DATABASE_URL", "CERT_CLUSTER_SYSTEM_IDENTIFIER", "CERT_EXPECTED_SERVER_ADDRESS",
+    "CERT_PARTITION_AUTHORIZATION",
 )
+# Run-scoped authorization for one partition database: "<database>:<random
+# 256-bit hex>". Only its SHA-256 is stored on that database (a comment the
+# runner writes right after creating it); the value itself is given only to
+# that partition's pytest process, and any inherited value is stripped.
+PARTITION_AUTHORIZATION = "CERT_PARTITION_AUTHORIZATION"
+PARTITION_LABEL_PREFIX = "certify_partitioned:"
+
+
+def partition_label(authorization: str) -> str:
+    return PARTITION_LABEL_PREFIX + hashlib.sha256(authorization.encode()).hexdigest()
 LIBPQ_ROUTING = ("PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD",
                  "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR", "PGOPTIONS")
 LOOPBACK = {"127.0.0.1", "::1"}
@@ -222,6 +234,9 @@ def run(admin_url: str, files: list[Path], extra: list[str], *, expected_system_
             with engine.connect() as conn:
                 conn.execute(text(f'create database "{name}" template template0 encoding \'UTF8\' '
                                   "lc_collate 'en_US.UTF-8' lc_ctype 'en_US.UTF-8'"))
+                authorization = f"{name}:{secrets.token_hex(32)}"
+                conn.execute(text(f'comment on database "{name}" is :label'),
+                             {"label": partition_label(authorization)})
             url = admin.set(database=name)
             started = time.monotonic()
             try:
@@ -242,6 +257,7 @@ def run(admin_url: str, files: list[Path], extra: list[str], *, expected_system_
                     "MIGRATION_TEST_DATABASE_URL": url.render_as_string(hide_password=False),
                     "CALITRANS_QA_DATABASE_IDENTITY": identity,
                     "CALITRANS_ALLOW_QA_DATA": "YES_I_UNDERSTAND_QA_DATA_ONLY",
+                    PARTITION_AUTHORIZATION: authorization,
                 }
                 junit = workdir / f"{index}.xml"
                 code = _pytest([module], env, extra, junit)
