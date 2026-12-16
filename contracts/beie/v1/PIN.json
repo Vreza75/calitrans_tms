@@ -1,8 +1,8 @@
 {
   "source_repository": "Vreza75/business-email-intelligent-engine",
   "source_path": "contracts/tms/v1",
-  "source_commit": "9020bb7527d2e3d226240e49c68181d5435f6b7b",
+  "source_commit": "ca8c765fe4845c38b1d98795f4a7fbcda549332e",
   "source_pull_request": 28,
-  "manifest_sha256": "37081be5d9a1ea12cb8ba61e443459ad58588acae539a8e0622384706881d4b7",
+  "manifest_sha256": "022b81b561c8f798bbcc90a641fe84f0a5ce6a3caef4a69bbd7f9af7f6169c3e",
   "note": "Pinned from an unmerged BEIE draft PR; re-pin to the merge commit after BEIE review."
 }

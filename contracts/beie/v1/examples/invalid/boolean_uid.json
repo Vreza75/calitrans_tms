@@ -64,5 +64,6 @@
     "schema_version": 1,
     "sequence": 1
   },
-  "expected_error": "$.message_key.uid"
+  "expected_error": "$.message_key.uid",
+  "rule": "schema"
 }

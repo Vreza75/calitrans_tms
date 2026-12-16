@@ -24,5 +24,6 @@
     "producer": "tms@0000000",
     "schema_version": 1
   },
-  "expected_error": "$.payload.reviewer_role"
+  "expected_error": "$.payload.reviewer_role",
+  "rule": "schema"
 }

@@ -65,5 +65,6 @@
     "schema_version": 1,
     "sequence": 1
   },
-  "expected_error": "unexpected property attachment_bytes"
+  "expected_error": "$.payload: unexpected property attachment_bytes",
+  "rule": "schema"
 }

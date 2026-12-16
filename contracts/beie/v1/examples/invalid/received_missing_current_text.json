@@ -63,5 +63,6 @@
     "schema_version": 1,
     "sequence": 1
   },
-  "expected_error": "missing current_text"
+  "expected_error": "$.payload: missing current_text",
+  "rule": "schema"
 }

@@ -64,5 +64,6 @@
     "schema_version": 2,
     "sequence": 1
   },
-  "expected_error": "$.schema_version"
+  "expected_error": "$.schema_version",
+  "rule": "schema"
 }
