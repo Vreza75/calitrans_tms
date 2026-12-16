@@ -17,7 +17,7 @@ BEIE records the same decision as proposed ADR-019 in its `docs/DECISION_LOG.md`
 
 `contracts/beie/v1/` is a byte-for-byte copy of BEIE `contracts/tms/v1/`. `PIN.json` names the BEIE commit and the SHA-256 of `MANIFEST.sha256`; the manifest hashes every schema, fixture and example file. `contracts/.gitattributes` keeps the bytes identical on Windows.
 
-The current pin is BEIE commit `9020bb7527d2e3d226240e49c68181d5435f6b7b` (draft PR #28, unmerged). Re-pin to the BEIE merge commit after its review.
+The current pin is BEIE commit `ca8c765fe4845c38b1d98795f4a7fbcda549332e` (draft PR #28, unmerged). Re-pin to the BEIE merge commit after its review.
 
 | Event | Direction | Purpose |
 | --- | --- | --- |
@@ -27,7 +27,15 @@ The current pin is BEIE commit `9020bb7527d2e3d226240e49c68181d5435f6b7b` (draft
 
 ## Consumer boundary
 
-`api/schemas/beie_events.py` holds strict, closed pydantic models and `parse_beie_event`. They reject unknown fields, event types and schema versions, booleans in integer fields and non-UTC timestamps, and report each problem by JSON path. They only validate: nothing creates loads, sends email, writes the database or confirms a customer. Customer candidates stay suggestions until TMS customer verification decides.
+`api/schemas/beie_events.py` holds strict, closed pydantic models and `parse_beie_event`. They apply the same three layers as BEIE (BEIE `docs/INTEGRATION_CONTRACT.md`):
+
+| Layer | Rules |
+| --- | --- |
+| Schema | Closed models; required, nullability, patterns, lengths, bounds and enums as pinned; unknown event types and schema versions rejected |
+| Wire | Full-string patterns; integers are integer tokens (never `1.0` or a boolean); numbers are finite (no `NaN` or `Infinity`) |
+| Semantic | `evidence_id` equals `sha256:` + `sha256`; an intent is either asserted (primary and finite confidence) or abstained (none of primary, confidence or secondary); `attachment_index` set exactly for attachment entities |
+
+Each problem is reported by JSON path, in the same words as BEIE's validator where the fixtures name them. The models only validate: nothing creates loads, sends email, writes the database or confirms a customer. Customer candidates stay suggestions until TMS customer verification decides. Ordering, duplicate and conflict handling (BEIE `INTEGRATION_CONTRACT.md`, "Delivery, ordering and idempotency") applies to the future intake, not to these models.
 
 ## Blast radius (PB-007)
 
@@ -39,7 +47,7 @@ The current pin is BEIE commit `9020bb7527d2e3d226240e49c68181d5435f6b7b` (draft
 | Dependencies | None; pydantic is already a direct dependency |
 | Tests | Adds `tests/test_beie_contract.py` (offline) |
 
-Highest-impact assumption: that the TMS models and the BEIE schema agree. `test_models_match_the_pinned_schema_field_for_field` compares every object's fields and required set recursively, and every golden and invalid example is checked through the models.
+Highest-impact assumption: that the TMS models and the BEIE contract agree. `test_models_match_the_pinned_schema_facet_for_facet` compares fields, required sets, closedness, nullability, patterns, lengths, numeric bounds and enums recursively. Every shared fixture (7 valid, 27 invalid) must get the same verdict and JSON path as in BEIE, and the locked `jsonschema` package checks the pinned schema as standard Draft 2020-12.
 
 ## Not yet built
 
