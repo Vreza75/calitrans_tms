@@ -41,7 +41,9 @@ def test_committed_report_records_a_clean_database_run():
     assert committed["environment"]["postgresql_major"] in (16, 17)
     assert "server_major" not in db and "postgresql_major" not in db
     assert db["mutations_detected"] == 0 and db["read_only_rejections"] == 0
-    assert db["cleanup"]["verified"] is True
+    # Evaluator evidence; database teardown is the certified runner's, not recorded here.
+    assert db["target"] == {"fresh_before_migrations": True, "read_only_setting_reset": True}
+    assert db["teardown"].startswith("certified runner") and "cleanup" not in db
     assert db["messages_checked"] == 71 * len(SCENARIOS)
     assert all(a.get("network", 0) == 0 and a.get("database", 0) == 0
                for name, a in committed["pipeline"]["access_attempts"].items() if name.startswith("database:"))

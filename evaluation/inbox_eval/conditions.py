@@ -5,10 +5,10 @@
                message's correct load (or no match). Only that one call is
                replaced, as in the PR #32 review probe; the later
                customer-authority step still runs offline.
-- database:    the real pipeline, unmodified, against a fresh database the
-               evaluator creates (and drops) on the acknowledged disposable
-               server (see fresh_database.py), seeded per message and
-               scenario (see context.py), read-only while the pipeline runs.
+- database:    the real pipeline, unmodified, against a fresh disposable
+               database provisioned and torn down by the certified runner
+               (see database_target.py), seeded per message and scenario
+               (see context.py), read-only while the pipeline runs.
 
 The pipeline is never modified. ``predict_with_context`` observes the
 classification-stage ``resolve_load_match`` call (and, in the controlled
@@ -28,6 +28,7 @@ from evaluation.inbox_eval.context import (
     scenario_rows,
 )
 from evaluation.inbox_eval.dataset import Dataset, Taxonomy
+from evaluation.inbox_eval.database_target import RUNNER
 from evaluation.inbox_eval.offline import database_only, offline
 
 
@@ -169,74 +170,87 @@ def _insert_loads(conn, rows: list[dict]) -> None:
 
 def run_database(dataset: Dataset, taxonomy: Taxonomy, context: Context, url: str,
                  scenarios=SCENARIOS) -> tuple[dict, dict]:
-    """Run every message in every scenario in a fresh evaluator-owned database.
+    """Run every message in every scenario in a fresh, runner-provisioned database.
 
-    ``url`` must pass the certification harness's scratch-database gate. It is
-    used only to create, verify and drop a new, empty database on the same
-    server (see fresh_database.py); nothing in the acknowledged database is
-    read or written, and row ownership is never inferred from values. Inside
-    the evaluator's own database the seed is replaced per message, the
-    database is read-only while the pipeline runs, and every public table is
-    fingerprinted before and after each message."""
+    The evaluator does not create, drop or clean up databases: the certified
+    runner owns provisioning, isolation and teardown (database_target.py).
+    Before any write (migrations included) the target must pass
+    database_target's checks and be fresh; otherwise EvaluationTargetError
+    is raised and nothing is written. The run then migrates, seeds per
+    message (every row in a fresh database is the evaluator's), keeps the
+    database read-only while the pipeline runs, fingerprints every public
+    table before and after each message, and resets its read-only setting.
+    The seeded data is left for the runner's teardown; a second run in the
+    same database is refused as not fresh."""
     from sqlalchemy import create_engine, event, text
-    from sqlalchemy.engine import make_url
     from sqlalchemy.pool import NullPool
 
-    from evaluation.inbox_eval.fresh_database import evaluator_database, qa_guard_identity, require_current_database
+    from evaluation.inbox_eval.database_target import require_current_database, require_fresh, validated_target
     from tests.integration.operations_inbox.harness import reset_scratch_schema, scratch_database
+
+    target = validated_target(url)
+    database_name = target.database
+    target_url = target.render_as_string(hide_password=False)
+    admin = create_engine(target, poolclass=NullPool, future=True)
+    try:
+        with admin.connect() as conn:  # read-only checks, before any write
+            require_current_database(conn, database_name)
+            require_fresh(conn)
+    except Exception:
+        admin.dispose()
+        raise
+    reset_scratch_schema(target_url)
+
+    @event.listens_for(admin, "connect")
+    def _read_write(dbapi_connection, _record):  # seeding only
+        cursor = dbapi_connection.cursor()
+        cursor.execute("set session characteristics as transaction read write")
+        cursor.close()
+        dbapi_connection.commit()  # end the implicit transaction begun read-only
 
     audit = {"messages_checked": 0, "mutations_detected": 0, "read_only_rejections": 0}
     results: dict = {}
     attempts_by_scenario: dict = {}
-    with evaluator_database(url) as (eval_url, lifecycle), qa_guard_identity(url, eval_url):
-        database_name = make_url(eval_url).database
-        admin = create_engine(eval_url, poolclass=NullPool, future=True)
-        with admin.connect() as conn:  # before migrations: the connection lands in the evaluator's database
-            require_current_database(conn, database_name)
-        reset_scratch_schema(eval_url)
-
-        @event.listens_for(admin, "connect")
-        def _read_write(dbapi_connection, _record):  # seeding only
-            cursor = dbapi_connection.cursor()
-            cursor.execute("set session characteristics as transaction read write")
-            cursor.close()
-            dbapi_connection.commit()  # end the implicit transaction begun read-only
-
-        try:
-            with admin.begin() as conn:
-                require_current_database(conn, database_name)  # before seeding
-                for name in context.data["customers"]:
-                    conn.execute(text("insert into customers (company_name) values (:n)"), {"n": name})
-                conn.execute(text(f'alter database "{database_name}" set default_transaction_read_only = on'))
-                server_major = int(conn.execute(text("show server_version_num")).scalar()) // 10000
-            for scenario in scenarios:
-                rows, attempts = [], {}
-                for item in dataset.items:
-                    with admin.begin() as conn:  # the evaluator owns every row in this database
-                        conn.execute(text("delete from loads"))
-                        _insert_loads(conn, background_rows(context) + scenario_rows(context, item["id"], scenario))
-                    with admin.connect() as conn:
-                        before = _fingerprint(conn)
-                    with scratch_database(eval_url), database_only(attempts, eval_url):
-                        prediction = predict_with_context(item, taxonomy)
-                    with admin.connect() as conn:
-                        after = _fingerprint(conn)
-                    audit["messages_checked"] += 1
-                    if before != after:
-                        audit["mutations_detected"] += 1
-                    audit["read_only_rejections"] += prediction["context"]["read_only_rejections"]
-                    rows.append(_row(item, prediction, expected_load_id(context, item["id"], scenario),
-                                     context.message(item["id"])["customer"]))
-                results[scenario] = rows
-                attempts_by_scenario[scenario] = dict(sorted(attempts.items()))
-        finally:
-            admin.dispose()
-            import db_client  # the pipeline's cached engines for this database, before it is dropped
-            for key in [key for key in db_client._ENGINE_CACHE if key[0] == eval_url]:
-                db_client._ENGINE_CACHE.pop(key).dispose()
-    audit["cleanup"] = {"evaluator_database_dropped": lifecycle["dropped"],
-                        "evaluator_database_absent": lifecycle["absent_after_drop"]}
-    audit["cleanup"]["verified"] = all(audit["cleanup"].values())
+    try:
+        with admin.begin() as conn:
+            require_current_database(conn, database_name)  # before seeding
+            for name in context.data["customers"]:
+                conn.execute(text("insert into customers (company_name) values (:n)"), {"n": name})
+            conn.execute(text(f'alter database "{database_name}" set default_transaction_read_only = on'))
+            server_major = int(conn.execute(text("show server_version_num")).scalar()) // 10000
+        for scenario in scenarios:
+            rows, attempts = [], {}
+            for item in dataset.items:
+                with admin.begin() as conn:  # the database was fresh: every row in it is the evaluator's
+                    conn.execute(text("delete from loads"))
+                    _insert_loads(conn, background_rows(context) + scenario_rows(context, item["id"], scenario))
+                with admin.connect() as conn:
+                    before = _fingerprint(conn)
+                with scratch_database(target_url), database_only(attempts, target_url):
+                    prediction = predict_with_context(item, taxonomy)
+                with admin.connect() as conn:
+                    after = _fingerprint(conn)
+                audit["messages_checked"] += 1
+                if before != after:
+                    audit["mutations_detected"] += 1
+                audit["read_only_rejections"] += prediction["context"]["read_only_rejections"]
+                rows.append(_row(item, prediction, expected_load_id(context, item["id"], scenario),
+                                 context.message(item["id"])["customer"]))
+            results[scenario] = rows
+            attempts_by_scenario[scenario] = dict(sorted(attempts.items()))
+    finally:
+        with admin.begin() as conn:
+            conn.execute(text(f'alter database "{database_name}" reset default_transaction_read_only'))
+            remaining = conn.execute(text(
+                "select count(*) from pg_db_role_setting s join pg_database d on d.oid = s.setdatabase "
+                "where d.datname = current_database()")).scalar()
+        admin.dispose()
+        import db_client  # the pipeline's cached engines for this database
+        for key in [key for key in db_client._ENGINE_CACHE if key[0] == target_url]:
+            db_client._ENGINE_CACHE.pop(key).dispose()
+    # Evaluator evidence only; teardown evidence is the runner's own output.
+    audit["target"] = {"fresh_before_migrations": True, "read_only_setting_reset": remaining == 0}
+    audit["teardown"] = "certified runner (" + RUNNER + ")"
     audit["blocked_access_attempts"] = attempts_by_scenario
     audit["postgresql_major"] = server_major  # environment metadata, not a result
     return results, audit

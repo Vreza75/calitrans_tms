@@ -228,7 +228,9 @@ def to_markdown(report: dict) -> str:
         f"| Database | PostgreSQL {report['environment'].get('postgresql_major', 'unknown')} (where these results "
         f"were generated), disposable; {db['messages_checked']} message runs; "
         f"mutations detected {db['mutations_detected']}; read-only rejections {db['read_only_rejections']}; "
-        f"cleanup verified: {'yes' if db['cleanup']['verified'] else 'NO'} |",
+        f"target fresh before migrations: {'yes' if db['target']['fresh_before_migrations'] else 'NO'}; "
+        f"read-only setting reset: {'yes' if db['target']['read_only_setting_reset'] else 'NO'}; "
+        f"teardown: {db['teardown']} |",
         "",
         "## Three conditions",
         "",

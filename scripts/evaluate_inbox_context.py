@@ -1,26 +1,30 @@
 """EI-EVAL-01B: offline, controlled-match and database-aware evaluation.
 
-Usage (from the repository root, with an acknowledged disposable database):
+Usage: the database condition runs only in a fresh disposable database
+provisioned by the certified runner; run it through the runner's test module
+(see evaluation/README.md, "Regenerating results"):
 
-    INBOX_CERTIFICATION_DATABASE_URL=... INBOX_CERTIFICATION_DATABASE_IDENTITY=... \\
-        python scripts/evaluate_inbox_context.py            # write results.json and results.md
-    python scripts/evaluate_inbox_context.py --check        # exit 1 if either differs from a fresh run
+    bash scripts/certify_expanded_suite.sh \
+        --only tests/integration/operations_inbox/test_inbox_eval_database_run.py
+    EI_EVAL_CONTEXT_WRITE_RESULTS=1 bash scripts/certify_expanded_suite.sh \
+        --only tests/integration/operations_inbox/test_inbox_eval_database_run.py
 
-The database URL must pass the certification harness's scratch-database gate
-(tests/integration/operations_inbox/harness.py: a disposable/test marker in
-the database name and a matching acknowledged identity). The acknowledged
-database is never read or written: its connection only creates a fresh,
-empty, uniquely named database on the same server (the role needs CREATEDB;
-otherwise, if the name exists, if the acknowledged identity does not match
-exactly (case-sensitive database name) or if a libpq routing variable such as
-PGHOSTADDR is set, the run refuses with exit 2). The database is dropped only
-when its recorded oid still holds its name; otherwise it is preserved and
-the run exits 1. The run
-applies the migrations there, seeds synthetic customers and loads per
-message, keeps it read-only while the pipeline runs, fingerprints every table
-before and after each message, and drops the whole database afterwards. No
-network access and no other database is allowed; direct driver connections
-with unrecognized or conflicting routing parameters are refused.
+The first form is the --check (exit 1 if results.json or results.md differ
+from a fresh run); the second writes them. Called directly, the script needs
+INBOX_CERTIFICATION_DATABASE_URL and INBOX_CERTIFICATION_DATABASE_IDENTITY.
+
+The evaluator does not create, drop or clean up databases. Before any write
+it requires the certification harness's scratch-database gate, a sanitized
+URL (no routing parameters), an exact case-sensitive acknowledgement, no libpq
+routing environment variable, the acknowledged current_database(), and a
+fresh database (no user objects, extensions or settings); otherwise it exits
+2 and writes nothing (evaluation/inbox_eval/database_target.py). It then
+applies the migrations, seeds synthetic customers and loads per message,
+keeps the database read-only while the pipeline runs, fingerprints every
+table before and after each message and resets its read-only setting. The
+seeded database is left for the runner's teardown. No network access and no
+other database is allowed; direct driver connections with unrecognized or
+conflicting routing parameters are refused.
 The PostgreSQL version is recorded as environment metadata and excluded from
 the --check comparison. Execution time is printed only.
 """
@@ -40,7 +44,7 @@ if str(REPO_ROOT) not in sys.path:
 from evaluation.inbox_eval import comparison, conditions  # noqa: E402
 from evaluation.inbox_eval.context import load_context  # noqa: E402
 from evaluation.inbox_eval.dataset import DatasetError, load_dataset, load_taxonomy  # noqa: E402
-from evaluation.inbox_eval.fresh_database import CleanupUnresolvedError, EvaluationTargetError  # noqa: E402
+from evaluation.inbox_eval.database_target import EvaluationTargetError  # noqa: E402
 
 DEFAULT_MANIFEST = REPO_ROOT / "evaluation/datasets/inbox_synthetic_v1.manifest.json"
 DEFAULT_CONTEXT = REPO_ROOT / "evaluation/datasets/inbox_synthetic_v1_context.manifest.json"
@@ -80,13 +84,8 @@ def main(argv=None) -> int:
     started = time.monotonic()
     try:
         database_rows, audit = conditions.run_database(dataset, taxonomy, context, url)
-    except CleanupUnresolvedError as exc:  # the run finished, but its database was preserved
-        print(f"FAIL  {exc}", file=sys.stderr)
-        return 1
     except EvaluationTargetError as exc:
         print(f"FAIL  {exc}", file=sys.stderr)
-        for note in getattr(exc, "__notes__", ()):  # e.g. an unresolved cleanup after the refusal
-            print(f"FAIL  {note}", file=sys.stderr)
         return 2
     timings["database (all scenarios, incl. migrations)"] = time.monotonic() - started
     runs = {"offline": offline_rows, "controlled": controlled_rows,
@@ -100,8 +99,8 @@ def main(argv=None) -> int:
                                      environment=environment)
     for name, seconds in timings.items():
         print(f"time  {name}: {seconds:.1f} s (measured)")
-    if not audit["cleanup"]["verified"] or audit["mutations_detected"]:
-        print("FAIL  database cleanup or mutation check failed", file=sys.stderr)
+    if audit["mutations_detected"] or not all(audit["target"].values()):
+        print("FAIL  database mutation or target check failed", file=sys.stderr)
         return 1
     if args.check:
         committed = json.loads((output / "results.json").read_text(encoding="utf-8"))

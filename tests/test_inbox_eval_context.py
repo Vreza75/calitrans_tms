@@ -189,46 +189,6 @@ def test_driver_target_accepts_only_the_exact_allowed_target(args, kwargs):
     assert driver_target(args, kwargs, "127.0.0.1") == _identity("127.0.0.1", 55432, "calitrans_disposable_x")
 
 
-ACKNOWLEDGED = "postgresql://u:p@127.0.0.1:55432/calitrans_disposable_x"
-EVALUATOR = "postgresql://u:p@127.0.0.1:55432/calitrans_ineval_disposable_ab12"
-
-
-def test_qa_guard_identity_moves_only_the_acknowledged_identity(monkeypatch):
-    import os
-
-    from evaluation.inbox_eval.fresh_database import qa_guard_identity
-
-    monkeypatch.setenv("CALITRANS_ALLOW_QA_DATA", "YES_I_UNDERSTAND_QA_DATA_ONLY")
-    monkeypatch.setenv("CALITRANS_QA_DATABASE_IDENTITY", "127.0.0.1:55432/calitrans_disposable_x")
-    with qa_guard_identity(ACKNOWLEDGED, EVALUATOR):
-        assert os.environ["CALITRANS_QA_DATABASE_IDENTITY"] == "127.0.0.1:55432/calitrans_ineval_disposable_ab12"
-    assert os.environ["CALITRANS_QA_DATABASE_IDENTITY"] == "127.0.0.1:55432/calitrans_disposable_x"
-
-
-def test_qa_guard_identity_refuses_an_identity_for_another_database(monkeypatch):
-    import os
-
-    from evaluation.inbox_eval.fresh_database import EvaluationTargetError, qa_guard_identity
-
-    monkeypatch.setenv("CALITRANS_ALLOW_QA_DATA", "YES_I_UNDERSTAND_QA_DATA_ONLY")
-    monkeypatch.setenv("CALITRANS_QA_DATABASE_IDENTITY", "127.0.0.1:5433/calitrans_qa_test")
-    with pytest.raises(EvaluationTargetError):
-        with qa_guard_identity(ACKNOWLEDGED, EVALUATOR):
-            pytest.fail("rewrote an identity naming another database")
-    assert os.environ["CALITRANS_QA_DATABASE_IDENTITY"] == "127.0.0.1:5433/calitrans_qa_test"
-
-
-def test_qa_guard_identity_is_inert_when_the_guard_is_off(monkeypatch):
-    import os
-
-    from evaluation.inbox_eval.fresh_database import qa_guard_identity
-
-    monkeypatch.delenv("CALITRANS_ALLOW_QA_DATA", raising=False)
-    monkeypatch.delenv("CALITRANS_QA_DATABASE_IDENTITY", raising=False)
-    with qa_guard_identity(ACKNOWLEDGED, EVALUATOR):
-        assert "CALITRANS_QA_DATABASE_IDENTITY" not in os.environ
-
-
 CASE_VARIANT = "CALITRANS_DISPOSABLE_X"
 
 
@@ -267,7 +227,7 @@ def test_sqlalchemy_gate_treats_database_names_case_sensitively():
 def test_sanitized_connection_refuses_routing_parameters(query):
     """Boundary review A: a connection option must never redirect the
     evaluator's connections; it is refused rather than merged."""
-    from evaluation.inbox_eval.fresh_database import EvaluationTargetError, sanitized_connection
+    from evaluation.inbox_eval.database_target import EvaluationTargetError, sanitized_connection
 
     with pytest.raises(EvaluationTargetError):
         sanitized_connection(f"{ALLOWED}?{query}")
@@ -279,14 +239,14 @@ def test_sanitized_connection_refuses_routing_parameters(query):
     "postgresql://u:p@127.0.0.1:55432/",
 ])
 def test_sanitized_connection_requires_an_explicit_postgresql_target(url):
-    from evaluation.inbox_eval.fresh_database import EvaluationTargetError, sanitized_connection
+    from evaluation.inbox_eval.database_target import EvaluationTargetError, sanitized_connection
 
     with pytest.raises(EvaluationTargetError):
         sanitized_connection(url)
 
 
 def test_sanitized_connection_keeps_only_allowed_parameters_and_case():
-    from evaluation.inbox_eval.fresh_database import sanitized_connection
+    from evaluation.inbox_eval.database_target import sanitized_connection
 
     url = sanitized_connection("postgresql://u:p@127.0.0.1:55432/Calitrans_Disposable_X?sslmode=disable")
     assert (url.host, url.port, url.database, dict(url.query)) == (
@@ -304,7 +264,7 @@ def test_sanitized_connection_keeps_only_allowed_parameters_and_case():
 def test_acknowledgement_is_exact_and_case_sensitive_for_database_names(monkeypatch, acknowledged, url, accepted):
     from sqlalchemy.engine import make_url
 
-    from evaluation.inbox_eval.fresh_database import EvaluationTargetError, require_exact_acknowledgement
+    from evaluation.inbox_eval.database_target import EvaluationTargetError, require_exact_acknowledgement
 
     monkeypatch.setenv("INBOX_CERTIFICATION_DATABASE_IDENTITY", acknowledged)
     if accepted:
@@ -317,7 +277,7 @@ def test_acknowledgement_is_exact_and_case_sensitive_for_database_names(monkeypa
 @pytest.mark.parametrize("variable", ["PGHOSTADDR", "PGHOST", "PGPORT", "PGDATABASE", "PGSERVICE",
                                       "PGSERVICEFILE", "PGSYSCONFDIR", "PGOPTIONS", "PGTARGETSESSIONATTRS"])
 def test_routing_environment_is_refused_by_name(monkeypatch, variable):
-    from evaluation.inbox_eval.fresh_database import ROUTING_ENV, EvaluationTargetError, require_no_routing_environment
+    from evaluation.inbox_eval.database_target import ROUTING_ENV, EvaluationTargetError, require_no_routing_environment
 
     for name in ROUTING_ENV:
         monkeypatch.delenv(name, raising=False)
