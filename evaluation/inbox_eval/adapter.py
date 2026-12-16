@@ -30,9 +30,20 @@ def message_for(item: dict) -> dict:
 
 def predict(item: dict, taxonomy: Taxonomy) -> dict:
     """The pipeline's outputs for one labelled item, mapped to taxonomy v1."""
+    return map_prediction(run_pipeline(item), taxonomy)
+
+
+def run_pipeline(item: dict) -> list[dict]:
+    """The pipeline's prepared records for one labelled item (no attachments)."""
     from services import operations_inbox_service as ops
 
-    records = ops._prepare_operations_email_records(message_for(item), pre_saved_attachments=[])
+    return ops._prepare_operations_email_records(message_for(item), pre_saved_attachments=[])
+
+
+def map_prediction(records: list[dict], taxonomy: Taxonomy) -> dict:
+    """Map the first prepared record to taxonomy v1 (EI-EVAL-01A semantics)."""
+    from services import operations_inbox_service as ops
+
     first = records[0]
     classification = first.get("classification") or {}
     triage = first.get("triage") or {}

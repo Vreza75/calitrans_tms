@@ -1,0 +1,607 @@
+{
+  "background_loads": [
+    {
+      "booking_number": "HOU7700101",
+      "container_number": "TGHU7700102",
+      "customer": "Brazos Valley Furniture",
+      "reference_number": "HOU7700101"
+    },
+    {
+      "booking_number": "MSC7700201",
+      "container_number": "MSCU7700202",
+      "customer": "Importadora del Golfo",
+      "reference_number": "MSC7700201"
+    },
+    {
+      "booking_number": "ONE7700301",
+      "container_number": "ONEU7700302",
+      "customer": "Gulf Coast Plastics",
+      "reference_number": "ONE7700301"
+    }
+  ],
+  "conflicting_owner": "Harbor Point Distributors",
+  "context_id": "inbox_synthetic_v1_context",
+  "customers": [
+    "Aceros del Norte",
+    "Brazos Valley Furniture",
+    "Gulf Coast Plastics",
+    "Harbor Point Distributors",
+    "Importadora del Golfo"
+  ],
+  "dataset_id": "inbox_synthetic_v1",
+  "dataset_sha256": "e37e8d273c2a5e29318bd485bc08b2af59dea14f20e3891e031288e013d38cfa",
+  "description": "Synthetic customers and loads for database-aware evaluation, and the business truth of which customer sent each message and which existing load it refers to. Invented names and identifiers; no customer data.",
+  "messages": {
+    "ambiguous-01": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": null,
+      "loads": []
+    },
+    "ambiguous-02": {
+      "customer": "Importadora del Golfo",
+      "expected_load": null,
+      "loads": []
+    },
+    "ambiguous-03": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8870331",
+          "container_number": "TCLU7781204",
+          "reference_number": "HOU8870331"
+        }
+      ]
+    },
+    "ambiguous-04": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": null,
+      "loads": []
+    },
+    "appointment_change-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8847201",
+          "container_number": "TGHU4827361",
+          "reference_number": "HOU8847201"
+        }
+      ]
+    },
+    "appointment_change-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8812044",
+          "container_number": "MSCU7712108",
+          "reference_number": "MSC8812044"
+        }
+      ]
+    },
+    "appointment_change-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5521870",
+          "container_number": null,
+          "reference_number": "ONE5521870"
+        }
+      ]
+    },
+    "billing_dispute-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": null,
+      "loads": []
+    },
+    "billing_dispute-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": null,
+      "loads": []
+    },
+    "billing_dispute-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": null,
+      "loads": []
+    },
+    "booking_update-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8847201",
+          "container_number": "TGHU4827361",
+          "reference_number": "HOU8847201"
+        }
+      ]
+    },
+    "booking_update-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8812044",
+          "container_number": "MSCU7712093",
+          "reference_number": "MSC8812044"
+        }
+      ]
+    },
+    "booking_update-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5521870",
+          "container_number": null,
+          "reference_number": "ONE5521870"
+        }
+      ]
+    },
+    "business_correspondence-en": {
+      "customer": null,
+      "expected_load": null,
+      "loads": []
+    },
+    "business_correspondence-es": {
+      "customer": null,
+      "expected_load": null,
+      "loads": []
+    },
+    "business_correspondence-mixed": {
+      "customer": null,
+      "expected_load": null,
+      "loads": []
+    },
+    "cancellation-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU9910345",
+          "container_number": "TCLU5530921",
+          "reference_number": "HOU9910345"
+        }
+      ]
+    },
+    "cancellation-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8820417",
+          "container_number": "MSCU7720551",
+          "reference_number": "MSC8820417"
+        }
+      ]
+    },
+    "cancellation-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5530018",
+          "container_number": null,
+          "reference_number": "ONE5530018"
+        }
+      ]
+    },
+    "complaint-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": null,
+      "loads": []
+    },
+    "complaint-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": null,
+      "loads": []
+    },
+    "complaint-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": null,
+      "loads": []
+    },
+    "critical-01": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5521870",
+          "container_number": null,
+          "reference_number": "ONE5521870"
+        }
+      ]
+    },
+    "critical-02": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8812044",
+          "container_number": "MSCU7712108",
+          "reference_number": "MSC8812044"
+        }
+      ]
+    },
+    "critical-03": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": null,
+      "loads": []
+    },
+    "critical-04": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8850001",
+          "container_number": "TGHU4855120",
+          "reference_number": "HOU8850001"
+        }
+      ]
+    },
+    "document_request-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8812950",
+          "container_number": "TGHU4801177",
+          "reference_number": "HOU8812950"
+        }
+      ]
+    },
+    "document_request-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8804410",
+          "container_number": "MSCU7704418",
+          "reference_number": "MSC8804410"
+        }
+      ]
+    },
+    "document_request-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5512200",
+          "container_number": "ONEU2210984",
+          "reference_number": "ONE5512200"
+        }
+      ]
+    },
+    "driver_issue-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8850001",
+          "container_number": "TGHU4855120",
+          "reference_number": "HOU8850001"
+        }
+      ]
+    },
+    "driver_issue-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8840020",
+          "container_number": "MSCU7740022",
+          "reference_number": "MSC8840020"
+        }
+      ]
+    },
+    "driver_issue-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5540077",
+          "container_number": null,
+          "reference_number": "ONE5540077"
+        }
+      ]
+    },
+    "general_request-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": null,
+      "loads": []
+    },
+    "general_request-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": null,
+      "loads": []
+    },
+    "general_request-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": null,
+      "loads": []
+    },
+    "invoice-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8812950",
+          "container_number": "TGHU4801177",
+          "reference_number": "HOU8812950"
+        }
+      ]
+    },
+    "invoice-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8812044",
+          "container_number": "MSCU7712093",
+          "reference_number": "MSC8812044"
+        }
+      ]
+    },
+    "invoice-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": null,
+      "loads": []
+    },
+    "missing_information-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8861234",
+          "container_number": null,
+          "reference_number": "HOU8861234"
+        }
+      ]
+    },
+    "missing_information-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8833120",
+          "container_number": "MSCU7799012",
+          "reference_number": "MSC8833120"
+        }
+      ]
+    },
+    "missing_information-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5550191",
+          "container_number": null,
+          "reference_number": "ONE5550191"
+        }
+      ]
+    },
+    "multi-01": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8847201",
+          "container_number": "TGHU4827361",
+          "reference_number": "HOU8847201"
+        },
+        {
+          "booking_number": "HOU8812950",
+          "container_number": "TGHU4801177",
+          "reference_number": "HOU8812950"
+        }
+      ]
+    },
+    "multi-02": {
+      "customer": "Importadora del Golfo",
+      "expected_load": null,
+      "loads": []
+    },
+    "multi-03": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU9921100",
+          "container_number": null,
+          "reference_number": "HOU9921100"
+        },
+        {
+          "booking_number": "HOU8812950",
+          "container_number": "TGHU4801177",
+          "reference_number": "HOU8812950"
+        }
+      ]
+    },
+    "multi-04": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5550030",
+          "container_number": "ONEU2250031",
+          "reference_number": "ONE5550030"
+        }
+      ]
+    },
+    "multi-05": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": null,
+      "loads": []
+    },
+    "multi-06": {
+      "customer": "Importadora del Golfo",
+      "expected_load": null,
+      "loads": []
+    },
+    "new_booking-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": null,
+      "loads": []
+    },
+    "new_booking-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": null,
+      "loads": []
+    },
+    "new_booking-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": null,
+      "loads": []
+    },
+    "no_action-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": null,
+      "loads": []
+    },
+    "no_action-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": null,
+      "loads": []
+    },
+    "no_action-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": null,
+      "loads": []
+    },
+    "payment_inquiry-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": null,
+      "loads": []
+    },
+    "payment_inquiry-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": null,
+      "loads": []
+    },
+    "payment_inquiry-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": null,
+      "loads": []
+    },
+    "port_issue-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8890010",
+          "container_number": "TGHU4890013",
+          "reference_number": "HOU8890010"
+        }
+      ]
+    },
+    "port_issue-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8866300",
+          "container_number": "MSCU7766301",
+          "reference_number": "MSC8866300"
+        }
+      ]
+    },
+    "port_issue-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5534400",
+          "container_number": "ONEU2234410",
+          "reference_number": "ONE5534400"
+        }
+      ]
+    },
+    "quote_request-en": {
+      "customer": "Aceros del Norte",
+      "expected_load": null,
+      "loads": []
+    },
+    "quote_request-es": {
+      "customer": "Aceros del Norte",
+      "expected_load": null,
+      "loads": []
+    },
+    "quote_request-mixed": {
+      "customer": "Aceros del Norte",
+      "expected_load": null,
+      "loads": []
+    },
+    "service_inquiry-en": {
+      "customer": null,
+      "expected_load": null,
+      "loads": []
+    },
+    "service_inquiry-es": {
+      "customer": null,
+      "expected_load": null,
+      "loads": []
+    },
+    "service_inquiry-mixed": {
+      "customer": null,
+      "expected_load": null,
+      "loads": []
+    },
+    "spam-en": {
+      "customer": null,
+      "expected_load": null,
+      "loads": []
+    },
+    "spam-es": {
+      "customer": null,
+      "expected_load": null,
+      "loads": []
+    },
+    "spam-mixed": {
+      "customer": null,
+      "expected_load": null,
+      "loads": []
+    },
+    "status_request-en": {
+      "customer": "Brazos Valley Furniture",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "HOU8847201",
+          "container_number": "TGHU4827361",
+          "reference_number": "HOU8847201"
+        }
+      ]
+    },
+    "status_request-es": {
+      "customer": "Importadora del Golfo",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "MSC8812044",
+          "container_number": "MSCU7712093",
+          "reference_number": "MSC8812044"
+        }
+      ]
+    },
+    "status_request-mixed": {
+      "customer": "Gulf Coast Plastics",
+      "expected_load": 0,
+      "loads": [
+        {
+          "booking_number": "ONE5521870",
+          "container_number": null,
+          "reference_number": "ONE5521870"
+        }
+      ]
+    }
+  },
+  "scenarios": {
+    "ambiguous": "Each referenced load exists twice with the same identifiers and owner; no single load can be chosen.",
+    "conflicting": "Each referenced load exists once but belongs to another customer (Harbor Point Distributors).",
+    "unique": "Each referenced load exists once, owned by the message's customer.",
+    "unique_no_reference": "Sensitivity variant of unique: the same correctly owned loads, entered without a reference number (as a load keyed in by hand may be).",
+    "unmatched": "No referenced load exists."
+  },
+  "version": "1.0.0"
+}

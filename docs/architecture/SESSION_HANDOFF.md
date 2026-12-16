@@ -1,5 +1,24 @@
 # Session Handoff
 
+## EI-EVAL-01B context-aware evaluation (2026-12-15)
+
+Branch `feat/ei-eval-01b` from master `f3c054c`. Requirements reference: EI-GAP-01 and taxonomy v1. Project-native equivalents of toolkit PB-001, PB-002, PB-003 and PB-005; the toolkit is not adopted.
+
+- **What it does:** `python scripts/evaluate_inbox_context.py` compares offline, controlled-match and database-aware conditions on the 71 synthetic messages. It needs an acknowledged disposable PostgreSQL database; details are in [evaluation/README.md](../../evaluation/README.md).
+- **Results** ([results.md](../../evaluation/results/inbox_synthetic_v1_context/results.md)):
+    - Intent accuracy: 39.4% offline, 42.2% controlled, 40.8% database.
+    - Routing accuracy: 60.6% in all three.
+    - Messages referring to a load and called New Booking: 13, 8 and 11 of 33.
+    - Correct load links: 17 of 33 in the database condition, all `needs_confirmation`, none authorized.
+- **Analysis:** observations and hypotheses are in [analysis/inbox_synthetic_v1_context.md](../email_intelligence/analysis/inbox_synthetic_v1_context.md).
+- **Unchanged:** the EI-EVAL-01A baseline (reproduced exactly) and every production rule. The run made 0 mutations, and cleanup was verified.
+- **Review HOLD remediated (2026-12-15):**
+    - **P2-01 (final, `8319612`, `7a6290a`):** the evaluator creates, uses and drops a fresh `calitrans_ineval_disposable_<token>` database and never writes to the acknowledged one; it no longer infers row ownership from values. The driver guard refuses unrecognized or conflicting routing (`hostaddr`, `service`, multi-host, routing variables). The first round's signature-based ownership check (`db3b3c0`) was replaced: matching-signature operator records were deleted at `241fd44`.
+    - **P2-02:** the PostgreSQL version is environment metadata, excluded from `--check`.
+    - **Simplification (Option B, owner-approved 2026-12-15):** the evaluator-owned database lifecycle (`7a6290a`, `a947559`, `c4a7a80`) is replaced by the certified runner from PR #31 (`scripts/certify_partitioned.py` under `scripts/certify_expanded_suite.sh`). The evaluator keeps the hardened driver guard, URL validation, exact acknowledgement and routing-variable refusal, and requires a fresh target; it no longer creates, labels or drops databases.
+    - **P2-03:** the analysis states that only `appointment_change-es` was fixed by the controlled match.
+    - Metrics and predictions are unchanged. PostgreSQL 17 has not been run here.
+
 ## EI-EVAL-01A synthetic evaluation baseline (2026-12-15)
 
 Branch `feat/ei-eval-01a` from master `a18e0f4`. Requirements reference: the accepted EI-GAP-01 assessment. Project-native equivalents of toolkit PB-005, PB-001 and PB-003; the toolkit is not adopted.
