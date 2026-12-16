@@ -4,12 +4,12 @@
 
 | Field | Value |
 | --- | --- |
-| Results generated at | `7a6290a1a01ea220168e5c77564d715f8f8976d5` |
+| Results generated at | `9cba6076165a470381185d91154c7e36b7266af5` |
 | Dataset | inbox_synthetic_v1 v1.0.0, SHA-256 `e37e8d273c2a5e29318bd485bc08b2af59dea14f20e3891e031288e013d38cfa` |
 | Taxonomy | v1.0.0, SHA-256 `51bc921ddd2f61bbb09ea9012c871e2c9d5d4fe005338f1a350fad352c173ce8` |
 | Seed context | inbox_synthetic_v1_context v1.0.0, SHA-256 `078f1e69fcfc8e5658bfd6b6520fcaf0f75a9d48ca1bd1bca6d5b2e25d89860c` |
 | EI-EVAL-01A baseline | `evaluation/results/inbox_synthetic_v1/results.json` (SHA-256 `93db6f982381567b76a786d4fa48a012907953dc0158d0887a0ac8ae330b5ddc`); offline condition reproduces it: yes |
-| Database | PostgreSQL 16 (where these results were generated), disposable; 355 message runs; mutations detected 0; read-only rejections 0; cleanup verified: yes |
+| Database | PostgreSQL 16 (where these results were generated), disposable; 355 message runs; mutations detected 0; read-only rejections 0; target fresh before migrations: yes; read-only setting reset: yes; teardown: certified runner (scripts/certify_partitioned.py) |
 
 ## Three conditions
 

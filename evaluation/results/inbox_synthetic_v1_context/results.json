@@ -5,7 +5,7 @@
     "sha256": "93db6f982381567b76a786d4fa48a012907953dc0158d0887a0ac8ae330b5ddc"
   },
   "code_revision": {
-    "git_sha": "7a6290a1a01ea220168e5c77564d715f8f8976d5",
+    "git_sha": "9cba6076165a470381185d91154c7e36b7266af5",
     "worktree_dirty": false
   },
   "conditions": {
@@ -779,14 +779,14 @@
     "Observations only. Causes are discussed, as hypotheses, in docs/email_intelligence/analysis/."
   ],
   "database": {
-    "cleanup": {
-      "evaluator_database_absent": true,
-      "evaluator_database_dropped": true,
-      "verified": true
-    },
     "messages_checked": 355,
     "mutations_detected": 0,
-    "read_only_rejections": 0
+    "read_only_rejections": 0,
+    "target": {
+      "fresh_before_migrations": true,
+      "read_only_setting_reset": true
+    },
+    "teardown": "certified runner (scripts/certify_partitioned.py)"
   },
   "dataset": {
     "id": "inbox_synthetic_v1",
