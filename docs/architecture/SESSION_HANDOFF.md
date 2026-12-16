@@ -1,5 +1,13 @@
 # Session Handoff
 
+## EI-ARCH-02 BEIE integration contract v1 (2026-12-16)
+
+Branch `feat/ei-arch-02-contract` from master `a19646c`. Owner approved EI-ARCH-01 (all ten decisions, with conditions) on 2026-12-16; this is the first approved task. Project-native equivalents of toolkit PB-005, PB-006 and PB-007.
+
+- **What it adds:** the pinned BEIE contract (`contracts/beie/v1`, BEIE commit `b62b58a`, BEIE draft PR #28) and strict consumer models in `api/schemas/beie_events.py`. Details and blast radius: [BEIE_INTEGRATION.md](BEIE_INTEGRATION.md).
+- **What it does not do:** no endpoint, database change, worker or delivery. Nothing calls the new module.
+- **Next, each separately authorized, in order:** re-pin after the BEIE merge; hosting comparison and staging instructions; the TMS D4 document-finalize fix, the D1 interim attachment fix and the CSV importer deprecation as separate tasks; the read-only live inventory once connection details arrive.
+
 ## EI-EVAL-01B context-aware evaluation (2026-12-15)
 
 Branch `feat/ei-eval-01b` from master `f3c054c`. Requirements reference: EI-GAP-01 and taxonomy v1. Project-native equivalents of toolkit PB-001, PB-002, PB-003 and PB-005; the toolkit is not adopted.

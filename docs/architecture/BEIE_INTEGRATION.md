@@ -1,0 +1,46 @@
+# BEIE integration
+
+**Status: proposed (EI-ARCH-02).** The owner approved the direction in EI-ARCH-01 on 2026-12-16. This records the decision and pins contract v1. No endpoint, worker, schema change or delivery exists yet; each later phase needs its own approval.
+
+## Decision (proposed ADR)
+
+| | |
+| --- | --- |
+| Context | TMS and BEIE (Business Email Intelligent Engine) both acquire and interpret email. TMS ingestion runs on a 5-minute GitHub Actions cron, keeps no raw evidence, and cannot reach a 10-second Inbox target. |
+| Decision | BEIE owns email acquisition, raw evidence, parsing, attachment processing, classification, extraction, learning and model training and inference. TMS owns customer verification, load matching, authorization and every operational action. They integrate only through versioned events and a pull-only evidence API. |
+| Alternatives | Keep extending TMS email processing; share one database; call BEIE code from TMS. All three couple deployments and privileges. |
+| Consequences | The two deploy and fail independently. TMS keeps a pinned copy of the contract and must re-pin on every contract change. Legacy TMS ingestion stays in service until a per-mailbox cutover, then dormant until a separately approved retirement. |
+
+BEIE records the same decision as proposed ADR-019 in its `docs/DECISION_LOG.md`.
+
+## Contract v1 pin
+
+`contracts/beie/v1/` is a byte-for-byte copy of BEIE `contracts/tms/v1/`. `PIN.json` names the BEIE commit and the SHA-256 of `MANIFEST.sha256`; the manifest hashes every schema, fixture and example file. `contracts/.gitattributes` keeps the bytes identical on Windows.
+
+The current pin is BEIE commit `b62b58aa36aefd6baf75bd5846ca12b15982c35e` (draft PR #28, unmerged). Re-pin to the BEIE merge commit after its review.
+
+| Event | Direction | Purpose |
+| --- | --- | --- |
+| `email.received` | BEIE to TMS | Show the message in the Inbox: headers, current reply, raw evidence ID, attachment metadata. No attachment work precedes it. |
+| `email.enriched` | BEIE to TMS | Suggestions: intent, entities, customer candidates, attachment evidence and fields, with rule or model version |
+| `tms.correction` | TMS to BEIE | A human correction from TMS; reviewer role only, never a name |
+
+## Consumer boundary
+
+`api/schemas/beie_events.py` holds strict, closed pydantic models and `parse_beie_event`. They reject unknown fields, event types and schema versions, booleans in integer fields and non-UTC timestamps, and report each problem by JSON path. They only validate: nothing creates loads, sends email, writes the database or confirms a customer. Customer candidates stay suggestions until TMS customer verification decides.
+
+## Blast radius (PB-007)
+
+| Boundary | Effect of this change |
+| --- | --- |
+| Runtime code paths | None. No router, command, worker or service imports the new module. |
+| Database and migrations | None |
+| Configuration and secrets | None |
+| Dependencies | None; pydantic is already a direct dependency |
+| Tests | Adds `tests/test_beie_contract.py` (offline) |
+
+Highest-impact assumption: that the TMS models and the BEIE schema agree. `test_models_match_the_pinned_schema_field_for_field` compares every object's fields and required set recursively, and every golden and invalid example is checked through the models.
+
+## Not yet built
+
+Intake endpoint and idempotent upsert on the message key (needs an approved schema change); `tms.correction` outbox handler; evidence API proxy; reconciliation; the always-on BEIE worker; shadow mode and per-mailbox cutover. Order and gates: EI-ARCH-01 section 7.
