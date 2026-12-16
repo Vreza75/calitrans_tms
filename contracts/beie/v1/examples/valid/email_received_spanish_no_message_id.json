@@ -1,0 +1,58 @@
+{
+  "event_id": "00000000-0000-4000-8000-000000000002",
+  "event_type": "email.received",
+  "message_key": {
+    "account_alias": "synthetic",
+    "folder": "INBOX",
+    "uid": 1002,
+    "uidvalidity": 7
+  },
+  "occurred_at": "2026-12-16T15:00:01Z",
+  "payload": {
+    "acquired_at": "2026-12-16T15:00:00Z",
+    "attachments": [],
+    "current_text": "Necesitamos cambiar la cita para el contenedor SYNU7654321.\nGracias.",
+    "current_text_truncated": false,
+    "headers": {
+      "cc": [],
+      "from": [
+        {
+          "address": "importadora@example.invalid",
+          "name": "Importadora Sintetica"
+        }
+      ],
+      "in_reply_to": [
+        "syn-2001@example.invalid"
+      ],
+      "message_id": null,
+      "references": [
+        "syn-2000@example.invalid",
+        "syn-2001@example.invalid"
+      ],
+      "sent_at": "2026-12-16T15:05:00Z",
+      "subject": "Re: Cita de entrega SYN-2002",
+      "to": [
+        {
+          "address": "ops@example.invalid",
+          "name": "Operations"
+        }
+      ]
+    },
+    "processing": {
+      "version": "1",
+      "warnings": [
+        "html_rendered"
+      ]
+    },
+    "quoted_history_present": false,
+    "raw": {
+      "evidence_id": "sha256:2cbe370a7a6e22236da5ffaf57e0f4f9b404bb6072f7ac031b91d4096457963d",
+      "sha256": "2cbe370a7a6e22236da5ffaf57e0f4f9b404bb6072f7ac031b91d4096457963d",
+      "size": 802
+    },
+    "server_received_at": null
+  },
+  "producer": "beie@0000000",
+  "schema_version": 1,
+  "sequence": 1
+}

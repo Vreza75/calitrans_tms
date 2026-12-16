@@ -1,0 +1,67 @@
+{
+  "event": {
+    "event_id": "00000000-0000-4000-8000-000000000001",
+    "event_type": "email.received",
+    "message_key": {
+      "account_alias": "synthetic",
+      "folder": "INBOX",
+      "uid": 1001,
+      "uidvalidity": 7
+    },
+    "occurred_at": "2026-12-16T15:00:01Z",
+    "payload": {
+      "acquired_at": "2026-12-16T15:00:00Z",
+      "attachments": [
+        {
+          "content_type": "application/pdf",
+          "filename": "rate-confirmation.pdf",
+          "index": 0,
+          "inline": false
+        }
+      ],
+      "current_text_truncated": false,
+      "headers": {
+        "cc": [
+          {
+            "address": "billing@example.invalid",
+            "name": "Billing"
+          }
+        ],
+        "from": [
+          {
+            "address": "dispatch@example.invalid",
+            "name": "Dispatch Desk"
+          }
+        ],
+        "in_reply_to": [],
+        "message_id": "syn-1001@example.invalid",
+        "references": [],
+        "sent_at": "2026-12-16T15:00:00Z",
+        "subject": "Booking SYN-1001 appointment request",
+        "to": [
+          {
+            "address": "ops@example.invalid",
+            "name": "Operations"
+          }
+        ]
+      },
+      "processing": {
+        "version": "1",
+        "warnings": [
+          "provisional_segmentation"
+        ]
+      },
+      "quoted_history_present": true,
+      "raw": {
+        "evidence_id": "sha256:adf44594dcb6ef12acaba0eeeefba6967e5bd82463f6dd14a851d57f80f4c720",
+        "sha256": "adf44594dcb6ef12acaba0eeeefba6967e5bd82463f6dd14a851d57f80f4c720",
+        "size": 870
+      },
+      "server_received_at": null
+    },
+    "producer": "beie@0000000",
+    "schema_version": 1,
+    "sequence": 1
+  },
+  "expected_error": "missing current_text"
+}
