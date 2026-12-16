@@ -17,7 +17,7 @@ BEIE records the same decision as proposed ADR-019 in its `docs/DECISION_LOG.md`
 
 `contracts/beie/v1/` is a byte-for-byte copy of BEIE `contracts/tms/v1/`. `PIN.json` names the BEIE commit and the SHA-256 of `MANIFEST.sha256`; the manifest hashes every schema, fixture and example file. `contracts/.gitattributes` keeps the bytes identical on Windows.
 
-The current pin is BEIE commit `b62b58aa36aefd6baf75bd5846ca12b15982c35e` (draft PR #28, unmerged). Re-pin to the BEIE merge commit after its review.
+The current pin is BEIE commit `9020bb7527d2e3d226240e49c68181d5435f6b7b` (draft PR #28, unmerged). Re-pin to the BEIE merge commit after its review.
 
 | Event | Direction | Purpose |
 | --- | --- | --- |
