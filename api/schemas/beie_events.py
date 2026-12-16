@@ -7,7 +7,7 @@ suggests and TMS decides (docs/architecture/BEIE_INTEGRATION.md).
 
 Strict, closed models that apply the same three layers as BEIE
 (docs/INTEGRATION_CONTRACT.md in BEIE): the schema; wire rules (full-string
-patterns, integer tokens only, finite numbers); and cross-field rules
+patterns, integer tokens only, finite numbers, Unicode scalar strings); and cross-field rules
 (evidence_id equals "sha256:" + sha256; asserted or abstained intent;
 attachment_index set exactly for attachment entities). Every shared fixture
 must get the same verdict, at the same JSON path, in both repositories.
@@ -263,11 +263,27 @@ def _problem(error: dict[str, Any]) -> str:
     return f"${path}: {error['msg']}"
 
 
+def _require_unicode_scalars(value: Any, path: str = "$") -> None:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise InvalidBeieEvent([f"{path}: string contains a surrogate code point"]) from None
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _require_unicode_scalars(key, f"{path}[{key!r}]")
+            _require_unicode_scalars(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _require_unicode_scalars(item, f"{path}[{index}]")
+
+
 def parse_beie_event(data: Mapping[str, Any]) -> EmailReceived | EmailEnriched | TmsCorrection:
     """Validate one decoded JSON event against contract v1, or raise
     InvalidBeieEvent naming every problem by JSON path."""
     if not isinstance(data, Mapping):
         raise InvalidBeieEvent(["$: must be an object"])
+    _require_unicode_scalars(data)
     if data.get("schema_version") != SCHEMA_VERSION or type(data.get("schema_version")) is not int:
         raise InvalidBeieEvent(["$.schema_version: unsupported schema version"])
     try:

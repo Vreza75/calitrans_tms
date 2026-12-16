@@ -17,7 +17,7 @@ BEIE records the same decision as proposed ADR-019 in its `docs/DECISION_LOG.md`
 
 `contracts/beie/v1/` is a byte-for-byte copy of BEIE `contracts/tms/v1/`. `PIN.json` names the BEIE commit and the SHA-256 of `MANIFEST.sha256`; the manifest hashes every schema, fixture and example file. `contracts/.gitattributes` keeps the bytes identical on Windows.
 
-The current pin is BEIE commit `ca8c765fe4845c38b1d98795f4a7fbcda549332e` (draft PR #28, unmerged). Re-pin to the BEIE merge commit after its review.
+The current pin is BEIE commit `6552f617e7c09f1b2c7fffa0443b50660f544c12` (draft PR #28, unmerged). Re-pin to the BEIE merge commit after its review.
 
 | Event | Direction | Purpose |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ The current pin is BEIE commit `ca8c765fe4845c38b1d98795f4a7fbcda549332e` (draft
 | Wire | Full-string patterns; integers are integer tokens (never `1.0` or a boolean); numbers are finite (no `NaN` or `Infinity`) |
 | Semantic | `evidence_id` equals `sha256:` + `sha256`; an intent is either asserted (primary and finite confidence) or abstained (none of primary, confidence or secondary); `attachment_index` set exactly for attachment entities |
 
-Each problem is reported by JSON path, in the same words as BEIE's validator where the fixtures name them. The models only validate: nothing creates loads, sends email, writes the database or confirms a customer. Customer candidates stay suggestions until TMS customer verification decides. Ordering, duplicate and conflict handling (BEIE `INTEGRATION_CONTRACT.md`, "Delivery, ordering and idempotency") applies to the future intake, not to these models.
+Each problem is reported by JSON path, in the same words as BEIE's validator where the fixtures name them. The models only validate: nothing creates loads, sends email, writes the database or confirms a customer. Customer candidates stay suggestions until TMS customer verification decides. The wire layer rejects surrogate code points in strings and object member names. Ordering, duplicate and conflict handling (BEIE `INTEGRATION_CONTRACT.md`, "Delivery, ordering and idempotency") applies to the future intake, not to these models.
 
 ## Blast radius (PB-007)
 

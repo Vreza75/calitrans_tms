@@ -258,3 +258,20 @@ def test_stock_python_validators_let_a_trailing_newline_through_a_pattern():
     case = _load(CONTRACT / "examples" / "invalid" / "trailing_newline_occurred_at.json")
     assert jsonschema.Draft202012Validator(SCHEMA).is_valid(case["event"])
     assert not FULL_MATCH(SCHEMA).is_valid(case["event"])
+
+
+@pytest.mark.parametrize("value", ["\ud800", "\udfff", {"bad\ud800": 1}, ["nested\udfff"]])
+def test_surrogates_are_rejected_at_their_wire_path(value):
+    event = _received()
+    event["payload"]["headers"]["subject"] = value
+    with pytest.raises(InvalidBeieEvent) as rejected:
+        parse_beie_event(event)
+    assert rejected.value.problems[0].startswith("$.payload.headers.subject")
+    assert "surrogate code point" in rejected.value.problems[0]
+
+
+def test_escaped_surrogate_pair_decodes_to_a_valid_scalar():
+    event = _received()
+    subject = json.loads(r'"\ud83d\ude9a"')
+    event["payload"]["headers"]["subject"] = subject
+    assert parse_beie_event(event).payload.headers.subject == subject
