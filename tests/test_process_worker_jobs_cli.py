@@ -74,7 +74,7 @@ def test_retry_all_with_yes_proceeds_to_the_repo_call(monkeypatch):
     def _fake_transaction():
         return _FakeConn()
 
-    def _fake_retry_all_failed(conn, *, reset_attempts=False):
+    def _fake_retry_all_failed(conn, *, reset_attempts=False, max_attempts=None):
         called["reset_attempts"] = reset_attempts
         return 3
 

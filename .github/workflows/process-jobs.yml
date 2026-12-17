@@ -78,9 +78,11 @@ jobs:
         # Step-level limit (TMS-WORKER-FIX-01): if the worker ever overruns,
         # only this step fails and the outbox/realtime steps below still
         # run; the job-level 10-minute limit would cancel them all. The CLI
-        # stops claiming after 210s and each job is capped at 120s, so a
-        # normal worst case ends well inside 6 minutes.
-        timeout-minutes: 6
+        # stops claiming after 150s and each job is capped at 120s, so a
+        # normal worst case ends inside 5 minutes, leaving the rest of the
+        # 10-minute job for setup, outbox and realtime (measured at most
+        # about 50s together across the last successful runs).
+        timeout-minutes: 5
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           IMAP_SERVER: ${{ secrets.IMAP_SERVER }}

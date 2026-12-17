@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -65,12 +66,6 @@ def _start_grandchild_then_hang(payload):
     return True, ""
 
 
-def _report_pid_then_hang(payload):
-    Path(payload["pid_file"]).write_text(str(os.getpid()))
-    time.sleep(3600)
-    return True, ""
-
-
 def _record(payload):
     with db_client.transaction() as conn:
         conn.execute(text("insert into fix01_effects (label) values (:label)"), {"label": payload["label"]})
@@ -89,6 +84,22 @@ def _record_after_delay(payload):
     return _record(payload)
 
 
+def _reclaimed_and_reclaimed_meanwhile(payload):
+    """While this attempt runs, its claim is lost: an operator reclaims it
+    (or, for "retry", fails and requeues it) and a newer worker claims the
+    row. This attempt then reports success - which must not land."""
+    with db_client.transaction() as conn:
+        if payload["path"] == "reclaim":
+            worker_job_repo.reclaim_stuck_processing(conn, older_than=timedelta(0), max_attempts=processor.MAX_ATTEMPTS)
+        else:
+            conn.execute(text("update worker_jobs set status = 'failed', claimed_at = null where status = 'processing'"))
+            worker_job_repo.retry_job(conn, payload["job_id"], reset_attempts=True, max_attempts=processor.MAX_ATTEMPTS)
+    with db_client.transaction() as conn:
+        newer = worker_job_repo.claim_next_job(conn, max_attempts=processor.MAX_ATTEMPTS)
+    Path(payload["newer_claim"]).write_text(f"{newer['id']}|{newer['claimed_at'].isoformat()}|{newer['attempt_count']}")
+    return True, ""
+
+
 def _fail(payload):
     return False, "transient failure"
 
@@ -104,6 +115,15 @@ def _alive(pid: int) -> bool:
             return fh.read().split()[2] != "Z"
     except OSError:
         return True
+
+
+def _gone_within(pid: int, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while _alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
 
 
 # --- process tests (no database) ----------------------------------------------
@@ -142,38 +162,72 @@ def test_timed_out_handler_cannot_produce_a_late_side_effect(tmp_path):
     assert not marker.exists()
 
 
+def _grandchild_then(payload):
+    """Start a descendant that writes a marker later, then end as the
+    scenario says. The descendant must never write."""
+    code = f"import time, pathlib; time.sleep({payload['delay']}); pathlib.Path({payload['marker']!r}).write_text('late')"
+    child = subprocess.Popen([sys.executable, "-c", code])
+    Path(payload["pid_file"]).write_text(str(child.pid))
+    if payload["then"] == "raise":
+        raise RuntimeError("handler failed after starting a descendant")
+    if payload["then"] == "hang":
+        time.sleep(3600)
+    if payload["then"] == "detach":
+        # Double fork: the descendant's parent exits at once, so it is
+        # re-parented away from the job, but stays in the job's group.
+        if os.fork() == 0:
+            subprocess.Popen([sys.executable, "-c", code.replace(".write_text('late')", ".with_suffix('.2').write_text('late')")])
+            os._exit(0)
+    return True, ""
+
+
 @POSIX_ONLY
-def test_timeout_also_stops_processes_the_handler_started(tmp_path):
-    marker = tmp_path / "grandchild.txt"
-    _, _, timed_out = processor._run_handler(_start_grandchild_then_hang, {"delay": 1.5, "marker": str(marker)}, 0.5)
-    assert timed_out
+@pytest.mark.parametrize("then, timeout", [("return", 10), ("raise", 10), ("detach", 10), ("hang", 0.5)])
+def test_no_descendant_survives_the_job(tmp_path, then, timeout):
+    """P2-02: whether the handler returns, raises, detaches a grandchild
+    or times out - and whether or not the handler process has already
+    exited - every descendant is gone when _run_handler returns."""
+    marker, pid_file = tmp_path / "late.txt", tmp_path / "descendant.pid"
+    payload = {"delay": 1.5, "marker": str(marker), "pid_file": str(pid_file), "then": then}
+    processor._run_handler(_grandchild_then, payload, timeout)
+    # SIGKILL is already sent when _run_handler returns; delivery is
+    # asynchronous, so allow the kernel a moment to finish it.
+    assert _gone_within(int(pid_file.read_text()), 1.0)
     time.sleep(2.5)
     assert not marker.exists()
+    assert not marker.with_suffix(".2").exists()
+    assert not [c for c in multiprocessing.active_children() if c.is_alive()]
 
 
-def _worker_running_one_job(pid_file: str) -> None:
-    processor._run_handler(_report_pid_then_hang, {"pid_file": pid_file}, 1)
+def _report_pid_start_grandchild_then_hang(payload):
+    Path(payload["pid_file"]).write_text(str(os.getpid()))
+    return _grandchild_then({**payload, "pid_file": payload["pid_file"] + ".descendant", "then": "hang"})
+
+
+def _worker_running_one_job(payload) -> None:
+    processor._run_handler(_report_pid_start_grandchild_then_hang, payload, 60)
 
 
 @POSIX_ONLY
-def test_job_process_stops_itself_when_its_worker_is_killed(tmp_path):
-    """Interrupted worker: kill -9 the worker mid-job; the orphaned job
-    process must not run on unbounded (its SIGALRM backstop ends it at
-    limit + grace)."""
-    pid_file = tmp_path / "job.pid"
-    worker = multiprocessing.get_context("fork").Process(target=_worker_running_one_job, args=(str(pid_file),))
+def test_killed_worker_leaves_no_job_process_or_descendant_behind(tmp_path):
+    """P2-02 parent termination: kill -9 the worker mid-job (limit 60s);
+    the supervisor notices at once and kills the handler and its
+    descendants - nothing waits for the limit."""
+    pid_file, marker = tmp_path / "handler.pid", tmp_path / "late.txt"
+    payload = {"pid_file": str(pid_file), "marker": str(marker), "delay": 1.5}
+    worker = multiprocessing.get_context("fork").Process(target=_worker_running_one_job, args=(payload,))
     worker.start()
+    descendant_file = Path(str(pid_file) + ".descendant")
     deadline = time.monotonic() + 10
-    while not pid_file.exists() and time.monotonic() < deadline:
+    while not descendant_file.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
-    job_pid = int(pid_file.read_text())
+    handler_pid, descendant_pid = int(pid_file.read_text()), int(descendant_file.read_text())
     os.kill(worker.pid, signal.SIGKILL)
     worker.join(5)
-    assert _alive(job_pid)  # orphaned, still within its limit
-    deadline = time.monotonic() + 1 + processor._KILL_GRACE_SECONDS + 5
-    while _alive(job_pid) and time.monotonic() < deadline:
-        time.sleep(0.1)
-    assert not _alive(job_pid)
+    assert _gone_within(handler_pid, 1.0)
+    assert _gone_within(descendant_pid, 1.0)
+    time.sleep(2)
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "900", "abc"])
@@ -225,6 +279,9 @@ def test_workflow_cannot_let_the_worker_step_starve_outbox_and_realtime():
         cli.DEFAULT_MAX_RUNTIME_SECONDS + processor.DEFAULT_JOB_TIMEOUT_SECONDS + processor._KILL_GRACE_SECONDS
     )
     assert worst_case < step_limit * 60 - 20  # margin for start-up and reclaim
+    # Everything else (setup, install, enqueue, outbox, realtime) measured
+    # at most ~50s together over the last 13 successful runs; reserve 4 min.
+    assert (job_limit - step_limit) * 60 >= 240
 
     for step_id in ("outbox", "realtime_events"):
         block = re.search(rf"id: {step_id}\n(.*?)(?:\n      - name:|\Z)", workflow, re.S).group(1)
@@ -293,22 +350,26 @@ class TestQueueProgressOnPostgres:
         assert "time limit" in row["last_error"]
         assert processor.process_one(timeout_seconds=0.5) is None  # no longer blocks the queue
 
-        with db_client.transaction() as conn:  # controlled recovery still works
-            assert worker_job_repo.retry_job(conn, job_id)
-        assert self._row(job_id)["status"] == "pending"
+        with db_client.transaction() as conn:  # controlled recovery: explicit reset at the limit
+            assert not worker_job_repo.retry_job(conn, job_id, max_attempts=processor.MAX_ATTEMPTS)
+            assert worker_job_repo.retry_job(conn, job_id, reset_attempts=True, max_attempts=processor.MAX_ATTEMPTS)
+        row = self._row(job_id)
+        assert (row["status"], row["attempt_count"]) == ("pending", 0)
+        assert row["last_error"].startswith("Requeued by operator (attempts reset); previous error: ")
 
     def test_interrupted_job_keeps_its_attempt_count_and_stops_at_the_limit(self):
         job_id = self._enqueue("interrupted-1", "test.any")
         for expected_attempt in range(1, processor.MAX_ATTEMPTS + 1):
             with db_client.transaction() as conn:
-                claimed = worker_job_repo.claim_next_job(conn)
+                claimed = worker_job_repo.claim_next_job(conn, max_attempts=processor.MAX_ATTEMPTS)
             assert (claimed["id"], claimed["attempt_count"]) == (job_id, expected_attempt)
             # The worker is killed here: no result is ever recorded.
             db_client.execute("update worker_jobs set claimed_at = now() - interval '1 hour' where id = :id", {"id": job_id})
             with db_client.transaction() as conn:
-                assert worker_job_repo.reclaim_stuck_processing(
+                recovered = worker_job_repo.reclaim_stuck_processing(
                     conn, older_than=processor.RECLAIM_STALE_AFTER, max_attempts=processor.MAX_ATTEMPTS
-                ) == 1
+                )
+            assert [r["id"] for r in recovered] == [job_id]
             row = self._row(job_id)
             assert row["attempt_count"] == expected_attempt
             if expected_attempt < processor.MAX_ATTEMPTS:
@@ -322,7 +383,7 @@ class TestQueueProgressOnPostgres:
         with db_client.transaction() as conn:
             assert worker_job_repo.reclaim_stuck_processing(
                 conn, older_than=processor.RECLAIM_STALE_AFTER, max_attempts=processor.MAX_ATTEMPTS
-            ) == 0
+            ) == []
         assert self._row(job_id)["status"] == "processing"
 
     def test_timed_out_handler_cannot_commit_late_or_leave_uncommitted_changes(self, monkeypatch):
@@ -394,3 +455,111 @@ class TestQueueProgressOnPostgres:
         assert self._enqueue("retry-1", "test.fail") == job_id  # same key -> same row
         row_after = self._row(job_id)
         assert (row_after["status"], row_after["attempt_count"]) == ("pending", 1)
+
+    # --- P2-01: claim ownership -------------------------------------------
+
+    def test_stale_claim_cannot_complete_retry_or_fail_a_newer_claim(self):
+        job_id = self._enqueue("fence-1", "test.any")
+        with db_client.transaction() as conn:
+            stale = worker_job_repo.claim_next_job(conn, max_attempts=processor.MAX_ATTEMPTS)
+        db_client.execute("update worker_jobs set claimed_at = now() - interval '1 hour' where id = :id", {"id": job_id})
+        with db_client.transaction() as conn:
+            worker_job_repo.reclaim_stuck_processing(conn, older_than=processor.RECLAIM_STALE_AFTER)
+        with db_client.transaction() as conn:
+            newer = worker_job_repo.claim_next_job(conn, max_attempts=processor.MAX_ATTEMPTS)
+        assert newer["id"] == job_id
+
+        stale_token = {"claimed_at": stale["claimed_at"], "attempt_count": stale["attempt_count"]}
+        with db_client.transaction() as conn:
+            assert not worker_job_repo.mark_completed(conn, job_id, **stale_token)
+            assert not worker_job_repo.mark_retry(conn, job_id, **stale_token, error="stale", delay=timedelta(0))
+            assert not worker_job_repo.mark_failed(conn, job_id, **stale_token, error="stale")
+        row = self._row(job_id)
+        assert (row["status"], row["attempt_count"], row["last_error"]) == (
+            "processing", 2, worker_job_repo.INTERRUPTED_ERROR,
+        )
+
+        newer_token = {"claimed_at": newer["claimed_at"], "attempt_count": newer["attempt_count"]}
+        with db_client.transaction() as conn:
+            assert worker_job_repo.mark_completed(conn, job_id, **newer_token)
+            assert not worker_job_repo.mark_completed(conn, job_id, **newer_token)  # already resolved
+        assert self._row(job_id)["status"] == "completed"
+
+    @pytest.mark.parametrize("path", ["reclaim", "retry"])
+    def test_worker_whose_claim_was_taken_records_nothing(self, monkeypatch, tmp_path, path):
+        """The exact race through the real processor: the attempt's claim is
+        reclaimed (or failed and retried by an operator) and claimed by a
+        newer worker while the attempt runs; the attempt's success must
+        not overwrite the newer claim."""
+        monkeypatch.setitem(processor.JOB_HANDLERS, "test.race", _reclaimed_and_reclaimed_meanwhile)
+        newer_claim = tmp_path / "newer"
+        job_id = self._enqueue("race-1", "test.race", {"path": path, "newer_claim": str(newer_claim)})
+        db_client.execute(
+            "update worker_jobs set payload = payload || jsonb_build_object('job_id', id) where id = :id", {"id": job_id}
+        )
+
+        result = processor.process_one(timeout_seconds=30)
+        assert result["outcome"] == "superseded"
+
+        newer_id, newer_claimed_at, newer_attempt = newer_claim.read_text().split("|")
+        row = db_client.read_records(
+            "select status, claimed_at, attempt_count, completed_at from worker_jobs where id = :id", {"id": job_id}
+        )[0]
+        assert int(newer_id) == job_id
+        assert row["status"] == "processing"  # still the newer claim's
+        assert row["claimed_at"] == datetime.fromisoformat(newer_claimed_at)
+        assert row["attempt_count"] == int(newer_attempt)
+        assert row["completed_at"] is None
+
+    # --- P2-03: attempt limit at claim ----------------------------------------
+
+    def test_pending_row_at_the_limit_is_never_claimed_and_is_failed_visibly(self):
+        exhausted = self._enqueue("limit-1", "test.any")
+        behind = self._enqueue("limit-2", "test.any")
+        db_client.execute(
+            "update worker_jobs set attempt_count = :n where id = :id", {"n": processor.MAX_ATTEMPTS, "id": exhausted}
+        )
+        with db_client.transaction() as conn:
+            claimed = worker_job_repo.claim_next_job(conn, max_attempts=processor.MAX_ATTEMPTS)
+        assert claimed["id"] == behind  # the exhausted row was skipped
+        assert self._row(exhausted)["attempt_count"] == processor.MAX_ATTEMPTS  # no attempt started
+
+        failed = processor.recover_jobs()
+        assert [(r["id"], r["outcome"]) for r in failed] == [(exhausted, "failed")]
+        row = self._row(exhausted)
+        assert (row["status"], row["attempt_count"], row["last_error"]) == (
+            "failed", processor.MAX_ATTEMPTS, worker_job_repo.EXHAUSTED_PENDING_ERROR,
+        )
+
+    def test_retry_all_requeues_only_jobs_with_attempts_left_unless_reset(self):
+        spent = self._enqueue("retry-all-spent", "test.any")
+        left = self._enqueue("retry-all-left", "test.any")
+        db_client.execute("update worker_jobs set status = 'failed', attempt_count = :n where id = :id",
+                          {"n": processor.MAX_ATTEMPTS, "id": spent})
+        db_client.execute("update worker_jobs set status = 'failed', attempt_count = 2 where id = :id", {"id": left})
+        with db_client.transaction() as conn:
+            assert worker_job_repo.retry_all_failed(conn, max_attempts=processor.MAX_ATTEMPTS) == 1
+        assert (self._row(spent)["status"], self._row(left)["status"]) == ("failed", "pending")
+        with db_client.transaction() as conn:
+            assert worker_job_repo.retry_all_failed(conn, reset_attempts=True, max_attempts=processor.MAX_ATTEMPTS) == 1
+        assert (self._row(spent)["status"], self._row(spent)["attempt_count"]) == ("pending", 0)
+
+    @pytest.mark.parametrize("operator_reclaim", [False, True])
+    def test_cli_exits_non_zero_when_recovery_fails_a_job(self, monkeypatch, capsys, operator_reclaim):
+        import scripts.process_worker_jobs as cli
+
+        job_id = self._enqueue("cli-recovery-1", "test.any")
+        db_client.execute(
+            "update worker_jobs set status = 'processing', attempt_count = :n, claimed_at = now() - interval '1 hour' "
+            "where id = :id",
+            {"n": processor.MAX_ATTEMPTS, "id": job_id},
+        )
+        argv = ["process_worker_jobs.py", "process", "--job-timeout-seconds", "5"]
+        if operator_reclaim:
+            argv += ["--reclaim-stuck-minutes", "30"]
+        monkeypatch.setattr(sys, "argv", argv)
+        assert cli.main() == 1
+        out = capsys.readouterr().out
+        assert f"id={job_id} job_type=test.any outcome=failed" in out
+        assert "1 terminally failed" in out
+        assert self._row(job_id)["status"] == "failed"

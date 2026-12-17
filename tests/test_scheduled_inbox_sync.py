@@ -357,13 +357,13 @@ def test_db_stuck_processing_job_is_reclaimed_so_sync_resumes(scratch_db):
 
     # Reclaim resets the stale 'processing' row to 'pending' ...
     with transaction() as conn:
-        assert reclaim_stuck_processing(conn, older_than=timedelta(minutes=15)) == 1
+        assert len(reclaim_stuck_processing(conn, older_than=timedelta(minutes=15))) == 1
     # ... and it is now claimable, so a worker will actually run the sync.
     with transaction() as conn:
         claimed = claim_next_job(conn)
     assert claimed is not None and claimed["job_type"] == "inbox.sync"
     with transaction() as conn:
-        mark_completed(conn, claimed["id"])
+        mark_completed(conn, claimed["id"], claimed_at=claimed["claimed_at"], attempt_count=claimed["attempt_count"])
 
     # Syncing resumes: a later interval enqueues a fresh job.
     resumed = commands.request_scheduled_inbox_sync(now=3600.0)

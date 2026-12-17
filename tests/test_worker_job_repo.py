@@ -248,7 +248,7 @@ class TestPostgresWorkerJobLifecycle:
         from datetime import timedelta
 
         with db_client.transaction() as conn:
-            worker_job_repo.mark_retry(conn, claimed["id"], error="transient failure", delay=timedelta(seconds=0))
+            worker_job_repo.mark_retry(conn, claimed["id"], claimed_at=claimed["claimed_at"], attempt_count=claimed["attempt_count"], error="transient failure", delay=timedelta(seconds=0))
         row = db_client.read_df(
             "select status, attempt_count, last_error from worker_jobs where id = :id", {"id": claimed["id"]}
         ).iloc[0]
@@ -261,7 +261,7 @@ class TestPostgresWorkerJobLifecycle:
         assert reclaimed["id"] == claimed["id"]
 
         with db_client.transaction() as conn:
-            worker_job_repo.mark_completed(conn, claimed["id"])
+            worker_job_repo.mark_completed(conn, reclaimed["id"], claimed_at=reclaimed["claimed_at"], attempt_count=reclaimed["attempt_count"])
         row = db_client.read_df(
             "select status, completed_at from worker_jobs where id = :id", {"id": claimed["id"]}
         ).iloc[0]
@@ -284,7 +284,7 @@ class TestPostgresWorkerJobLifecycle:
         assert claimed is not None
 
         with db_client.transaction() as conn:
-            reclaimed_count = worker_job_repo.reclaim_stuck_processing(conn, older_than=timedelta(minutes=10))
+            reclaimed_count = len(worker_job_repo.reclaim_stuck_processing(conn, older_than=timedelta(minutes=10)))
         assert reclaimed_count == 0
 
         status = db_client.read_df(
@@ -307,7 +307,7 @@ class TestPostgresWorkerJobLifecycle:
             )
 
         with db_client.transaction() as conn:
-            reclaimed_count = worker_job_repo.reclaim_stuck_processing(conn, older_than=timedelta(minutes=10))
+            reclaimed_count = len(worker_job_repo.reclaim_stuck_processing(conn, older_than=timedelta(minutes=10)))
         assert reclaimed_count == 1
 
         row = db_client.read_df(
@@ -355,7 +355,7 @@ class TestPostgresWorkerJobLifecycle:
         assert claimed["id"] == job_id
 
         with db_client.transaction() as conn:
-            worker_job_repo.mark_failed(conn, claimed["id"], error="terminal failure")
+            worker_job_repo.mark_failed(conn, claimed["id"], claimed_at=claimed["claimed_at"], attempt_count=claimed["attempt_count"], error="terminal failure")
 
         self._enqueue("pg-retry-job-still-pending")
         with db_client.transaction() as conn:
@@ -386,7 +386,7 @@ class TestPostgresWorkerJobLifecycle:
             claimed = worker_job_repo.claim_next_job(conn)
         assert claimed["id"] == job_id
         with db_client.transaction() as conn:
-            worker_job_repo.mark_failed(conn, claimed["id"], error="terminal failure")
+            worker_job_repo.mark_failed(conn, claimed["id"], claimed_at=claimed["claimed_at"], attempt_count=claimed["attempt_count"], error="terminal failure")
 
         with db_client.transaction() as conn:
             requeued = worker_job_repo.retry_job(conn, claimed["id"], reset_attempts=True)
@@ -396,18 +396,21 @@ class TestPostgresWorkerJobLifecycle:
             "select attempt_count, last_error from worker_jobs where id = :id", {"id": claimed["id"]}
         ).iloc[0]
         assert row["attempt_count"] == 0
-        assert row["last_error"] is None
+        # Audited: the requeue is noted, the previous error kept behind it.
+        assert row["last_error"] == "Requeued by operator (attempts reset); previous error: terminal failure"
 
     def test_retry_all_failed_requeues_every_failed_row(self):
         ids = [self._enqueue(f"pg-retry-all-{i}") for i in range(3)]
         claimed_ids = []
+        claims = []
         for _ in ids:
             with db_client.transaction() as conn:
                 claimed = worker_job_repo.claim_next_job(conn)
                 claimed_ids.append(claimed["id"])
+                claims.append(claimed)
         with db_client.transaction() as conn:
-            for job_id in claimed_ids:
-                worker_job_repo.mark_failed(conn, job_id, error="terminal failure")
+            for claimed in claims:
+                worker_job_repo.mark_failed(conn, claimed["id"], claimed_at=claimed["claimed_at"], attempt_count=claimed["attempt_count"], error="terminal failure")
 
         with db_client.transaction() as conn:
             count = worker_job_repo.retry_all_failed(conn)
@@ -438,4 +441,4 @@ class TestPostgresWorkerJobLifecycle:
                          {"id": claimed["id"]})
         with db_client.transaction() as conn:
             conn.execute(text(f"set local timezone = '{zone}'"))
-            assert worker_job_repo.reclaim_stuck_processing(conn, older_than=timedelta(minutes=10)) == expected
+            assert len(worker_job_repo.reclaim_stuck_processing(conn, older_than=timedelta(minutes=10))) == expected

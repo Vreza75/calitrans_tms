@@ -11,12 +11,20 @@ than relying on any real handler existing.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from unittest import mock
 
 import pytest
 
 from utils.error_sanitizer import sanitize_exception_message
 from workers import processor
+
+CLAIMED_AT = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _no_exhausted_pending(monkeypatch):
+    monkeypatch.setattr("repositories.worker_job_repo.fail_exhausted_pending", lambda conn, *, max_attempts: [])
 
 
 @pytest.fixture(autouse=True)
@@ -80,6 +88,7 @@ def test_process_one_success_marks_completed():
         "aggregate_id": "1",
         "payload": {},
         "attempt_count": 1,
+        "claimed_at": CLAIMED_AT,
         "actor": "system:test",
     }
     fake_handler = mock.Mock(return_value=(True, ""))
@@ -92,7 +101,7 @@ def test_process_one_success_marks_completed():
 
     assert result == {"id": 1, "job_type": "test.job", "outcome": "completed", "error": "", "timed_out": False}
     fake_handler.assert_called_once_with({})
-    mark_completed.assert_called_once_with(conn, 1)
+    mark_completed.assert_called_once_with(conn, 1, claimed_at=CLAIMED_AT, attempt_count=1)
 
 
 def test_process_one_failure_below_max_attempts_retries():
@@ -104,6 +113,7 @@ def test_process_one_failure_below_max_attempts_retries():
         "aggregate_id": "1",
         "payload": {},
         "attempt_count": 1,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     fake_handler = mock.Mock(return_value=(False, "transient failure"))
@@ -117,6 +127,8 @@ def test_process_one_failure_below_max_attempts_retries():
     assert result["outcome"] == "retrying"
     mark_retry.assert_called_once()
     assert mark_retry.call_args.args[1] == 2
+    assert mark_retry.call_args.kwargs["claimed_at"] == CLAIMED_AT
+    assert mark_retry.call_args.kwargs["attempt_count"] == 1
     assert mark_retry.call_args.kwargs["error"] == "transient failure"
 
 
@@ -129,6 +141,7 @@ def test_process_one_failure_at_max_attempts_is_terminal():
         "aggregate_id": "1",
         "payload": {},
         "attempt_count": processor.MAX_ATTEMPTS,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     fake_handler = mock.Mock(return_value=(False, "still failing"))
@@ -142,6 +155,7 @@ def test_process_one_failure_at_max_attempts_is_terminal():
     assert result["outcome"] == "failed"
     mark_failed.assert_called_once()
     assert mark_failed.call_args.args[1] == 3
+    assert mark_failed.call_args.kwargs["claimed_at"] == CLAIMED_AT
 
 
 def test_process_one_unknown_job_type_fails_immediately_without_calling_a_handler():
@@ -153,6 +167,7 @@ def test_process_one_unknown_job_type_fails_immediately_without_calling_a_handle
         "aggregate_id": "1",
         "payload": {},
         "attempt_count": 1,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     with mock.patch("workers.processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
@@ -179,6 +194,7 @@ def test_process_one_handler_exception_is_sanitized_not_leaked():
         "aggregate_id": "1",
         "payload": {},
         "attempt_count": 1,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     boom = RuntimeError("connection to postgresql://user:hunter2@db.internal:5432/prod failed")
@@ -207,6 +223,7 @@ def test_process_one_handler_returned_failure_string_is_also_sanitized():
         "aggregate_id": "1",
         "payload": {},
         "attempt_count": 1,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     fake_error = "upstream error - Authorization: Bearer fake.jwt.token or api_key=FAKEKEY123"
@@ -226,7 +243,7 @@ def test_process_one_handler_returned_failure_string_is_also_sanitized():
 def test_process_pending_reclaims_stale_processing_before_claiming():
     conn = mock.MagicMock()
     with mock.patch("workers.processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
-        "repositories.worker_job_repo.reclaim_stuck_processing", return_value=2
+        "repositories.worker_job_repo.reclaim_stuck_processing", return_value=[]
     ) as reclaim, mock.patch("repositories.worker_job_repo.claim_next_job", return_value=None):
         results = processor.process_pending()
 
@@ -239,7 +256,7 @@ def test_process_pending_reclaims_stale_processing_before_claiming():
 def test_process_pending_stops_when_nothing_left_to_claim():
     conn = mock.MagicMock()
     with mock.patch("workers.processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
-        "repositories.worker_job_repo.reclaim_stuck_processing", return_value=0
+        "repositories.worker_job_repo.reclaim_stuck_processing", return_value=[]
     ), mock.patch("repositories.worker_job_repo.claim_next_job", return_value=None):
         results = processor.process_pending(max_jobs=10)
 
@@ -256,13 +273,14 @@ def test_process_pending_respects_max_jobs_cap():
             "aggregate_id": "1",
             "payload": {},
             "attempt_count": 1,
+        "claimed_at": CLAIMED_AT,
             "actor": None,
         }
         for i in range(1, 6)
     ]
     fake_handler = mock.Mock(return_value=(True, ""))
     with mock.patch("workers.processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
-        "repositories.worker_job_repo.reclaim_stuck_processing", return_value=0
+        "repositories.worker_job_repo.reclaim_stuck_processing", return_value=[]
     ), mock.patch("repositories.worker_job_repo.claim_next_job", side_effect=jobs), mock.patch(
         "repositories.worker_job_repo.mark_completed"
     ), mock.patch.dict(processor.JOB_HANDLERS, {"test.job": fake_handler}, clear=True):

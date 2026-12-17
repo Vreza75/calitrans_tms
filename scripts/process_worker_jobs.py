@@ -48,13 +48,11 @@ sys.path.insert(0, str(REPO_ROOT))
 
 # Stop claiming new jobs after this long, so the outbox and realtime steps
 # that follow in .github/workflows/process-jobs.yml always get their turn.
-DEFAULT_MAX_RUNTIME_SECONDS = 210
+DEFAULT_MAX_RUNTIME_SECONDS = 150
 
 
 def _cmd_process(args: argparse.Namespace) -> int:
-    from db_client import transaction
-    from repositories import worker_job_repo
-    from workers.processor import MAX_ATTEMPTS, job_timeout_seconds, process_pending
+    from workers.processor import job_timeout_seconds, process_pending, recover_jobs
 
     # One line per job start/end as it happens (workers/processor.py logs
     # ids, types, outcomes and durations only), so a killed run still shows
@@ -66,14 +64,13 @@ def _cmd_process(args: argparse.Namespace) -> int:
         print(str(exc), flush=True)
         return 2
 
+    # Jobs recovery moves to 'failed' count toward the exit status too.
+    results = []
     if args.reclaim_stuck_minutes is not None:
-        with transaction() as conn:
-            reclaimed = worker_job_repo.reclaim_stuck_processing(
-                conn, older_than=timedelta(minutes=args.reclaim_stuck_minutes), max_attempts=MAX_ATTEMPTS
-            )
-        print(f"Reclaimed {reclaimed} stuck job(s).", flush=True)
+        results = recover_jobs(older_than=timedelta(minutes=args.reclaim_stuck_minutes))
+        print(f"Operator reclaim: {len(results)} job(s) moved to 'failed' at the attempt limit.", flush=True)
 
-    results = process_pending(
+    results += process_pending(
         max_jobs=args.max_jobs, timeout_seconds=timeout, max_runtime_seconds=args.max_runtime_seconds
     )
     if not results:
@@ -136,11 +133,18 @@ def _cmd_retry(args: argparse.Namespace) -> int:
     from db_client import transaction
     from repositories import worker_job_repo
 
+    from workers.processor import MAX_ATTEMPTS
+
     with transaction() as conn:
-        requeued = worker_job_repo.retry_job(conn, args.job_id, reset_attempts=args.reset_attempts)
+        requeued = worker_job_repo.retry_job(
+            conn, args.job_id, reset_attempts=args.reset_attempts, max_attempts=MAX_ATTEMPTS
+        )
 
     if not requeued:
-        print(f"id={args.job_id} was not in 'failed' status - nothing to do.")
+        print(
+            f"id={args.job_id} was not requeued: it is not in 'failed' status, or it has used all "
+            f"{MAX_ATTEMPTS} attempts (requeue that with --reset-attempts)."
+        )
         return 1
 
     print(f"id={args.job_id} requeued to 'pending'" + (" (attempts reset)" if args.reset_attempts else "") + ".")
@@ -155,8 +159,12 @@ def _cmd_retry_all(args: argparse.Namespace) -> int:
     from db_client import transaction
     from repositories import worker_job_repo
 
+    from workers.processor import MAX_ATTEMPTS
+
     with transaction() as conn:
-        count = worker_job_repo.retry_all_failed(conn, reset_attempts=args.reset_attempts)
+        count = worker_job_repo.retry_all_failed(conn, reset_attempts=args.reset_attempts, max_attempts=MAX_ATTEMPTS)
+    if not args.reset_attempts:
+        print(f"Jobs that used all {MAX_ATTEMPTS} attempts stay 'failed'; requeue them with --reset-attempts.")
 
     print(f"Requeued {count} job(s) to 'pending'" + (" (attempts reset)" if args.reset_attempts else "") + ".")
     return 0
