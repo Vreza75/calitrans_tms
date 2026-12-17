@@ -4,7 +4,7 @@
 
 Branch `feat/ei-arch-02-contract` from master `a19646c`. Owner approved EI-ARCH-01 (all ten decisions, with conditions) on 2026-12-16; this is the first approved task. Project-native equivalents of toolkit PB-005, PB-006 and PB-007.
 
-- **What it adds:** the pinned BEIE contract (`contracts/beie/v1`, BEIE commit `ca8c765`, BEIE draft PR #28) and strict consumer models in `api/schemas/beie_events.py`. Details and blast radius: [BEIE_INTEGRATION.md](BEIE_INTEGRATION.md).
+- **What it adds:** the pinned BEIE contract (`contracts/beie/v1`, BEIE merge commit `5833ff3`, BEIE PR #28 merged) and strict consumer models in `api/schemas/beie_events.py`. Details and blast radius: [BEIE_INTEGRATION.md](BEIE_INTEGRATION.md).
 - **What it does not do:** no endpoint, database change, worker or delivery. Nothing calls the new module.
 - **Next, each separately authorized, in order:** re-pin after the BEIE merge; hosting comparison and staging instructions; the TMS D4 document-finalize fix, the D1 interim attachment fix and the CSV importer deprecation as separate tasks; the read-only live inventory once connection details arrive.
 
