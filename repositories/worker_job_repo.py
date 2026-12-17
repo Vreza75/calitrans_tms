@@ -100,52 +100,80 @@ def claim_next_job(conn: Connection) -> dict[str, Any] | None:
     claims a different row instead of blocking on or double-claiming the
     same one. A crashed worker that claimed a row but never marked it
     completed/retry/failed leaves that row 'processing' forever unless
-    something recovers it - see reclaim_stuck_processing below."""
+    something recovers it - see reclaim_stuck_processing below.
+
+    The attempt is counted here, in the same statement that claims the
+    row: attempt_count is the number of attempts STARTED, and the
+    returned row carries the incremented value. A worker killed mid-job
+    therefore still consumes an attempt, so a job that hangs every time
+    reaches the processor's attempt limit instead of being retried
+    forever (TMS-WORKER-FIX-01)."""
     row = conn.execute(
         text(
             """
-            select id, job_type, aggregate_type, aggregate_id, payload, attempt_count, actor
-            from worker_jobs
-            where status = 'pending' and available_at <= now()
-            order by id
-            for update skip locked
-            limit 1
+            update worker_jobs
+            set status = 'processing', claimed_at = now(), attempt_count = attempt_count + 1
+            where id = (
+                select id
+                from worker_jobs
+                where status = 'pending' and available_at <= now()
+                order by id
+                for update skip locked
+                limit 1
+            )
+            returning id, job_type, aggregate_type, aggregate_id, payload, attempt_count, actor
             """
         )
     ).mappings().first()
-    if row is None:
-        return None
-
-    conn.execute(
-        text("update worker_jobs set status = 'processing', claimed_at = now() where id = :id"),
-        {"id": row["id"]},
-    )
-    return dict(row)
+    return dict(row) if row is not None else None
 
 
-def reclaim_stuck_processing(conn: Connection, *, older_than: timedelta) -> int:
+INTERRUPTED_ERROR = "Interrupted before a result was recorded (worker stopped or killed)."
+INTERRUPTED_AT_LIMIT_ERROR = "Interrupted before a result was recorded; attempt limit reached."
+
+
+def reclaim_stuck_processing(conn: Connection, *, older_than: timedelta, max_attempts: int | None = None) -> int:
     """Recover jobs stuck in 'processing' because the worker that claimed
-    them crashed or was killed before recording a result - resets them to
-    'pending' so a future claim can retry.
+    them crashed or was killed before recording a result. Returns the
+    number of rows recovered.
+
+    With max_attempts, a stuck row whose claim already used the last
+    allowed attempt moves to the terminal 'failed' state (kept for
+    operator recovery via retry_job) instead of going back to 'pending';
+    every other stuck row returns to 'pending'. Without it, every stuck
+    row returns to 'pending' (the original behavior).
 
     Uses claimed_at, not created_at: a row can sit 'pending' for a long
     time across earlier retries before this particular claim happens, so
     created_at is already stale by the time this claim needs bounding -
     using it would reclaim a row that was claimed a second ago just
     because it was originally created hours ago."""
-    result = conn.execute(
+    # Timezone-aware: a naive UTC value would be read in the session's
+    # TimeZone, so outside UTC every in-flight row looked stale.
+    cutoff = datetime.now(timezone.utc) - older_than
+    failed = 0
+    if max_attempts is not None:
+        failed = conn.execute(
+            text(
+                """
+                update worker_jobs
+                set status = 'failed', claimed_at = null, last_error = :error
+                where status = 'processing' and claimed_at < :cutoff and attempt_count >= :max_attempts
+                """
+            ),
+            {"cutoff": cutoff, "max_attempts": max_attempts, "error": INTERRUPTED_AT_LIMIT_ERROR},
+        ).rowcount or 0
+    requeued = conn.execute(
         text(
             """
             update worker_jobs
-            set status = 'pending', claimed_at = null
+            set status = 'pending', claimed_at = null, last_error = :error
             where status = 'processing' and claimed_at < :cutoff
             """
         ),
-        # Timezone-aware: a naive UTC value would be read in the session's
-        # TimeZone, so outside UTC every in-flight row looked stale.
-        {"cutoff": datetime.now(timezone.utc) - older_than},
-    )
-    return result.rowcount or 0
+        {"cutoff": cutoff, "error": INTERRUPTED_ERROR},
+    ).rowcount or 0
+    return failed + requeued
 
 
 def mark_completed(conn: Connection, job_id: int) -> None:
@@ -162,9 +190,10 @@ def mark_completed(conn: Connection, job_id: int) -> None:
 
 
 def mark_retry(conn: Connection, job_id: int, *, error: str, delay: timedelta) -> None:
-    """Push the job back to 'pending' with a future available_at and an
-    incremented attempt_count - the next claim (by this worker or another)
-    picks it up once the delay elapses. Error text passed through
+    """Push the job back to 'pending' with a future available_at - the next
+    claim (by this worker or another) picks it up once the delay elapses.
+    attempt_count is not changed here: claim_next_job already counted this
+    attempt. Error text passed through
     utils.error_sanitizer by the worker processor before it reaches this
     function - this module does not sanitize, it just persists."""
     conn.execute(
@@ -172,7 +201,6 @@ def mark_retry(conn: Connection, job_id: int, *, error: str, delay: timedelta) -
             """
             update worker_jobs
             set status = 'pending',
-                attempt_count = attempt_count + 1,
                 available_at = now() + make_interval(secs => :delay_seconds),
                 claimed_at = null,
                 last_error = :error
@@ -185,14 +213,15 @@ def mark_retry(conn: Connection, job_id: int, *, error: str, delay: timedelta) -
 
 def mark_failed(conn: Connection, job_id: int, *, error: str) -> None:
     """Terminal state - attempt_count reached the processor's configured
-    max. Requires an operator to look at last_error and decide (resend
+    max (or the job can never succeed). attempt_count is not changed here:
+    claim_next_job already counted this attempt. Requires an operator to look at last_error and decide (resend
     manually via retry_job below, or leave it) - the processor never
     retries a 'failed' row on its own."""
     conn.execute(
         text(
             """
             update worker_jobs
-            set status = 'failed', attempt_count = attempt_count + 1, claimed_at = null, last_error = :error
+            set status = 'failed', claimed_at = null, last_error = :error
             where id = :id
             """
         ),

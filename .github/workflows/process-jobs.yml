@@ -75,6 +75,12 @@ jobs:
       - name: Process worker jobs (inbox.sync, inbox.process_message, ...)
         id: worker_jobs
         continue-on-error: true
+        # Step-level limit (TMS-WORKER-FIX-01): if the worker ever overruns,
+        # only this step fails and the outbox/realtime steps below still
+        # run; the job-level 10-minute limit would cancel them all. The CLI
+        # stops claiming after 210s and each job is capped at 120s, so a
+        # normal worst case ends well inside 6 minutes.
+        timeout-minutes: 6
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           IMAP_SERVER: ${{ secrets.IMAP_SERVER }}

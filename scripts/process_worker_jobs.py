@@ -8,6 +8,8 @@ subcommands interactively when investigating a stuck/failed job.
 Usage:
     python scripts/process_worker_jobs.py process                          # up to 50 pending jobs, once
     python scripts/process_worker_jobs.py process --max-jobs 200
+    python scripts/process_worker_jobs.py process --job-timeout-seconds 60  # per-job wall-clock limit
+    python scripts/process_worker_jobs.py process --max-runtime-seconds 120 # stop claiming after this
     python scripts/process_worker_jobs.py process --reclaim-stuck-minutes 5   # force a reclaim threshold
                                                                                 # other than the processor's
                                                                                 # built-in default before
@@ -36,6 +38,7 @@ cron/monitoring can alert on it). Exit code for the other subcommands:
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -43,22 +46,38 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+# Stop claiming new jobs after this long, so the outbox and realtime steps
+# that follow in .github/workflows/process-jobs.yml always get their turn.
+DEFAULT_MAX_RUNTIME_SECONDS = 210
+
 
 def _cmd_process(args: argparse.Namespace) -> int:
     from db_client import transaction
     from repositories import worker_job_repo
-    from workers.processor import process_pending
+    from workers.processor import MAX_ATTEMPTS, job_timeout_seconds, process_pending
+
+    # One line per job start/end as it happens (workers/processor.py logs
+    # ids, types, outcomes and durations only), so a killed run still shows
+    # which job it was on.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", stream=sys.stdout)
+    try:
+        timeout = job_timeout_seconds(args.job_timeout_seconds)
+    except ValueError as exc:
+        print(str(exc), flush=True)
+        return 2
 
     if args.reclaim_stuck_minutes is not None:
         with transaction() as conn:
             reclaimed = worker_job_repo.reclaim_stuck_processing(
-                conn, older_than=timedelta(minutes=args.reclaim_stuck_minutes)
+                conn, older_than=timedelta(minutes=args.reclaim_stuck_minutes), max_attempts=MAX_ATTEMPTS
             )
-        print(f"Reclaimed {reclaimed} stuck job(s).")
+        print(f"Reclaimed {reclaimed} stuck job(s).", flush=True)
 
-    results = process_pending(max_jobs=args.max_jobs)
+    results = process_pending(
+        max_jobs=args.max_jobs, timeout_seconds=timeout, max_runtime_seconds=args.max_runtime_seconds
+    )
     if not results:
-        print("Nothing to process.")
+        print("Nothing to process.", flush=True)
         return 0
 
     failed = 0
@@ -67,7 +86,7 @@ def _cmd_process(args: argparse.Namespace) -> int:
         if result["outcome"] == "failed":
             failed += 1
 
-    print(f"Processed {len(results)} job(s), {failed} terminally failed.")
+    print(f"Processed {len(results)} job(s), {failed} terminally failed.", flush=True)
     return 1 if failed else 0
 
 
@@ -155,6 +174,20 @@ def main() -> int:
         default=None,
         help="Force a reclaim of jobs stuck 'processing' longer than this many minutes, before processing "
         "(process_pending already does this automatically with a built-in default - use this to override it).",
+    )
+    process_parser.add_argument(
+        "--job-timeout-seconds",
+        type=float,
+        default=None,
+        help="Wall-clock limit per job (default: WORKER_JOB_TIMEOUT_SECONDS, else 120). A job over the limit is "
+        "stopped and counted as a failed attempt.",
+    )
+    process_parser.add_argument(
+        "--max-runtime-seconds",
+        type=float,
+        default=DEFAULT_MAX_RUNTIME_SECONDS,
+        help=f"Stop claiming new jobs after this many seconds (default {DEFAULT_MAX_RUNTIME_SECONDS}), so the "
+        "outbox and realtime steps that follow in the scheduled workflow always get their turn.",
     )
     process_parser.set_defaults(func=_cmd_process)
 

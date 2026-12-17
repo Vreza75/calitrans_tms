@@ -164,7 +164,19 @@ result (short transaction: mark_completed / mark_retry / mark_failed)
   4 retries), exponential backoff (30s/60s/120s/240s/480s, capped at
   3600s). Terminal `'failed'` state requires operator action
   (`scripts/process_worker_jobs.py retry`) - never auto-retried past the
-  cap.
+  cap. `attempt_count` counts attempts **started**: `claim_next_job`
+  increments it as it claims, so an attempt that hangs or whose worker is
+  killed still counts, and reclaim moves a stuck job that has used its
+  last attempt to `'failed'` (TMS-WORKER-FIX-01).
+- **Time limit**: each job runs in its own child process, limited to
+  `WORKER_JOB_TIMEOUT_SECONDS` (default 120, must stay below
+  `RECLAIM_STALE_AFTER`). On timeout the child's process group is killed
+  (its uncommitted transaction dies with its connection) and the attempt
+  is recorded as a failure. The child also arms a `SIGALRM` backstop at
+  limit + 5s in case its parent worker is killed. `process` stops claiming
+  new jobs after `--max-runtime-seconds` (default 210), and the workflow
+  caps the worker step at 6 minutes so the outbox and realtime steps
+  always run.
 - **Stale recovery**: `claimed_at`-based (not `created_at` - a row can
   sit `'pending'` a long time across earlier retries before a given
   claim, so `created_at` is already stale by the time that claim needs
