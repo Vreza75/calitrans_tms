@@ -422,6 +422,15 @@ def get_engine(database_url: str | None = None) -> Engine:
     return engine
 
 
+def dispose_engine_pools() -> None:
+    """Close every pooled connection this process holds (engines stay
+    cached and reconnect on next use). The worker processor calls this
+    before starting a job's child process, so the child never inherits a
+    live connection socket it could share with the parent."""
+    for engine in list(_ENGINE_CACHE.values()):
+        engine.dispose()
+
+
 def read_df(sql: str, params: dict[str, Any] | None = None) -> pd.DataFrame:
     with get_engine(get_secret("DATABASE_URL")).connect() as conn:
         return pd.read_sql(text(sql), conn, params=params or {})

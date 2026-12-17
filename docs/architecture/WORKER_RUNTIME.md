@@ -164,7 +164,26 @@ result (short transaction: mark_completed / mark_retry / mark_failed)
   4 retries), exponential backoff (30s/60s/120s/240s/480s, capped at
   3600s). Terminal `'failed'` state requires operator action
   (`scripts/process_worker_jobs.py retry`) - never auto-retried past the
-  cap.
+  cap. `attempt_count` counts attempts **started**: `claim_next_job`
+  increments it as it claims and never claims a row already at the limit.
+  An attempt that hangs or whose worker is killed still counts; recovery
+  moves stuck or pending jobs at the limit to `'failed'`, and the CLI
+  exits non-zero for them. Operator `retry` keeps the previous error
+  behind an audit note and requires `--reset-attempts` for a job at the
+  limit (TMS-WORKER-FIX-01).
+- **Claim fencing**: `claimed_at` + `attempt_count` from the claim are its
+  token; completion, retry and failure writes apply only while the row
+  still carries both, so a worker whose claim was reclaimed or retried
+  meanwhile records nothing (`superseded`).
+- **Time limit**: each job runs in its own process group, limited to
+  `WORKER_JOB_TIMEOUT_SECONDS` (default 120, must stay below
+  `RECLAIM_STALE_AFTER`). A supervisor leads the group and kills all of
+  it when the handler exits, the limit (+5s) passes or the worker
+  disappears; the worker also kills the group after every job. An
+  uncommitted transaction dies with its connection. `process` stops
+  claiming new jobs after `--max-runtime-seconds` (default 150), and the
+  workflow caps the worker step at 5 minutes so the outbox and realtime
+  steps always run.
 - **Stale recovery**: `claimed_at`-based (not `created_at` - a row can
   sit `'pending'` a long time across earlier retries before a given
   claim, so `created_at` is already stale by the time that claim needs
