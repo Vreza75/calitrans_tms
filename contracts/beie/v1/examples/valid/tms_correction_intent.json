@@ -1,0 +1,25 @@
+{
+  "event_id": "00000000-0000-4000-8000-000000000021",
+  "event_type": "tms.correction",
+  "message_key": {
+    "account_alias": "synthetic",
+    "folder": "INBOX",
+    "uid": 1001,
+    "uidvalidity": 7
+  },
+  "occurred_at": "2026-12-16T15:10:00Z",
+  "payload": {
+    "corrected_at": "2026-12-16T15:09:58Z",
+    "field": null,
+    "final_value": "appointment_change",
+    "original_value": "appointment_request",
+    "reviewer_role": "dispatcher",
+    "target": "intent",
+    "tms_record": {
+      "id": 1,
+      "type": "order_intake"
+    }
+  },
+  "producer": "tms@0000000",
+  "schema_version": 1
+}

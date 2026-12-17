@@ -1,0 +1,792 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "beie:contracts/tms/v1/events.schema.json",
+  "title": "BEIE and Calitrans TMS integration events, version 1",
+  "description": "Root entry point: an event is valid when it matches exactly one $defs definition, selected by event_type. Wire rules beyond JSON Schema (docs/INTEGRATION_CONTRACT.md): every pattern is a full-string match; integers are JSON integer tokens (1, never 1.0); numbers are finite (no NaN or Infinity); and evidence_id equals 'sha256:' + sha256. BEIE suggests; TMS decides.",
+  "type": "object",
+  "required": [
+    "event_type"
+  ],
+  "anyOf": [
+    {
+      "$ref": "#/$defs/email.received"
+    },
+    {
+      "$ref": "#/$defs/email.enriched"
+    },
+    {
+      "$ref": "#/$defs/tms.correction"
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "minLength": 36,
+      "maxLength": 36
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "evidence_id": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "minLength": 71,
+      "maxLength": 71,
+      "description": "Content address: 'sha256:' followed by the sha256 of the same object. Where both appear, evidence_id must equal 'sha256:' + sha256 (wire rule)."
+    },
+    "version_pin": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.-]{0,63}@[1-9][0-9]{0,8}$"
+    },
+    "short_text": {
+      "type": "string",
+      "maxLength": 998
+    },
+    "address": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "address",
+        "name"
+      ],
+      "properties": {
+        "address": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 320
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 320
+        }
+      }
+    },
+    "addresses": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/address"
+      }
+    },
+    "message_key": {
+      "description": "Stable identity of one message in one mailbox folder: account alias, folder, IMAP UIDVALIDITY and UID.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "account_alias",
+        "folder",
+        "uidvalidity",
+        "uid"
+      ],
+      "properties": {
+        "account_alias": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "folder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "uidvalidity": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "beie_producer": {
+      "type": "string",
+      "pattern": "^beie@[0-9a-f]{7,40}$"
+    },
+    "tms_producer": {
+      "type": "string",
+      "pattern": "^tms@[0-9a-f]{7,40}$"
+    },
+    "email.received": {
+      "description": "Sent as soon as the raw message is stored and its headers and current reply are parsed. No attachment work happens before this event.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event_type",
+        "event_id",
+        "occurred_at",
+        "producer",
+        "message_key",
+        "sequence",
+        "payload"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event_type": {
+          "const": "email.received"
+        },
+        "event_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "producer": {
+          "$ref": "#/$defs/beie_producer"
+        },
+        "message_key": {
+          "$ref": "#/$defs/message_key"
+        },
+        "sequence": {
+          "const": 1
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "raw",
+            "acquired_at",
+            "server_received_at",
+            "headers",
+            "current_text",
+            "current_text_truncated",
+            "quoted_history_present",
+            "attachments",
+            "processing"
+          ],
+          "properties": {
+            "raw": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "evidence_id",
+                "sha256",
+                "size"
+              ],
+              "properties": {
+                "evidence_id": {
+                  "$ref": "#/$defs/evidence_id"
+                },
+                "sha256": {
+                  "$ref": "#/$defs/sha256"
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4194304
+                }
+              },
+              "description": "evidence_id must equal 'sha256:' + sha256."
+            },
+            "acquired_at": {
+              "$ref": "#/$defs/timestamp"
+            },
+            "server_received_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "message_id",
+                "in_reply_to",
+                "references",
+                "subject",
+                "from",
+                "to",
+                "cc",
+                "sent_at"
+              ],
+              "properties": {
+                "message_id": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/short_text"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "in_reply_to": {
+                  "type": "array",
+                  "maxItems": 100,
+                  "items": {
+                    "$ref": "#/$defs/short_text"
+                  }
+                },
+                "references": {
+                  "type": "array",
+                  "maxItems": 500,
+                  "items": {
+                    "$ref": "#/$defs/short_text"
+                  }
+                },
+                "subject": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/short_text"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "from": {
+                  "$ref": "#/$defs/addresses"
+                },
+                "to": {
+                  "$ref": "#/$defs/addresses"
+                },
+                "cc": {
+                  "$ref": "#/$defs/addresses"
+                },
+                "sent_at": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/timestamp"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "current_text": {
+              "type": "string",
+              "maxLength": 20000
+            },
+            "current_text_truncated": {
+              "type": "boolean"
+            },
+            "quoted_history_present": {
+              "type": "boolean"
+            },
+            "attachments": {
+              "description": "MIME metadata only. Evidence IDs and extracted fields arrive in email.enriched.",
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "index",
+                  "filename",
+                  "content_type",
+                  "inline"
+                ],
+                "properties": {
+                  "index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  },
+                  "filename": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/short_text"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "content_type": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 255
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "inline": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "processing": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "version",
+                "warnings"
+              ],
+              "properties": {
+                "version": {
+                  "type": "string",
+                  "pattern": "^[0-9]{1,9}$"
+                },
+                "warnings": {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 255
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "email.enriched": {
+      "description": "Sent after attachment evidence, extraction and classification. Every value is a suggestion; customer identity is only a candidate until TMS verifies it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event_type",
+        "event_id",
+        "occurred_at",
+        "producer",
+        "message_key",
+        "sequence",
+        "payload"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event_type": {
+          "const": "email.enriched"
+        },
+        "event_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "producer": {
+          "$ref": "#/$defs/beie_producer"
+        },
+        "message_key": {
+          "$ref": "#/$defs/message_key"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "processor",
+            "language",
+            "intent",
+            "entities",
+            "customer_candidates",
+            "attachments"
+          ],
+          "properties": {
+            "processor": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "rules",
+                "model"
+              ],
+              "properties": {
+                "rules": {
+                  "$ref": "#/$defs/version_pin"
+                },
+                "model": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/version_pin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "language": {
+              "enum": [
+                "en",
+                "es",
+                "mixed",
+                "uncertain"
+              ]
+            },
+            "intent": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "primary",
+                "secondary",
+                "confidence",
+                "abstained"
+              ],
+              "properties": {
+                "primary": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/label"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "secondary": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": {
+                    "$ref": "#/$defs/label"
+                  }
+                },
+                "confidence": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/confidence"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "abstained": {
+                  "type": "boolean"
+                }
+              },
+              "description": "Exactly one state. Asserted: abstained false, a primary intent and a finite confidence. Abstained: abstained true, no primary, no confidence and no secondary intents.",
+              "anyOf": [
+                {
+                  "properties": {
+                    "abstained": {
+                      "const": false
+                    },
+                    "primary": {
+                      "$ref": "#/$defs/label"
+                    },
+                    "confidence": {
+                      "$ref": "#/$defs/confidence"
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "abstained": {
+                      "const": true
+                    },
+                    "primary": {
+                      "type": "null"
+                    },
+                    "confidence": {
+                      "type": "null"
+                    },
+                    "secondary": {
+                      "maxItems": 0
+                    }
+                  }
+                }
+              ]
+            },
+            "entities": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "type",
+                  "value",
+                  "source",
+                  "attachment_index"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                  },
+                  "value": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  },
+                  "source": {
+                    "enum": [
+                      "subject",
+                      "current_text",
+                      "attachment"
+                    ]
+                  },
+                  "attachment_index": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "description": "attachment_index is set exactly when source is 'attachment'.",
+                "anyOf": [
+                  {
+                    "properties": {
+                      "source": {
+                        "const": "attachment"
+                      },
+                      "attachment_index": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "source": {
+                        "enum": [
+                          "subject",
+                          "current_text"
+                        ]
+                      },
+                      "attachment_index": {
+                        "type": "null"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "customer_candidates": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "basis"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  },
+                  "basis": {
+                    "enum": [
+                      "sender_address",
+                      "signature",
+                      "current_text",
+                      "attachment"
+                    ]
+                  }
+                }
+              }
+            },
+            "attachments": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "index",
+                  "evidence_id",
+                  "sha256",
+                  "size",
+                  "status",
+                  "fields"
+                ],
+                "properties": {
+                  "index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  },
+                  "evidence_id": {
+                    "$ref": "#/$defs/evidence_id"
+                  },
+                  "sha256": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "status": {
+                    "enum": [
+                      "extracted",
+                      "unsupported",
+                      "failed"
+                    ]
+                  },
+                  "fields": {
+                    "type": "object",
+                    "maxProperties": 128,
+                    "additionalProperties": {
+                      "type": "string",
+                      "maxLength": 1000
+                    }
+                  }
+                },
+                "description": "evidence_id must equal 'sha256:' + sha256."
+              }
+            }
+          }
+        }
+      }
+    },
+    "tms.correction": {
+      "description": "A human correction recorded in TMS, sent to BEIE as a learning signal. TMS remains the source of truth; reviewer identity is a role, never a name.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event_type",
+        "event_id",
+        "occurred_at",
+        "producer",
+        "message_key",
+        "payload"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "event_type": {
+          "const": "tms.correction"
+        },
+        "event_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "producer": {
+          "$ref": "#/$defs/tms_producer"
+        },
+        "message_key": {
+          "$ref": "#/$defs/message_key"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tms_record",
+            "target",
+            "field",
+            "original_value",
+            "final_value",
+            "reviewer_role",
+            "corrected_at"
+          ],
+          "properties": {
+            "tms_record": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "id"
+              ],
+              "properties": {
+                "type": {
+                  "enum": [
+                    "order_intake"
+                  ]
+                },
+                "id": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "target": {
+              "enum": [
+                "intent",
+                "entity",
+                "customer",
+                "field",
+                "reply"
+              ]
+            },
+            "field": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/label"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "original_value": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 20000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "final_value": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 20000
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reviewer_role": {
+              "enum": [
+                "dispatcher",
+                "manager",
+                "accounting",
+                "admin"
+              ]
+            },
+            "corrected_at": {
+              "$ref": "#/$defs/timestamp"
+            }
+          }
+        }
+      }
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.]{0,127}$"
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    }
+  }
+}

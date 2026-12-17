@@ -1,0 +1,57 @@
+{
+  "event": {
+    "event_id": "00000000-0000-4000-8000-000000000011",
+    "event_type": "email.enriched",
+    "message_key": {
+      "account_alias": "synthetic",
+      "folder": "INBOX",
+      "uid": 1001,
+      "uidvalidity": 7
+    },
+    "occurred_at": "2026-12-16T15:00:04Z",
+    "payload": {
+      "attachments": [
+        {
+          "evidence_id": "sha256:567453107c1f46a804913c1642735f440389128a4b0dabc3971fd77cbb988873",
+          "fields": {
+            "booking_number": "SYN-1001"
+          },
+          "index": 0,
+          "sha256": "567453107c1f46a804913c1642735f440389128a4b0dabc3971fd77cbb988873",
+          "size": 20,
+          "status": "extracted"
+        }
+      ],
+      "customer_candidates": [
+        {
+          "basis": "sender_address",
+          "name": "Dispatch Desk"
+        }
+      ],
+      "entities": [
+        {
+          "attachment_index": null,
+          "source": "current_text",
+          "type": "container",
+          "value": "SYNU1234567"
+        }
+      ],
+      "intent": {
+        "abstained": false,
+        "confidence": 0.82,
+        "primary": "appointment_request",
+        "secondary": []
+      },
+      "language": "en",
+      "processor": {
+        "model": null,
+        "rules": "matching@1"
+      }
+    },
+    "producer": "beie@0000000",
+    "schema_version": 1,
+    "sequence": 2.0
+  },
+  "expected_error": "$.sequence",
+  "rule": "wire"
+}

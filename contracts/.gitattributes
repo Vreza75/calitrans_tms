@@ -1,0 +1,3 @@
+# Contract fixtures and examples are hash-pinned (MANIFEST.sha256 and the
+# Calitrans TMS copy): keep their bytes exactly, on every platform.
+* -text

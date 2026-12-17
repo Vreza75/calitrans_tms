@@ -1,0 +1,25 @@
+From: Importadora Sintetica <importadora@example.invalid>
+To: Operations <ops@example.invalid>
+Subject: Re: Cita de entrega SYN-2002
+Date: Wed, 16 Dec 2026 09:05:00 -0600
+In-Reply-To: <syn-2001@example.invalid>
+References: <syn-2000@example.invalid> <syn-2001@example.invalid>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="====synthetic-boundary-b===="
+
+--====synthetic-boundary-b====
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Necesitamos cambiar la cita para el contenedor SYNU7654321.
+Gracias.
+
+--====synthetic-boundary-b====
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<p>Necesitamos cambiar la cita para el contenedor SYNU7654321.</p><p>Gracias.=
+</p>
+
+--====synthetic-boundary-b====--

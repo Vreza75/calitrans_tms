@@ -1,0 +1,30 @@
+From: Dispatch Desk <dispatch@example.invalid>
+To: Operations <ops@example.invalid>
+Cc: Billing <billing@example.invalid>
+Subject: Booking SYN-1001 appointment request
+Date: Wed, 16 Dec 2026 09:00:00 -0600
+Message-ID: <syn-1001@example.invalid>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="====synthetic-boundary-a===="
+
+--====synthetic-boundary-a====
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Please confirm the delivery appointment for container SYNU1234567.
+
+Thanks,
+Dispatch Desk
+
+> Earlier synthetic message quoted here.
+
+--====synthetic-boundary-a====
+Content-Type: application/pdf
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="rate-confirmation.pdf"
+MIME-Version: 1.0
+
+JVBERi0xLjQKJSBzeW50aGV0aWMgcmF0ZSBjb25maXJtYXRpb24sIG5vdCBhIHJlYWwgZG9jdW1l
+bnQK
+
+--====synthetic-boundary-a====--
