@@ -233,15 +233,56 @@ def _project_delivery_status(
         projector(conn, payload, outcome, provider_message_id, attempt_count)
 
 
-def process_one() -> dict[str, Any] | None:
+# Event types whose handler needs files that exist only on the host that
+# enqueued the event (DOC-FINALIZE-01, EI-EVID-01 D4): a document upload
+# is staged on the app host's disk, so only that host can finalize it.
+# The scheduled processor (scripts/process_outbox.py on a CI runner) skips
+# these; the app host processes them itself - immediately after the
+# upload commits, and by process_host_local_pending for recovery.
+HOST_LOCAL_EVENT_TYPES: tuple[str, ...] = ("document.file.finalize",)
+
+
+def process_one(
+    *, only_event_types: tuple[str, ...] = (), exclude_event_types: tuple[str, ...] = ()
+) -> dict[str, Any] | None:
     """Claim and process exactly one pending, due outbox event. Returns a
     small result dict for logging/observability, or None if nothing was
     claimable right now (an empty queue is not an error)."""
     with transaction() as conn:
-        event = outbox_repo.claim_next_pending(conn)
+        event = outbox_repo.claim_next_pending(
+            conn, only_event_types=only_event_types, exclude_event_types=exclude_event_types
+        )
     if event is None:
         return None
+    return _process_claimed(event)
 
+
+def process_event_by_key(idempotency_key: str) -> dict[str, Any] | None:
+    """Process one specific pending event now, in this process - for a
+    host-local event its own enqueuer just committed. None if it was not
+    pending (someone else already has it, or it is done)."""
+    with transaction() as conn:
+        event = outbox_repo.claim_pending_by_key(conn, idempotency_key)
+    if event is None:
+        return None
+    return _process_claimed(event)
+
+
+def process_host_local_pending(*, max_events: int = 5) -> list[dict[str, Any]]:
+    """Recovery on the host that owns host-local events: process up to
+    max_events pending, due ones (e.g. a finalize whose immediate attempt
+    failed or was interrupted). Bounded so it never noticeably delays the
+    request that triggers it."""
+    results = []
+    for _ in range(max_events):
+        result = process_one(only_event_types=HOST_LOCAL_EVENT_TYPES)
+        if result is None:
+            break
+        results.append(result)
+    return results
+
+
+def _process_claimed(event: dict[str, Any]) -> dict[str, Any]:
     handler = _EVENT_HANDLERS.get(event["event_type"])
     payload = _parse_payload(event["payload"])
 
@@ -290,7 +331,7 @@ def process_one() -> dict[str, Any] | None:
     return {"id": event["id"], "event_type": event["event_type"], "outcome": outcome, "error": error}
 
 
-def process_pending(*, max_events: int = 50) -> list[dict[str, Any]]:
+def process_pending(*, max_events: int = 50, include_host_local: bool = False) -> list[dict[str, Any]]:
     """Process up to max_events pending events, stopping early once
     nothing is claimable. This is the whole "processor" for this phase -
     no daemon, no scheduler loop (task scope explicitly avoids that,
@@ -301,13 +342,19 @@ def process_pending(*, max_events: int = 50) -> list[dict[str, Any]]:
     Reclaims stale 'processing' events (see RECLAIM_STALE_AFTER) before
     claiming anything new - crash-window A's fix. An operator can still
     force a different threshold via `scripts/process_outbox.py
-    --reclaim-stuck-minutes N` before this runs."""
+    --reclaim-stuck-minutes N` before this runs.
+
+    Skips HOST_LOCAL_EVENT_TYPES unless include_host_local (only correct
+    when this process runs on the host that holds their files). A stuck
+    host-local event is still reclaimed here, back to 'pending', for its
+    own host to pick up."""
     with transaction() as conn:
         outbox_repo.reclaim_stuck_processing(conn, older_than=RECLAIM_STALE_AFTER)
 
+    excluded = () if include_host_local else HOST_LOCAL_EVENT_TYPES
     results = []
     for _ in range(max_events):
-        result = process_one()
+        result = process_one(exclude_event_types=excluded)
         if result is None:
             break
         results.append(result)

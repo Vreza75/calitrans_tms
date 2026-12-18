@@ -215,7 +215,7 @@ def test_process_pending_reclaims_stale_processing_before_claiming():
 def test_process_pending_stops_when_nothing_left_to_claim():
     call_count = {"n": 0}
 
-    def _fake_process_one():
+    def _fake_process_one(**_filters):
         call_count["n"] += 1
         if call_count["n"] <= 3:
             return {"id": call_count["n"], "event_type": "driver_dispatch_sms", "outcome": "delivered", "error": ""}

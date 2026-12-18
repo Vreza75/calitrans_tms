@@ -91,6 +91,30 @@ event type (`document.file.finalize`) and a new handler
 (`services/document_storage_service.py::finalize`) were the entire
 integration point.
 
+### Finalize runs on the host that staged the file (DOC-FINALIZE-01)
+
+The staged file exists only on the disk of the host that ran
+`attach_load_document` (the Streamlit or API host). The scheduled outbox
+processor runs on a GitHub Actions runner, which never has that file, so
+it used to retry the finalize and finally mark the document `'failed'`
+(EI-EVID-01 D4). Now:
+
+- `attach_load_document` finalizes on its own host right after the
+  commit (`services/outbox_processor.py::process_event_by_key` - same
+  handler, same status projection, same `document.available` event).
+- `document.file.finalize` is in `HOST_LOCAL_EVENT_TYPES`; the scheduled
+  `process_outbox.py process` skips those (it still reclaims a stuck one
+  back to `'pending'`). `--include-host-local-events` exists for an
+  operator running the processor on the document host itself.
+- Recovery: each upload also processes up to 5 earlier pending host-local
+  events on its host (`process_host_local_pending`), e.g. a finalize
+  interrupted by a restart. A finalize that cannot complete is logged
+  (document id and error type only) and never fails the committed upload.
+
+This fixes the cross-host defect only. Files still live on the app host's
+local disk, so durability across a redeploy of an ephemeral host remains
+the separate interim-attachment-durability item.
+
 ### Why not the other two strategies (from the Phase 6 design notes)
 
 - **B. Object-storage-first.** The theoretically correct answer once

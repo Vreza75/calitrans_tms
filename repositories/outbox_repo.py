@@ -69,7 +69,12 @@ def enqueue_outbox_event(
     )
 
 
-def claim_next_pending(conn: Connection) -> dict[str, Any] | None:
+def claim_next_pending(
+    conn: Connection,
+    *,
+    only_event_types: tuple[str, ...] = (),
+    exclude_event_types: tuple[str, ...] = (),
+) -> dict[str, Any] | None:
     """Atomically claim one pending, due event and mark it 'processing' -
     caller must commit this short transaction immediately (see
     services/outbox_processor.py's claim step) before performing the
@@ -82,18 +87,58 @@ def claim_next_pending(conn: Connection) -> dict[str, Any] | None:
     claims a different row instead of blocking on or double-claiming the
     same one. A crashed worker that claimed a row but never marked it
     delivered/retry/failed leaves that row 'processing' forever unless
-    something recovers it - see reclaim_stuck_processing below."""
+    something recovers it - see reclaim_stuck_processing below.
+
+    only_event_types / exclude_event_types restrict which event types may
+    be claimed (DOC-FINALIZE-01: the scheduled runner must never claim an
+    event whose files live on another host - see services/
+    outbox_processor.py::HOST_LOCAL_EVENT_TYPES)."""
+    filters = ""
+    params: dict[str, Any] = {}
+    if only_event_types:
+        filters += " and event_type = any(:only_event_types)"
+        params["only_event_types"] = list(only_event_types)
+    if exclude_event_types:
+        filters += " and event_type <> all(:exclude_event_types)"
+        params["exclude_event_types"] = list(exclude_event_types)
+    row = conn.execute(
+        text(
+            f"""
+            select id, event_type, aggregate_type, aggregate_id, payload, attempt_count, actor
+            from outbox_events
+            where status = 'pending' and available_at <= now(){filters}
+            order by id
+            for update skip locked
+            limit 1
+            """
+        ),
+        params,
+    ).mappings().first()
+    if row is None:
+        return None
+
+    conn.execute(
+        text("update outbox_events set status = 'processing', claimed_at = now() where id = :id"),
+        {"id": row["id"]},
+    )
+    return dict(row)
+
+
+def claim_pending_by_key(conn: Connection, idempotency_key: str) -> dict[str, Any] | None:
+    """Claim one specific pending event by its idempotency key - the
+    caller that just enqueued it processes it immediately on the same
+    host (DOC-FINALIZE-01). Returns None if it is not 'pending' (already
+    claimed, processed or terminal) or is locked by another claimer."""
     row = conn.execute(
         text(
             """
             select id, event_type, aggregate_type, aggregate_id, payload, attempt_count, actor
             from outbox_events
-            where status = 'pending' and available_at <= now()
-            order by id
+            where idempotency_key = :idempotency_key and status = 'pending'
             for update skip locked
-            limit 1
             """
-        )
+        ),
+        {"idempotency_key": idempotency_key},
     ).mappings().first()
     if row is None:
         return None
