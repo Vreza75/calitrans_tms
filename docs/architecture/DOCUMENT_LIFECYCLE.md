@@ -332,6 +332,33 @@ private Supabase Storage bucket (`SupabaseObjectStore`, REST via
   after the upload but before the database recorded the result - the
   stored object decides, so recovery works without staging.
 
+### Review hardening (ATTACH-DURABILITY-01-P2)
+
+- **Credentials:** storage requests never follow redirects (a 3xx is
+  refused), and `SUPABASE_URL` must be a bare HTTPS origin - valid host
+  name and port, no credentials, path, query or fragment - so the key is
+  only ever sent to that origin.
+- **Filesystem:** staged and local stored files are opened relative to
+  their folder's descriptor with `O_NOFOLLOW` (openat), must be regular
+  files, and staged files must have a single link. A symlinked staging
+  file or folder, a hard link, or a path swapped for a symlink just
+  before reading is refused - outside bytes cannot be published. (Where
+  openat/`O_NOFOLLOW` are unavailable, e.g. Windows development, the
+  checks are best-effort.)
+- **Ambiguous uploads:** if every upload response is lost, finalize reads
+  the object back: matching bytes are success, a different object is
+  refused untouched, and an unverifiable result stays a retryable
+  failure. Staging is kept until success is confirmed, and a staged copy
+  made redundant by a verified object is removed.
+- **Deadline:** one wall-clock budget (`object_storage.deadline`) covers
+  every attempt's connect/read timeouts and the backoff between them:
+  60 s per finalize by default, 20 s for the work inside an upload
+  request (`SYNC_FINALIZE_BUDGET_SECONDS`). Older events are claimed for
+  recovery only while 10 s remain, so recovery never starts an attempt it
+  cannot finish. Running out of budget is an ordinary retryable failure;
+  claim fencing, storage ownership and outbox retry semantics are
+  unchanged.
+
 ## Download/read path
 
 `GET /api/v1/loads/{load_id}/documents/{document_id}/content`

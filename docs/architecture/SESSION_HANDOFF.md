@@ -7,6 +7,7 @@ Branch `feat/attach-durability-01` from master `da10899`. Owner-approved design 
 - **Adds:** `services/object_storage.py` (reusable, never-overwrite local and Supabase backends with timeouts and bounded retries; reference validation), recovering `finalize`, `application/documents/queries.py` and `GET /api/v1/loads/{load_id}/documents/{document_id}/content`.
 - **Default unchanged:** local storage. No schema change, no dependency, no live bucket, no migration of existing documents; D1 email attachments untouched.
 - **PR #36 P3s:** P3-1 (overwrite window) and P3-2 (misleading message) closed; P3-3 tests kept, race injection moved to the new window.
+- **Review HOLD remediated (2026-12-18):** redirects refused and `SUPABASE_URL` reduced to a validated HTTPS origin (P2-01); no-follow, descriptor-relative opens for staged and local files, single-link staged files (P2-02); read-back verification after an upload whose responses were all lost (P2-03); one wall-clock deadline for timeouts, retries and backoff, 20 s inside the upload request, recovery only with 10 s left (P2-04); redundant staging removed after verification (P3-01).
 - **Next:** independent review; owner creates the private bucket and a server-side secret key before switching `DOCUMENT_STORAGE_BACKEND=supabase`; then DOC-ACCESS-01 (Streamlit and web buttons).
 
 ## DOC-FINALIZE-01 document finalize on the staging host (2026-12-18)

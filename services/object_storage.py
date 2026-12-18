@@ -32,12 +32,15 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol
-from urllib.parse import quote
+from typing import Callable, Iterator, Protocol
+from urllib.parse import quote, urlsplit
 
 LOCAL = "local"
 SUPABASE = "supabase"
@@ -61,6 +64,80 @@ class StorageNotConfigured(StorageError):
 class InvalidReference(StorageError):
     """A stored reference is malformed or points outside the configured
     storage locations."""
+
+
+class StorageDeadlineExceeded(StorageError):
+    """The wall-clock budget for this storage work ran out. Retryable."""
+
+
+# --- wall-clock budget ------------------------------------------------------------
+#
+# Every network attempt, its timeouts and the backoff between attempts are
+# taken from one shared deadline, so connect/read timeouts, retries and
+# backoff together can never exceed it. _clock is module-level so tests can
+# drive it deterministically.
+
+_clock: Callable[[], float] = time.monotonic
+FINALIZE_BUDGET_SECONDS = 60.0  # one finalize when no caller set a tighter budget
+_MIN_ATTEMPT_SECONDS = 1.0  # do not start a network attempt with less than this left
+_current_deadline: ContextVar["Deadline | None"] = ContextVar("object_storage_deadline", default=None)
+
+
+class Deadline:
+    def __init__(self, seconds: float):
+        self.expires_at = _clock() + float(seconds)
+
+    def remaining(self) -> float:
+        return self.expires_at - _clock()
+
+
+@contextmanager
+def deadline(seconds: float) -> Iterator[Deadline]:
+    """Run the enclosed storage work within `seconds` - or within an
+    enclosing deadline if that one ends sooner."""
+    own = Deadline(seconds)
+    outer = _current_deadline.get()
+    active = outer if outer is not None and outer.expires_at <= own.expires_at else own
+    token = _current_deadline.set(active)
+    try:
+        yield active
+    finally:
+        _current_deadline.reset(token)
+
+
+# Directory-relative, no-follow opens (openat + O_NOFOLLOW) where the
+# platform supports them: a path component swapped for a symlink between
+# validation and use is refused by the kernel, not by a separate check.
+SAFE_OPEN = hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+
+
+def open_regular_file(directory: Path, name: str, flags: int = 0, mode: int = 0o600) -> int:
+    """Open `name` directly inside `directory` without following a
+    symlink at `name`. Returns a file descriptor. Raises FileNotFoundError
+    if absent, InvalidReference if it is a symlink or not a regular file.
+    The caller closes the descriptor."""
+    if "/" in name or "\\" in name or name in ("", ".", ".."):
+        raise InvalidReference("Not a plain file name.")
+    if SAFE_OPEN:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fd = os.open(name, flags | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
+            except FileNotFoundError:
+                raise
+            except OSError:  # ELOOP (symlink) and friends
+                raise InvalidReference("Storage path is a symlink or not a regular file.") from None
+        finally:
+            os.close(dir_fd)
+    else:  # best effort where openat/O_NOFOLLOW are unavailable (e.g. Windows development)
+        path = Path(directory) / name
+        if path.is_symlink():
+            raise InvalidReference("Storage path is a symlink.")
+        fd = os.open(path, flags | getattr(os, "O_BINARY", 0), mode)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise InvalidReference("Storage path is not a regular file.")
+    return fd
 
 
 class ObjectStore(Protocol):
@@ -96,29 +173,47 @@ class LocalObjectStore:
     def put_if_absent(self, key: str, data: bytes, *, content_type: str = "application/octet-stream") -> str:
         """Write a complete temporary file, then hard-link it into place:
         the link fails if anything exists at the key, so nothing is ever
-        overwritten and a reader never sees a partial file."""
+        overwritten and a reader never sees a partial file. Both names
+        are used relative to the root's descriptor without following
+        symlinks."""
         self.root.mkdir(parents=True, exist_ok=True)
         final = self._path(key)
-        temp = self.root / f".{uuid.uuid4().hex}.tmp"
+        directory = final.parent
+        temp = f".{uuid.uuid4().hex}.tmp"
         try:
-            temp.write_bytes(data)
-            os.link(temp, final)
+            fd = open_regular_file(directory, temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            if SAFE_OPEN and os.link in os.supports_dir_fd:
+                dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.link(temp, final.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+                finally:
+                    os.close(dir_fd)
+            else:
+                os.link(directory / temp, final)
         except FileExistsError:
             return "exists"
+        except InvalidReference:
+            raise
         except OSError as exc:
             raise StorageError(f"Local storage write failed ({type(exc).__name__}).") from None
         finally:
-            temp.unlink(missing_ok=True)
+            (directory / temp).unlink(missing_ok=True)
         return "created"
 
     def get(self, key: str) -> bytes | None:
         path = self._path(key)
         try:
-            return path.read_bytes()
+            fd = open_regular_file(path.parent, path.name, os.O_RDONLY)
         except FileNotFoundError:
             return None
+        except InvalidReference:
+            raise
         except OSError as exc:
             raise StorageError(f"Local storage read failed ({type(exc).__name__}).") from None
+        with os.fdopen(fd, "rb") as handle:
+            return handle.read()
 
 
 # --- Supabase ---------------------------------------------------------------------
@@ -151,23 +246,41 @@ class SupabaseObjectStore:
 
     def _request(self, method: str, url: str, **kwargs):
         """Bounded retries on connection errors, timeouts, 429 and 5xx; every
-        other response is returned to the caller. Raises StorageError when
-        attempts run out."""
+        other response is returned to the caller. Never follows a redirect
+        (the credentials must not reach another origin) - a 3xx is refused.
+        Each attempt's timeouts and each backoff come out of the active
+        deadline (see deadline()). Raises StorageError when attempts or
+        time run out."""
         import requests
 
         http = self.session or requests
+        budget = _current_deadline.get()
         last = "no attempt made"
         for attempt in range(self.max_attempts):
+            timeout = self.timeout
+            if budget is not None:
+                left = budget.remaining()
+                if left < _MIN_ATTEMPT_SECONDS:
+                    raise StorageDeadlineExceeded(f"Document storage time budget ran out ({last}).")
+                # connect + read together can never exceed what is left
+                timeout = (min(self.timeout[0], left * 0.2), min(self.timeout[1], left * 0.8))
             try:
-                response = http.request(method, url, timeout=self.timeout, **kwargs)
+                response = http.request(method, url, timeout=timeout, allow_redirects=False, **kwargs)
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last = type(exc).__name__
             else:
+                if 300 <= response.status_code < 400:
+                    raise StorageError(
+                        f"Document storage answered with a redirect (HTTP {response.status_code}); it was not followed."
+                    )
                 if response.status_code not in _RETRYABLE_STATUS:
                     return response
                 last = f"HTTP {response.status_code}"
             if attempt + 1 < self.max_attempts:
-                self.sleep(self.backoff_seconds[min(attempt, len(self.backoff_seconds) - 1)])
+                pause = self.backoff_seconds[min(attempt, len(self.backoff_seconds) - 1)]
+                if budget is not None and budget.remaining() - pause < _MIN_ATTEMPT_SECONDS:
+                    raise StorageDeadlineExceeded(f"Document storage time budget ran out ({last}).")
+                self.sleep(pause)
         raise StorageError(f"Document storage is unavailable ({last} after {self.max_attempts} attempts).")
 
     @staticmethod
@@ -234,11 +347,42 @@ def supabase_store() -> SupabaseObjectStore:
     from config import get_secret
 
     bucket = configured_bucket()
-    base_url = (get_secret("SUPABASE_URL", "") or "").strip()
+    origin = storage_origin(get_secret("SUPABASE_URL", "") or "")
     secret_key = (get_secret("SUPABASE_STORAGE_SECRET_KEY", "") or "").strip()
-    if not base_url.startswith("https://") or not secret_key:
-        raise StorageNotConfigured("Supabase document storage is not configured (SUPABASE_URL / SUPABASE_STORAGE_SECRET_KEY).")
-    return SupabaseObjectStore(base_url=base_url, bucket=bucket, secret_key=secret_key)
+    if not secret_key:
+        raise StorageNotConfigured("Supabase document storage is not configured (SUPABASE_STORAGE_SECRET_KEY).")
+    return SupabaseObjectStore(base_url=origin, bucket=bucket, secret_key=secret_key)
+
+
+_HOST_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+
+
+def storage_origin(url: str) -> str:
+    """SUPABASE_URL reduced to a bare HTTPS origin ("https://host[:port]").
+    Refuses anything else - no other scheme, no credentials, no path
+    beyond "/", no query or fragment, a syntactically valid host name and
+    port - so the storage key is only ever sent to that one origin."""
+    try:
+        parts = urlsplit((url or "").strip())
+        port = parts.port
+    except ValueError:
+        raise StorageNotConfigured("SUPABASE_URL is not a valid HTTPS origin.") from None
+    host = (parts.hostname or "").lower()
+    valid = (
+        parts.scheme == "https"
+        and host
+        and len(host) <= 253
+        and all(_HOST_LABEL.fullmatch(label) for label in host.split("."))
+        and parts.username is None
+        and parts.password is None
+        and parts.path in ("", "/")
+        and not parts.query
+        and not parts.fragment
+        and (port is None or 0 < port < 65536)
+    )
+    if not valid:
+        raise StorageNotConfigured("SUPABASE_URL is not a valid HTTPS origin.")
+    return f"https://{host}" + (f":{port}" if port is not None else "")
 
 
 def new_reference(*, local_key: str, safe_stem: str, original_filename: str) -> str:

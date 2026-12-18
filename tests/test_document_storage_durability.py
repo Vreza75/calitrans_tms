@@ -52,9 +52,10 @@ class FakeSupabaseStorage:
         self.faults: list[str | None] = []
         self.calls: list[dict] = []
 
-    def request(self, method, url, timeout=None, headers=None, data=None):
+    def request(self, method, url, timeout=None, headers=None, data=None, allow_redirects=True):
         self.calls.append({"method": method, "url": url, "timeout": timeout, "headers": dict(headers or {})})
         assert timeout is not None, "every request needs an explicit timeout"
+        assert allow_redirects is False, "storage requests must never follow redirects"
         fault = self.faults.pop(0) if self.faults else None
         if fault == "connect":
             raise requests.ConnectionError("simulated connection failure")

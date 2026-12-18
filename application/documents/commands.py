@@ -110,18 +110,36 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
     return document_id
 
 
+# ATTACH-DURABILITY-01: wall-clock budget for the finalize work done inside
+# the upload request (the user is waiting). Storage timeouts, retries and
+# backoff all come out of it (services/object_storage.deadline). An older
+# event is only claimed for recovery while at least RECOVERY_MIN_SECONDS
+# remain, so recovery never starts an attempt it cannot finish - and an
+# unclaimed event keeps its attempts for a later upload or an operator.
+SYNC_FINALIZE_BUDGET_SECONDS = 20.0
+RECOVERY_MIN_SECONDS = 10.0
+RECOVERY_MAX_EVENTS = 5
+
+
 def _finalize_on_this_host(document_id: int) -> None:
     """Finalize the just-committed upload here, where its staged file is,
-    then recover a few earlier host-local events. Never raises: the
-    upload is already committed, and a document left 'pending' is
-    recoverable (see the module docstring)."""
+    then recover up to RECOVERY_MAX_EVENTS earlier host-local events while
+    the budget allows. Never raises: the upload is already committed, and a
+    document left 'pending' is recoverable (see the module docstring). A
+    finalize cut short by the budget is an ordinary retryable failure."""
     import logging
 
+    from services import object_storage
     from services.outbox_processor import process_event_by_key, process_host_local_pending
 
     try:
-        process_event_by_key(f"document_finalize:{document_id}")
-        process_host_local_pending()
+        with object_storage.deadline(SYNC_FINALIZE_BUDGET_SECONDS) as budget:
+            process_event_by_key(f"document_finalize:{document_id}")
+            for _ in range(RECOVERY_MAX_EVENTS):
+                if budget.remaining() < RECOVERY_MIN_SECONDS:
+                    break
+                if not process_host_local_pending(max_events=1):
+                    break
     except Exception as exc:  # noqa: BLE001 - see docstring
         logging.getLogger(__name__).warning(
             "document finalize deferred for document_id=%s (%s)", document_id, type(exc).__name__

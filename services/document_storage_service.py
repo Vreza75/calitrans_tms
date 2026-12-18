@@ -83,9 +83,56 @@ def storage_owner_id() -> str | None:
 
 
 def _staging_dir() -> Path:
+    """The staging folder, created if needed. Refused if it is a symlink
+    (staged bytes must stay inside the storage root)."""
     staging = _storage_root() / _STAGING_SUBDIR
     staging.mkdir(parents=True, exist_ok=True)
+    if staging.is_symlink() or not staging.is_dir():
+        raise object_storage.InvalidReference("The staging folder is not a plain folder inside the storage root.")
     return staging
+
+
+_STAGING_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.staging")
+
+
+def _staging_name(staging_relative_path: str) -> str:
+    """The bare file name of a staging reference, which must be exactly
+    "<_STAGING_SUBDIR>/<plain name>.staging" (stage_upload uses 32 hex
+    characters); no other folder, no separators, no dot-names."""
+    parts = str(staging_relative_path).replace("\\", "/").split("/")
+    if len(parts) != 2 or parts[0] != _STAGING_SUBDIR or not _STAGING_NAME.fullmatch(parts[1]):
+        raise object_storage.InvalidReference("Staging reference is outside the staging folder - refusing it.")
+    return parts[1]
+
+
+def _read_staged(staging_relative_path: str) -> bytes | None:
+    """The staged bytes, or None if there is no staged file. Opened
+    relative to the staging folder without following symlinks, and only
+    a plain regular file with a single link is accepted - so a symlink or
+    hard link to bytes outside the storage root, or a staging folder
+    swapped for a symlink, is refused rather than published."""
+    name = _staging_name(staging_relative_path)
+    try:
+        staging = _staging_dir()
+        fd = object_storage.open_regular_file(staging, name, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        links = os.fstat(handle.fileno()).st_nlink
+        if links > 1:
+            raise object_storage.InvalidReference("The staged file has other links - refusing it.")
+        if links == 0:
+            return None  # removed meanwhile by an overlapping attempt that stored it; the stored object decides
+        return handle.read()
+
+
+def _remove_staged(staging_relative_path: str) -> None:
+    """Delete a staged file (never through a symlinked staging folder)."""
+    name = _staging_name(staging_relative_path)
+    staging = _storage_root() / _STAGING_SUBDIR
+    if staging.is_symlink():
+        return
+    (staging / name).unlink(missing_ok=True)
 
 
 def _sanitize_original_filename(raw_name: str) -> str:
@@ -125,8 +172,9 @@ def stage_upload(uploaded_file, *, load_id: int) -> tuple[str, str, str, str]:
     checksum = hashlib.sha256(data).hexdigest()
 
     staging_name = f"{token}.staging"
-    staging_path = _staging_dir() / staging_name
-    staging_path.write_bytes(data)
+    fd = object_storage.open_regular_file(_staging_dir(), staging_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
 
     # ATTACH-DURABILITY-01: the stored reference names its backend
     # (services/object_storage.py); local keeps the existing key format.
@@ -170,45 +218,65 @@ def finalize(*, staging_relative_path: str, final_storage_key: str, expected_che
       checksum matches; a different object is refused and left untouched.
     - Otherwise the staged bytes, checked against expected_checksum, are
       stored with put_if_absent - which never overwrites, locally (hard
-      link) or in Supabase (x-upsert false). If it reports the object
-      already exists (an overlapping attempt, or an earlier attempt of
-      this one whose response was lost), the stored bytes are verified.
-    - The staged file is deleted only after the object is confirmed.
+      link) or in Supabase (x-upsert false). "Already exists" (an
+      overlapping attempt, or this attempt's lost response) and an upload
+      whose every response was lost are both resolved by reading the
+      stored object back and verifying its checksum.
+    - The staged file is deleted only after the stored object is
+      confirmed, including when an earlier attempt had already stored it.
     - If the staged file is gone - an overlapping attempt, or an earlier
       attempt that stored the object and was interrupted before its
-      result was recorded - the stored object decides: matching bytes
-      are success, nothing stored is a controlled failure.
-    Storage errors (network, timeouts after bounded retries,
-    configuration) are returned as failures, so the outbox retries."""
+      result was recorded - the stored object decides.
+    - Staged files are read without following symlinks; a symlink, hard
+      link or symlinked staging folder is refused.
+    All of it runs within object_storage.FINALIZE_BUDGET_SECONDS, or a
+    tighter deadline set by the caller. Storage errors and an exhausted
+    budget are returned as failures, so the outbox retries."""
     root = _storage_root()
-    staging_path = root / staging_relative_path
-    if staging_path.parent.resolve() != _staging_dir().resolve():
-        return False, "Staging reference is outside the staging folder - refusing it."
     try:
-        store, key = object_storage.resolve_reference(final_storage_key, local_root=root)
-        existing = store.get(key)
-        if existing is not None:
-            return _verify_stored(existing, expected_checksum)
-        try:
-            data = staging_path.read_bytes()
-        except FileNotFoundError:
+        with object_storage.deadline(object_storage.FINALIZE_BUDGET_SECONDS):
+            store, key = object_storage.resolve_reference(final_storage_key, local_root=root)
             existing = store.get(key)
             if existing is not None:
-                return _verify_stored(existing, expected_checksum)
-            return False, f"Staged file not found: {staging_relative_path}"
-        if hashlib.sha256(data).hexdigest() != expected_checksum:
-            return False, "The staged file does not match its recorded checksum - refusing to store it."
-        if store.put_if_absent(key, data, content_type=content_type_for(key)) == "exists":
-            stored = store.get(key)
-            if stored is None:
-                return False, "Storage reported an existing object that could not be read back."
-            outcome = _verify_stored(stored, expected_checksum)
-            if not outcome[0]:
-                return outcome
-        staging_path.unlink(missing_ok=True)
-        return True, ""
+                return _confirmed(existing, expected_checksum, staging_relative_path)
+            data = _read_staged(staging_relative_path)
+            if data is None:
+                existing = store.get(key)
+                if existing is not None:
+                    return _confirmed(existing, expected_checksum, staging_relative_path)
+                return False, f"Staged file not found: {staging_relative_path}"
+            if hashlib.sha256(data).hexdigest() != expected_checksum:
+                return False, "The staged file does not match its recorded checksum - refusing to store it."
+            try:
+                stored_now = store.put_if_absent(key, data, content_type=content_type_for(key)) == "created"
+            except object_storage.StorageError as upload_error:
+                # Ambiguous: the upload may have been stored with every
+                # response lost. Read it back if there is time left.
+                try:
+                    readback = store.get(key)
+                except object_storage.StorageError:
+                    readback = None
+                if readback is None:
+                    return False, str(upload_error)
+                return _confirmed(readback, expected_checksum, staging_relative_path)
+            if not stored_now:
+                stored = store.get(key)
+                if stored is None:
+                    return False, "Storage reported an existing object that could not be read back."
+                return _confirmed(stored, expected_checksum, staging_relative_path)
+            _remove_staged(staging_relative_path)
+            return True, ""
     except object_storage.StorageError as exc:
         return False, str(exc)
+
+
+def _confirmed(stored: bytes, expected_checksum: str, staging_relative_path: str) -> tuple[bool, str]:
+    """Verify a stored object; on success the staged copy is redundant and
+    is removed (P3-01), otherwise it is kept and the object left alone."""
+    outcome = _verify_stored(stored, expected_checksum)
+    if outcome[0]:
+        _remove_staged(staging_relative_path)
+    return outcome
 
 
 def _verify_stored(data: bytes, expected_checksum: str) -> tuple[bool, str]:
