@@ -150,21 +150,39 @@ def finalize(*, staging_relative_path: str, final_storage_key: str, expected_che
     happens to occupy the same computed key (astronomically unlikely
     given the uuid4 token, but refusing beats overwriting either way).
 
+    Overlapping attempts (DOC-FINALIZE-01): two attempts can both find no
+    destination before one of them renames the staged file; the other's
+    rename then fails with FileNotFoundError. That attempt re-checks the
+    destination with the same rule - success only if it holds exactly the
+    expected bytes - rather than reporting a failure for a document that
+    was in fact finalized. (The staged file is not checked separately
+    before the rename: a separate check would open the same window.)
+
     Returns (success, error) - error is "" on success."""
     root = _storage_root()
     staging_path = root / staging_relative_path
     final_path = root / final_storage_key
 
     if final_path.exists():
-        if _sha256_of_file(final_path) == expected_checksum:
-            return True, ""
-        return False, "A file already exists at the final path with a different checksum - refusing to overwrite."
+        return _verify_final(final_path, expected_checksum)
 
-    if not staging_path.exists():
+    try:
+        staging_path.rename(final_path)
+    except FileNotFoundError:
+        # No staged file - never staged, or an overlapping attempt moved
+        # it after the check above: judge by what is at the destination now.
+        if final_path.exists():
+            return _verify_final(final_path, expected_checksum)
         return False, f"Staged file not found: {staging_relative_path}"
-
-    staging_path.rename(final_path)
     return True, ""
+
+
+def _verify_final(final_path: Path, expected_checksum: str) -> tuple[bool, str]:
+    """Success only if the file at the final path has the expected
+    checksum; a different file is refused and left untouched."""
+    if _sha256_of_file(final_path) == expected_checksum:
+        return True, ""
+    return False, "A file already exists at the final path with a different checksum - refusing to overwrite."
 
 
 def reclaim_orphaned_staging_files(*, older_than_hours: int = 24) -> int:

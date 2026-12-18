@@ -416,3 +416,120 @@ class TestOwnershipAndFencingOnPostgres(_PostgresHosts):
         assert outbox_processor._process_claimed(stale)["outcome"] == "superseded"
         row = db_client.read_records("select status, last_error from outbox_events where idempotency_key = 'p2:other'")[0]
         assert (row["status"], row["last_error"]) == ("delivered", None)
+
+
+# --- DOC-FINALIZE-01 rename race: another attempt moves the staged file first ------
+
+@contextmanager
+def _lost_rename_race(winner: str):
+    """Just before this attempt's rename, "another attempt" acts on the
+    same staged file (once): 'moves' it to the destination (the real
+    winner), 'replaces' the destination with different bytes, or
+    'removes' it without creating any destination. This attempt's rename
+    then hits FileNotFoundError, exactly as in an overlapping finalize."""
+    original = Path.rename
+    state = {"fired": False}
+
+    def racing_rename(self, target):
+        if not state["fired"]:
+            state["fired"] = True
+            if winner == "moves":
+                original(self, target)
+            elif winner == "replaces":
+                Path(target).write_bytes(b"different content")
+                self.unlink()
+            else:
+                self.unlink()
+        return original(self, target)
+
+    with mock.patch.object(Path, "rename", racing_rename):
+        yield
+
+
+def _staged():
+    from services.document_storage_service import stage_upload
+
+    staging_path, final_key, _, checksum = stage_upload(_FakeUploadedFile("pod.pdf", PDF_BYTES), load_id=1)
+    return {"staging_relative_path": staging_path, "final_storage_key": final_key, "expected_checksum": checksum}
+
+
+def _final_path(staged) -> Path:
+    import services.document_storage_service as storage
+
+    return Path(storage.DOCUMENT_STORAGE_DIR) / staged["final_storage_key"]
+
+
+def test_lost_rename_race_with_matching_destination_is_success():
+    from services.document_storage_service import finalize
+
+    staged = _staged()
+    with _lost_rename_race("moves"):
+        assert finalize(**staged) == (True, "")
+    assert _final_path(staged).read_bytes() == PDF_BYTES
+
+
+def test_lost_rename_race_with_different_destination_fails_without_touching_it():
+    from services.document_storage_service import finalize
+
+    staged = _staged()
+    with _lost_rename_race("replaces"):
+        success, error = finalize(**staged)
+    assert success is False and "different checksum" in error
+    assert _final_path(staged).read_bytes() == b"different content"  # never overwritten
+
+
+def test_lost_rename_race_with_no_staging_and_no_destination_fails_in_a_controlled_way():
+    from services.document_storage_service import finalize
+
+    staged = _staged()
+    with _lost_rename_race("removes"):
+        success, error = finalize(**staged)  # no exception escapes
+    assert success is False and "Staged file not found" in error
+    assert not _final_path(staged).exists()
+
+
+def test_truly_concurrent_finalize_of_one_staged_file_never_reports_failure():
+    import threading
+
+    from services.document_storage_service import finalize
+
+    for _ in range(50):
+        staged = _staged()
+        barrier, results = threading.Barrier(2), []
+
+        def attempt():
+            barrier.wait()
+            results.append(finalize(**staged))
+
+        threads = [threading.Thread(target=attempt) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        assert results == [(True, ""), (True, "")]
+        assert _final_path(staged).read_bytes() == PDF_BYTES
+
+
+@pytest.mark.skipif(not MIGRATION_TEST_DATABASE_URL, reason="set MIGRATION_TEST_DATABASE_URL to a disposable PostgreSQL database")
+class TestRenameRaceOnPostgres(_PostgresHosts):
+    def test_lost_race_at_the_retry_limit_does_not_mark_a_finalized_document_failed(self, monkeypatch, tmp_path):
+        """The review's scenario: the current claim, on its last allowed
+        attempt, loses the rename to an overlapping attempt that already
+        put the correct bytes in place. It must record success."""
+        import db_client
+
+        host = tmp_path / "host-a"
+        self._use_host(monkeypatch, host)
+        document_id = self._attach_without_finalizing(monkeypatch)
+        db_client.execute(
+            "update outbox_events set attempt_count = :n where idempotency_key = :k",
+            {"n": outbox_processor.MAX_ATTEMPTS - 1, "k": f"document_finalize:{document_id}"},
+        )
+
+        with _lost_rename_race("moves"):
+            result = outbox_processor.process_event_by_key(f"document_finalize:{document_id}")
+
+        assert result["outcome"] == "delivered"
+        event, document = self._event(document_id), self._document(document_id)
+        assert (event["status"], document["status"]) == ("delivered", "available")
+        assert (host / document["file_path"]).read_bytes() == PDF_BYTES
