@@ -111,6 +111,18 @@ it used to retry the finalize and finally mark the document `'failed'`
   interrupted by a restart. A finalize that cannot complete is logged
   (document id and error type only) and never fails the committed upload.
 
+Ownership and fencing (DOC-FINALIZE-01-P2): every storage root has a
+stable id (`.storage_owner` in the root, `storage_owner_id()`), stamped
+on the event as `payload.storage_owner`. Host-local claims require it to
+match this host's id, inside the locked claim, so another host can never
+claim the event or consume its attempts; a missing or invalid identity
+fails closed (upload refused before any write; nothing host-local
+claimed). Events enqueued before this change carry no owner and are never
+claimed automatically - an operator inspects them with
+`scripts/process_outbox.py list-pending`. All outbox result writes are
+fenced by the claim's `claimed_at` and `attempt_count`; a stale attempt
+writes nothing and projects nothing (`superseded`).
+
 This fixes the cross-host defect only. Files still live on the app host's
 local disk, so durability across a redeploy of an ephemeral host remains
 the separate interim-attachment-durability item.

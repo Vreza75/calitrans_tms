@@ -8,7 +8,11 @@ prevented).
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from unittest import mock
+
+CLAIMED_AT = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+
 
 import pytest
 
@@ -50,6 +54,7 @@ def test_process_one_success_marks_delivered_and_projects_delivery_status():
         "aggregate_id": "7",
         "payload": {"to": "+15551234567", "message": "hi", "dispatch_message_id": 99},
         "attempt_count": 0,
+        "claimed_at": CLAIMED_AT,
         "actor": "dispatcher@calitranscorp.com",
     }
     with mock.patch("services.outbox_processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
@@ -63,7 +68,7 @@ def test_process_one_success_marks_delivered_and_projects_delivery_status():
 
     assert result == {"id": 1, "event_type": "driver_dispatch_sms", "outcome": "delivered", "error": ""}
     send_sms.assert_called_once_with("+15551234567", "hi")
-    mark_delivered.assert_called_once_with(conn, 1, provider_message_id="SM123")
+    mark_delivered.assert_called_once_with(conn, 1, claimed_at=CLAIMED_AT, attempt_count=event["attempt_count"], provider_message_id="SM123")
     update_delivery.assert_called_once_with(99, conn=conn, delivery_status="delivered", provider_message_id="SM123")
 
 
@@ -76,6 +81,7 @@ def test_process_one_failure_below_max_attempts_retries():
         "aggregate_id": "7",
         "payload": {"to": "+15551234567", "message": "hi", "dispatch_message_id": 5},
         "attempt_count": 1,
+        "claimed_at": CLAIMED_AT,
         "actor": "dispatcher@calitranscorp.com",
     }
     with mock.patch("services.outbox_processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
@@ -102,6 +108,7 @@ def test_process_one_failure_at_max_attempts_is_terminal():
         "aggregate_id": "7",
         "payload": {"to": "+15551234567", "message": "hi"},
         "attempt_count": outbox_processor.MAX_ATTEMPTS - 1,
+        "claimed_at": CLAIMED_AT,
         "actor": "dispatcher@calitranscorp.com",
     }
     with mock.patch("services.outbox_processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
@@ -112,7 +119,7 @@ def test_process_one_failure_at_max_attempts_is_terminal():
         result = outbox_processor.process_one()
 
     assert result["outcome"] == "failed"
-    mark_failed.assert_called_once_with(conn, 3, error="Twilio error")
+    mark_failed.assert_called_once_with(conn, 3, claimed_at=CLAIMED_AT, attempt_count=event["attempt_count"], error="Twilio error")
 
 
 def test_process_one_unknown_event_type_fails_immediately_without_calling_a_handler():
@@ -124,6 +131,7 @@ def test_process_one_unknown_event_type_fails_immediately_without_calling_a_hand
         "aggregate_id": "7",
         "payload": {},
         "attempt_count": 0,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     with mock.patch("services.outbox_processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
@@ -148,6 +156,7 @@ def test_process_one_handler_exception_is_sanitized_not_leaked():
         "aggregate_id": "7",
         "payload": {"to": "+15551234567", "message": "hi"},
         "attempt_count": 0,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     boom = RuntimeError("connection to postgresql://user:hunter2@db.internal:5432/prod failed")
@@ -180,6 +189,7 @@ def test_process_one_handler_returned_failure_string_is_also_sanitized():
         "aggregate_id": "7",
         "payload": {"to": "+15551234567", "message": "hi"},
         "attempt_count": 0,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     fake_error = (
@@ -246,6 +256,7 @@ def test_process_one_document_finalize_success_marks_document_available():
         "aggregate_id": "42",
         "payload": {"document_id": 42, "staging_path": "staging/tok.staging", "final_storage_key": "load_1_tok_a.pdf", "checksum": "abc"},
         "attempt_count": 0,
+        "claimed_at": CLAIMED_AT,
         "actor": "dispatcher@calitranscorp.com",
     }
     with mock.patch("services.outbox_processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
@@ -259,7 +270,7 @@ def test_process_one_document_finalize_success_marks_document_available():
     finalize.assert_called_once_with(
         staging_relative_path="staging/tok.staging", final_storage_key="load_1_tok_a.pdf", expected_checksum="abc"
     )
-    mark_delivered.assert_called_once_with(conn, 10, provider_message_id=None)
+    mark_delivered.assert_called_once_with(conn, 10, claimed_at=CLAIMED_AT, attempt_count=event["attempt_count"], provider_message_id=None)
     update_status.assert_called_once_with(conn, 42, status="available")
 
 
@@ -272,6 +283,7 @@ def test_process_one_document_finalize_failure_retries_and_leaves_status_pending
         "aggregate_id": "43",
         "payload": {"document_id": 43, "staging_path": "staging/tok2.staging", "final_storage_key": "load_1_tok2_a.pdf", "checksum": "def"},
         "attempt_count": 0,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     with mock.patch("services.outbox_processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
@@ -295,6 +307,7 @@ def test_process_one_document_finalize_terminal_failure_marks_document_failed():
         "aggregate_id": "44",
         "payload": {"document_id": 44, "staging_path": "s", "final_storage_key": "f", "checksum": "c"},
         "attempt_count": outbox_processor.MAX_ATTEMPTS - 1,
+        "claimed_at": CLAIMED_AT,
         "actor": None,
     }
     with mock.patch("services.outbox_processor.transaction", return_value=_fake_transaction(conn)), mock.patch(
@@ -305,7 +318,7 @@ def test_process_one_document_finalize_terminal_failure_marks_document_failed():
         result = outbox_processor.process_one()
 
     assert result["outcome"] == "failed"
-    mark_failed.assert_called_once_with(conn, 12, error="disk full")
+    mark_failed.assert_called_once_with(conn, 12, claimed_at=CLAIMED_AT, attempt_count=event["attempt_count"], error="disk full")
     update_status.assert_called_once_with(conn, 44, status="failed")
 
 

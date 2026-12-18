@@ -256,7 +256,7 @@ class TestPostgresOutboxLifecycle:
         from datetime import timedelta
 
         with db_client.transaction() as conn:
-            outbox_repo.mark_retry(conn, claimed["id"], error="transient failure", delay=timedelta(seconds=0))
+            outbox_repo.mark_retry(conn, claimed["id"], claimed_at=claimed["claimed_at"], attempt_count=claimed["attempt_count"], error="transient failure", delay=timedelta(seconds=0))
         row = db_client.read_df(
             "select status, attempt_count, last_error from outbox_events where id = :id", {"id": claimed["id"]}
         ).iloc[0]
@@ -269,7 +269,7 @@ class TestPostgresOutboxLifecycle:
         assert reclaimed["id"] == claimed["id"]
 
         with db_client.transaction() as conn:
-            outbox_repo.mark_delivered(conn, claimed["id"], provider_message_id="SM123")
+            outbox_repo.mark_delivered(conn, reclaimed["id"], claimed_at=reclaimed["claimed_at"], attempt_count=reclaimed["attempt_count"], provider_message_id="SM123")
         row = db_client.read_df(
             "select status, processed_at from outbox_events where id = :id", {"id": claimed["id"]}
         ).iloc[0]
@@ -404,7 +404,7 @@ class TestPostgresOutboxLifecycle:
             claimed = outbox_repo.claim_next_pending(conn)
 
         with db_client.transaction() as conn:
-            outbox_repo.mark_failed(conn, claimed["id"], error="terminal failure")
+            outbox_repo.mark_failed(conn, claimed["id"], claimed_at=claimed["claimed_at"], attempt_count=claimed["attempt_count"], error="terminal failure")
 
         # A 'pending'/'processing' row isn't eligible - only 'failed' is.
         with db_client.transaction() as conn:
@@ -451,7 +451,7 @@ class TestPostgresOutboxLifecycle:
         with db_client.transaction() as conn:
             claimed = outbox_repo.claim_next_pending(conn)
         with db_client.transaction() as conn:
-            outbox_repo.mark_failed(conn, claimed["id"], error="terminal failure")
+            outbox_repo.mark_failed(conn, claimed["id"], claimed_at=claimed["claimed_at"], attempt_count=claimed["attempt_count"], error="terminal failure")
 
         with db_client.transaction() as conn:
             outbox_repo.retry_event(conn, claimed["id"], reset_attempts=True)
@@ -479,7 +479,7 @@ class TestPostgresOutboxLifecycle:
             with db_client.transaction() as conn:
                 claimed = outbox_repo.claim_next_pending(conn)
             with db_client.transaction() as conn:
-                outbox_repo.mark_failed(conn, claimed["id"], error="terminal failure")
+                outbox_repo.mark_failed(conn, claimed["id"], claimed_at=claimed["claimed_at"], attempt_count=claimed["attempt_count"], error="terminal failure")
             claimed_ids.append(claimed["id"])
 
         with db_client.transaction() as conn:

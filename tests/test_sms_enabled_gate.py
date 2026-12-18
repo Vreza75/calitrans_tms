@@ -13,7 +13,11 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from unittest import mock
+
+CLAIMED_AT = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+
 
 import pytest
 
@@ -29,6 +33,7 @@ _SMS_EVENT = {
     "aggregate_id": "7",
     "payload": {"to": "+15551234567", "message": "hi", "dispatch_message_id": 99},
     "attempt_count": 0,
+    "claimed_at": CLAIMED_AT,
     "actor": "dispatcher@calitranscorp.com",
 }
 
@@ -110,7 +115,7 @@ def test_process_one_disabled_marks_skipped_no_retry_no_send():
 
     assert result == {"id": 1, "event_type": "driver_dispatch_sms", "outcome": "skipped", "error": "SMS disabled"}
     send_sms.assert_not_called()  # no Twilio
-    mark_skipped.assert_called_once_with(conn, 1, reason="SMS disabled")
+    mark_skipped.assert_called_once_with(conn, 1, claimed_at=CLAIMED_AT, attempt_count=_SMS_EVENT["attempt_count"], reason="SMS disabled")
     mark_delivered.assert_not_called()
     mark_retry.assert_not_called()  # no retry
     mark_failed.assert_not_called()  # not a failure -> run stays green
@@ -135,7 +140,7 @@ def test_process_one_enabled_still_delivers():
 
     assert result["outcome"] == "delivered"
     send_sms.assert_called_once_with("+15551234567", "hi")
-    mark_delivered.assert_called_once_with(conn, 1, provider_message_id="SM123")
+    mark_delivered.assert_called_once_with(conn, 1, claimed_at=CLAIMED_AT, attempt_count=_SMS_EVENT["attempt_count"], provider_message_id="SM123")
     mark_skipped.assert_not_called()
 
 

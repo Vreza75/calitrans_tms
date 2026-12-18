@@ -243,26 +243,39 @@ HOST_LOCAL_EVENT_TYPES: tuple[str, ...] = ("document.file.finalize",)
 
 
 def process_one(
-    *, only_event_types: tuple[str, ...] = (), exclude_event_types: tuple[str, ...] = ()
+    *,
+    only_event_types: tuple[str, ...] = (),
+    exclude_event_types: tuple[str, ...] = (),
+    owned_by: str | None = None,
 ) -> dict[str, Any] | None:
     """Claim and process exactly one pending, due outbox event. Returns a
     small result dict for logging/observability, or None if nothing was
     claimable right now (an empty queue is not an error)."""
     with transaction() as conn:
         event = outbox_repo.claim_next_pending(
-            conn, only_event_types=only_event_types, exclude_event_types=exclude_event_types
+            conn, only_event_types=only_event_types, exclude_event_types=exclude_event_types, owned_by=owned_by
         )
     if event is None:
         return None
     return _process_claimed(event)
 
 
+def _this_storage_owner() -> str | None:
+    from services.document_storage_service import storage_owner_id
+
+    return storage_owner_id()
+
+
 def process_event_by_key(idempotency_key: str) -> dict[str, Any] | None:
-    """Process one specific pending event now, in this process - for a
-    host-local event its own enqueuer just committed. None if it was not
-    pending (someone else already has it, or it is done)."""
+    """Process one specific pending host-local event now, in this process -
+    one its own enqueuer just committed. Only an event owned by this
+    host's storage root is claimed (DOC-FINALIZE-01-P2); None if it is not
+    pending, not owned here, or this host has no valid storage identity."""
+    owner = _this_storage_owner()
+    if owner is None:
+        return None
     with transaction() as conn:
-        event = outbox_repo.claim_pending_by_key(conn, idempotency_key)
+        event = outbox_repo.claim_pending_by_key(conn, idempotency_key, owned_by=owner)
     if event is None:
         return None
     return _process_claimed(event)
@@ -270,27 +283,41 @@ def process_event_by_key(idempotency_key: str) -> dict[str, Any] | None:
 
 def process_host_local_pending(*, max_events: int = 5) -> list[dict[str, Any]]:
     """Recovery on the host that owns host-local events: process up to
-    max_events pending, due ones (e.g. a finalize whose immediate attempt
-    failed or was interrupted). Bounded so it never noticeably delays the
-    request that triggers it."""
+    max_events pending, due ones owned by this host's storage root (e.g. a
+    finalize whose immediate attempt failed or was interrupted). Events of
+    another owner, or with no owner, are never claimed here. Bounded so it
+    never noticeably delays the request that triggers it."""
+    owner = _this_storage_owner()
+    if owner is None:
+        return []
     results = []
     for _ in range(max_events):
-        result = process_one(only_event_types=HOST_LOCAL_EVENT_TYPES)
+        result = process_one(only_event_types=HOST_LOCAL_EVENT_TYPES, owned_by=owner)
         if result is None:
             break
         results.append(result)
     return results
 
 
+def _result(event: dict[str, Any], outcome: str, error: str) -> dict[str, Any]:
+    return {"id": event["id"], "event_type": event["event_type"], "outcome": outcome, "error": error}
+
+
 def _process_claimed(event: dict[str, Any]) -> dict[str, Any]:
+    """Run the handler for a claimed event and record its result. Every
+    write is fenced by the claim's token: if this claim no longer owns the
+    row (reclaimed and re-claimed, or already resolved), nothing is
+    written and nothing is projected - outcome 'superseded'. The result
+    and its projection commit in one transaction."""
+    claim = {"claimed_at": event["claimed_at"], "attempt_count": event["attempt_count"]}
     handler = _EVENT_HANDLERS.get(event["event_type"])
     payload = _parse_payload(event["payload"])
 
     if handler is None:
         error = f"No handler registered for event_type={event['event_type']!r}."
         with transaction() as conn:
-            outbox_repo.mark_failed(conn, event["id"], error=error)
-        return {"id": event["id"], "event_type": event["event_type"], "outcome": "failed", "error": error}
+            recorded = outbox_repo.mark_failed(conn, event["id"], error=error, **claim)
+        return _result(event, "failed" if recorded else "superseded", error)
 
     try:
         success, provider_message_id, error = handler(payload)
@@ -307,28 +334,32 @@ def _process_claimed(event: dict[str, Any]) -> dict[str, Any]:
         # counts 'failed'). Still project the status/realtime so the UI shows
         # the event as skipped rather than stuck pending_delivery.
         with transaction() as conn:
-            outbox_repo.mark_skipped(conn, event["id"], reason=skip.reason)
+            if not outbox_repo.mark_skipped(conn, event["id"], reason=skip.reason, **claim):
+                return _result(event, "superseded", skip.reason)
             _project_delivery_status(conn, event["event_type"], payload, "skipped", None, event["attempt_count"])
-        return {"id": event["id"], "event_type": event["event_type"], "outcome": "skipped", "error": skip.reason}
+        return _result(event, "skipped", skip.reason)
     except Exception as exc:  # noqa: BLE001 - a handler bug must not crash the whole processor loop
         success, provider_message_id, error = False, None, sanitize_exception_message(exc)
 
     with transaction() as conn:
         if success:
-            outbox_repo.mark_delivered(conn, event["id"], provider_message_id=provider_message_id)
+            recorded = outbox_repo.mark_delivered(conn, event["id"], provider_message_id=provider_message_id, **claim)
             outcome = "delivered"
         elif event["attempt_count"] + 1 >= MAX_ATTEMPTS:
-            outbox_repo.mark_failed(conn, event["id"], error=error)
+            recorded = outbox_repo.mark_failed(conn, event["id"], error=error, **claim)
             outcome = "failed"
         else:
-            outbox_repo.mark_retry(conn, event["id"], error=error, delay=_backoff_for(event["attempt_count"]))
+            recorded = outbox_repo.mark_retry(
+                conn, event["id"], error=error, delay=_backoff_for(event["attempt_count"]), **claim
+            )
             outcome = "retrying"
-
+        if not recorded:
+            return _result(event, "superseded", error)
         _project_delivery_status(
             conn, event["event_type"], payload, outcome, provider_message_id, event["attempt_count"]
         )
 
-    return {"id": event["id"], "event_type": event["event_type"], "outcome": outcome, "error": error}
+    return _result(event, outcome, error)
 
 
 def process_pending(*, max_events: int = 50, include_host_local: bool = False) -> list[dict[str, Any]]:
@@ -344,18 +375,20 @@ def process_pending(*, max_events: int = 50, include_host_local: bool = False) -
     force a different threshold via `scripts/process_outbox.py
     --reclaim-stuck-minutes N` before this runs.
 
-    Skips HOST_LOCAL_EVENT_TYPES unless include_host_local (only correct
-    when this process runs on the host that holds their files). A stuck
-    host-local event is still reclaimed here, back to 'pending', for its
-    own host to pick up."""
+    Skips HOST_LOCAL_EVENT_TYPES; with include_host_local it then also
+    processes those owned by this host's storage root (and no others). A
+    stuck host-local event is still reclaimed here, back to 'pending', for
+    its own host to pick up."""
     with transaction() as conn:
         outbox_repo.reclaim_stuck_processing(conn, older_than=RECLAIM_STALE_AFTER)
 
-    excluded = () if include_host_local else HOST_LOCAL_EVENT_TYPES
     results = []
     for _ in range(max_events):
-        result = process_one(exclude_event_types=excluded)
+        result = process_one(exclude_event_types=HOST_LOCAL_EVENT_TYPES)
         if result is None:
             break
         results.append(result)
+    if include_host_local and len(results) < max_events:
+        # Only events owned by this host's storage root (DOC-FINALIZE-01-P2).
+        results += process_host_local_pending(max_events=max_events - len(results))
     return results

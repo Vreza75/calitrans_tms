@@ -23,6 +23,8 @@ for SMS).
 """
 
 import hashlib
+import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -36,6 +38,42 @@ def _storage_root() -> Path:
     root = Path(DOCUMENT_STORAGE_DIR)
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+_OWNER_FILE = ".storage_owner"
+_OWNER_PATTERN = re.compile(r"[0-9a-f]{32}")
+
+
+def storage_owner_id() -> str | None:
+    """This storage root's stable identity (DOC-FINALIZE-01-P2): a random
+    id written once into the root itself, so every process using the same
+    root shares it, and a different root - another host, or this host's
+    disk after it was wiped - gets a different one. Staged files exist
+    only in their own root, so only its owner may finalize them.
+
+    Created by hard-linking a fully written temporary file into place, so
+    the file never exists half-written and concurrent first calls agree on
+    one id. Returns None - fail closed, nothing host-local is processed or
+    enqueued - if the file cannot be created or read, or does not hold
+    exactly one id."""
+    root = _storage_root()
+    path = root / _OWNER_FILE
+    if not path.exists():
+        candidate = root / f"{_OWNER_FILE}.{uuid.uuid4().hex}.tmp"
+        try:
+            candidate.write_text(uuid.uuid4().hex)
+            os.link(candidate, path)
+        except FileExistsError:
+            pass  # another process created it first; use theirs
+        except OSError:
+            return None
+        finally:
+            candidate.unlink(missing_ok=True)
+    try:
+        value = path.read_text().strip()
+    except OSError:
+        return None
+    return value if _OWNER_PATTERN.fullmatch(value) else None
 
 
 def _staging_dir() -> Path:

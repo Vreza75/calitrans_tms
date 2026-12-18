@@ -74,6 +74,7 @@ def claim_next_pending(
     *,
     only_event_types: tuple[str, ...] = (),
     exclude_event_types: tuple[str, ...] = (),
+    owned_by: str | None = None,
 ) -> dict[str, Any] | None:
     """Atomically claim one pending, due event and mark it 'processing' -
     caller must commit this short transaction immediately (see
@@ -90,9 +91,14 @@ def claim_next_pending(
     something recovers it - see reclaim_stuck_processing below.
 
     only_event_types / exclude_event_types restrict which event types may
-    be claimed (DOC-FINALIZE-01: the scheduled runner must never claim an
-    event whose files live on another host - see services/
-    outbox_processor.py::HOST_LOCAL_EVENT_TYPES)."""
+    be claimed; owned_by additionally requires payload.storage_owner to
+    equal it (DOC-FINALIZE-01: host-local events belong to the storage
+    root that staged their files - see services/outbox_processor.py::
+    HOST_LOCAL_EVENT_TYPES). All filters sit inside the locked subquery,
+    so they are rechecked on the row actually claimed.
+
+    The returned claimed_at and attempt_count are the claim's token for
+    mark_delivered / mark_retry / mark_skipped / mark_failed."""
     filters = ""
     params: dict[str, Any] = {}
     if only_event_types:
@@ -101,53 +107,54 @@ def claim_next_pending(
     if exclude_event_types:
         filters += " and event_type <> all(:exclude_event_types)"
         params["exclude_event_types"] = list(exclude_event_types)
+    if owned_by is not None:
+        filters += " and payload->>'storage_owner' = :owned_by"
+        params["owned_by"] = owned_by
+    return _claim(
+        conn,
+        f"""
+        select id from outbox_events
+        where status = 'pending' and available_at <= now(){filters}
+        order by id
+        for update skip locked
+        limit 1
+        """,
+        params,
+    )
+
+
+def claim_pending_by_key(conn: Connection, idempotency_key: str, *, owned_by: str) -> dict[str, Any] | None:
+    """Claim one specific pending event by its idempotency key, only if its
+    payload.storage_owner equals owned_by - the host that enqueued it
+    processes it immediately (DOC-FINALIZE-01). owned_by is required, so
+    an event with no owner, or another owner, is never claimed here.
+    Returns None if it is not 'pending', not owned_by this owner, or is
+    locked by another claimer."""
+    return _claim(
+        conn,
+        """
+        select id from outbox_events
+        where idempotency_key = :idempotency_key and status = 'pending'
+          and payload->>'storage_owner' = :owned_by
+        for update skip locked
+        """,
+        {"idempotency_key": idempotency_key, "owned_by": owned_by},
+    )
+
+
+def _claim(conn: Connection, locked_selection: str, params: dict[str, Any]) -> dict[str, Any] | None:
     row = conn.execute(
         text(
             f"""
-            select id, event_type, aggregate_type, aggregate_id, payload, attempt_count, actor
-            from outbox_events
-            where status = 'pending' and available_at <= now(){filters}
-            order by id
-            for update skip locked
-            limit 1
+            update outbox_events
+            set status = 'processing', claimed_at = now()
+            where id = ({locked_selection})
+            returning id, event_type, aggregate_type, aggregate_id, payload, attempt_count, actor, claimed_at
             """
         ),
         params,
     ).mappings().first()
-    if row is None:
-        return None
-
-    conn.execute(
-        text("update outbox_events set status = 'processing', claimed_at = now() where id = :id"),
-        {"id": row["id"]},
-    )
-    return dict(row)
-
-
-def claim_pending_by_key(conn: Connection, idempotency_key: str) -> dict[str, Any] | None:
-    """Claim one specific pending event by its idempotency key - the
-    caller that just enqueued it processes it immediately on the same
-    host (DOC-FINALIZE-01). Returns None if it is not 'pending' (already
-    claimed, processed or terminal) or is locked by another claimer."""
-    row = conn.execute(
-        text(
-            """
-            select id, event_type, aggregate_type, aggregate_id, payload, attempt_count, actor
-            from outbox_events
-            where idempotency_key = :idempotency_key and status = 'pending'
-            for update skip locked
-            """
-        ),
-        {"idempotency_key": idempotency_key},
-    ).mappings().first()
-    if row is None:
-        return None
-
-    conn.execute(
-        text("update outbox_events set status = 'processing', claimed_at = now() where id = :id"),
-        {"id": row["id"]},
-    )
-    return dict(row)
+    return dict(row) if row is not None else None
 
 
 def reclaim_stuck_processing(conn: Connection, *, older_than: timedelta) -> int:
@@ -183,42 +190,59 @@ def reclaim_stuck_processing(conn: Connection, *, older_than: timedelta) -> int:
     return result.rowcount or 0
 
 
-def mark_delivered(conn: Connection, event_id: int, *, provider_message_id: str | None = None) -> None:
-    conn.execute(
-        text(
-            """
-            update outbox_events
-            set status = 'delivered', processed_at = now(), claimed_at = null, last_error = null
-            where id = :id
-            """
-        ),
-        {"id": event_id},
+# DOC-FINALIZE-01-P2: every result write is fenced by the claim's token
+# (as returned by claim_next_pending / claim_pending_by_key), the same
+# approach as repositories/worker_job_repo.py (TMS-WORKER-FIX-01). A stale
+# attempt - one whose claim was reclaimed and re-claimed, or already
+# resolved - matches no row, writes nothing and gets False, so its caller
+# must skip any projection of that result.
+_CLAIM_FENCE = "id = :id and status = 'processing' and claimed_at = :claimed_at and attempt_count = :attempt_count"
+
+
+def _fenced_update(conn: Connection, assignments: str, params: dict[str, Any]) -> bool:
+    result = conn.execute(text(f"update outbox_events set {assignments} where {_CLAIM_FENCE}"), params)
+    return (result.rowcount or 0) == 1
+
+
+def mark_delivered(
+    conn: Connection,
+    event_id: int,
+    *,
+    claimed_at: datetime,
+    attempt_count: int,
+    provider_message_id: str | None = None,
+) -> bool:
+    return _fenced_update(
+        conn,
+        "status = 'delivered', processed_at = now(), claimed_at = null, last_error = null",
+        {"id": event_id, "claimed_at": claimed_at, "attempt_count": attempt_count},
     )
 
 
-def mark_retry(conn: Connection, event_id: int, *, error: str, delay: timedelta) -> None:
+def mark_retry(
+    conn: Connection, event_id: int, *, claimed_at: datetime, attempt_count: int, error: str, delay: timedelta
+) -> bool:
     """Push the event back to 'pending' with a future available_at and an
     incremented attempt_count - the next claim (by this worker or another)
-    picks it up once the delay elapses. Error text passed through
-    utils.error_sanitizer by the processor before it reaches this
-    function - this module does not sanitize, it just persists."""
-    conn.execute(
-        text(
-            """
-            update outbox_events
-            set status = 'pending',
-                attempt_count = attempt_count + 1,
-                available_at = now() + make_interval(secs => :delay_seconds),
-                claimed_at = null,
-                last_error = :error
-            where id = :id
-            """
-        ),
-        {"id": event_id, "delay_seconds": delay.total_seconds(), "error": error},
+    picks it up once the delay elapses. Fenced (see _CLAIM_FENCE). Error
+    text passed through utils.error_sanitizer by the processor before it
+    reaches this function - this module does not sanitize, it just
+    persists."""
+    return _fenced_update(
+        conn,
+        "status = 'pending', attempt_count = attempt_count + 1, "
+        "available_at = now() + make_interval(secs => :delay_seconds), claimed_at = null, last_error = :error",
+        {
+            "id": event_id,
+            "claimed_at": claimed_at,
+            "attempt_count": attempt_count,
+            "delay_seconds": delay.total_seconds(),
+            "error": error,
+        },
     )
 
 
-def mark_skipped(conn: Connection, event_id: int, *, reason: str) -> None:
+def mark_skipped(conn: Connection, event_id: int, *, claimed_at: datetime, attempt_count: int, reason: str) -> bool:
     """Terminal 'skipped' state - the event was deliberately not delivered
     (e.g. SMS globally disabled, see services/outbox_processor.py), not
     attempted-and-failed. Distinct from 'failed': it is not an error, needs
@@ -227,33 +251,23 @@ def mark_skipped(conn: Connection, event_id: int, *, reason: str) -> None:
     never causes the processor to pick this event back up - events created
     while the feature was off stay skipped forever. attempt_count is left
     unchanged (no delivery was attempted). `reason` is a fixed internal
-    string, not external/provider text."""
-    conn.execute(
-        text(
-            """
-            update outbox_events
-            set status = 'skipped', processed_at = now(), claimed_at = null, last_error = :reason
-            where id = :id
-            """
-        ),
-        {"id": event_id, "reason": reason},
+    string, not external/provider text. Fenced (see _CLAIM_FENCE)."""
+    return _fenced_update(
+        conn,
+        "status = 'skipped', processed_at = now(), claimed_at = null, last_error = :reason",
+        {"id": event_id, "claimed_at": claimed_at, "attempt_count": attempt_count, "reason": reason},
     )
 
 
-def mark_failed(conn: Connection, event_id: int, *, error: str) -> None:
+def mark_failed(conn: Connection, event_id: int, *, claimed_at: datetime, attempt_count: int, error: str) -> bool:
     """Terminal state - attempt_count reached the processor's configured
     max. Requires an operator to look at last_error and decide (resend
     manually via retry_event below, or leave it) - the processor never
-    retries a 'failed' row on its own."""
-    conn.execute(
-        text(
-            """
-            update outbox_events
-            set status = 'failed', attempt_count = attempt_count + 1, claimed_at = null, last_error = :error
-            where id = :id
-            """
-        ),
-        {"id": event_id, "error": error},
+    retries a 'failed' row on its own. Fenced (see _CLAIM_FENCE)."""
+    return _fenced_update(
+        conn,
+        "status = 'failed', attempt_count = attempt_count + 1, claimed_at = null, last_error = :error",
+        {"id": event_id, "claimed_at": claimed_at, "attempt_count": attempt_count, "error": error},
     )
 
 

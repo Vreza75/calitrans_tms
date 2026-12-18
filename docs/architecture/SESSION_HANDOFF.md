@@ -1,5 +1,16 @@
 # Session Handoff
 
+## DOC-FINALIZE-01 document finalize on the staging host (2026-12-18)
+
+Branch `feat/doc-finalize-01` from master `8a08778` (PR #36, draft). Project-native equivalents of toolkit PB-001, PB-002 and PB-007. Details: [DOCUMENT_LIFECYCLE.md](DOCUMENT_LIFECYCLE.md).
+
+- **Fix (EI-EVID-01 D4):** an upload is finalized on the host that staged it, right after the commit; the scheduled outbox runner skips `document.file.finalize` (`HOST_LOCAL_EVENT_TYPES`).
+- **Review HOLD remediated (2026-12-18):**
+    - **P2-01 storage ownership:** each storage root has a stable id in `<DOCUMENT_STORAGE_DIR>/.storage_owner` (created atomically). Uploads stamp it on the event; every host-local claim (by key, recovery, `--include-host-local-events`) requires `payload.storage_owner` to match, inside the locked claim. No or invalid identity fails closed: the upload is refused before any write and nothing host-local is claimed. Events without an owner (enqueued before this fix) are never claimed automatically and stay `pending` for an operator.
+    - **P2-02 stale claims:** outbox `mark_delivered/retry/skipped/failed` are fenced by the claim's `claimed_at` + `attempt_count` (as in PR #35's worker fencing); a stale attempt records `superseded` and writes no status projection or realtime event. Result and projection commit in one transaction.
+- **Not done:** durable storage (files stay on the app host's disk), a document download route, PostgreSQL 17.12 certification (no Docker here).
+- **Next:** independent review of the remediation, then owner decision on merge.
+
 ## EI-ARCH-02 BEIE integration contract v1 (2026-12-16)
 
 Branch `feat/ei-arch-02-contract` from master `a19646c`. Owner approved EI-ARCH-01 (all ten decisions, with conditions) on 2026-12-16; this is the first approved task. Project-native equivalents of toolkit PB-005, PB-006 and PB-007.

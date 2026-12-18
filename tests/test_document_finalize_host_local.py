@@ -25,6 +25,15 @@ SYNTHETIC_LOAD_ID = 990001
 PDF_BYTES = b"%PDF-1.4 SYNTHETIC-CALITRANS-QA:: doc-finalize-01\n%%EOF\n"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_document_storage(tmp_path, monkeypatch):
+    """Keep every document-storage write (staging, owner identity) out of
+    the repository's own storage/ folder."""
+    import services.document_storage_service as storage_service
+
+    monkeypatch.setattr(storage_service, "DOCUMENT_STORAGE_DIR", str(tmp_path / "isolated-storage"))
+
+
 class _FakeUploadedFile:
     def __init__(self, name: str, data: bytes):
         self.name = name
@@ -50,11 +59,27 @@ def test_scheduled_processing_skips_host_local_events_by_default():
         outbox_processor.process_pending()
     process_one.assert_called_once_with(exclude_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES)
 
+    owner = "a" * 32
     with mock.patch.object(outbox_processor, "transaction"), mock.patch(
         "repositories.outbox_repo.reclaim_stuck_processing"
-    ), mock.patch.object(outbox_processor, "process_one", return_value=None) as process_one:
+    ), mock.patch.object(outbox_processor, "_this_storage_owner", return_value=owner), mock.patch.object(
+        outbox_processor, "process_one", return_value=None
+    ) as process_one:
         outbox_processor.process_pending(include_host_local=True)
-    process_one.assert_called_once_with(exclude_event_types=())
+    # Non-host-local first, then only host-local events owned by this host.
+    assert process_one.call_args_list == [
+        mock.call(exclude_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES),
+        mock.call(only_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES, owned_by=owner),
+    ]
+
+    with mock.patch.object(outbox_processor, "transaction"), mock.patch(
+        "repositories.outbox_repo.reclaim_stuck_processing"
+    ), mock.patch.object(outbox_processor, "_this_storage_owner", return_value=None), mock.patch.object(
+        outbox_processor, "process_one", return_value=None
+    ) as process_one:
+        outbox_processor.process_pending(include_host_local=True)
+    # No valid identity: host-local events are not even attempted.
+    process_one.assert_called_once_with(exclude_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES)
 
 
 @pytest.mark.parametrize("flag, expected", [([], False), (["--include-host-local-events"], True)])
@@ -100,7 +125,9 @@ def test_finalize_failure_never_fails_the_committed_upload(caplog):
 # --- PostgreSQL -------------------------------------------------------------------
 
 @pytest.mark.skipif(not MIGRATION_TEST_DATABASE_URL, reason="set MIGRATION_TEST_DATABASE_URL to a disposable PostgreSQL database")
-class TestHostLocalFinalizeOnPostgres:
+class _PostgresHosts:
+    """Disposable database plus one temporary storage root per simulated host."""
+
     @pytest.fixture(autouse=True)
     def _database(self, monkeypatch):
         import db_client
@@ -162,6 +189,10 @@ class TestHostLocalFinalizeOnPostgres:
                 actor=DISPATCHER, load_id=SYNTHETIC_LOAD_ID, uploaded_file=_FakeUploadedFile("pod.pdf", PDF_BYTES)
             )
 
+
+
+@pytest.mark.skipif(not MIGRATION_TEST_DATABASE_URL, reason="set MIGRATION_TEST_DATABASE_URL to a disposable PostgreSQL database")
+class TestHostLocalFinalizeOnPostgres(_PostgresHosts):
     def test_upload_is_available_immediately_on_the_host_that_received_it(self, monkeypatch, tmp_path):
         import db_client
         from application.documents.commands import attach_load_document
@@ -235,3 +266,153 @@ class TestHostLocalFinalizeOnPostgres:
         assert first["outcome"] == "delivered"
         assert outbox_processor.process_event_by_key(f"document_finalize:{document_id}") is None
         assert self._event(document_id) == {"status": "delivered", "attempt_count": 0}
+
+
+# --- DOC-FINALIZE-01-P2: storage ownership and stale-claim fencing ------------------
+
+def _fail_finalize(payload):
+    return False, None, "simulated stale failure"
+
+
+@pytest.mark.skipif(not MIGRATION_TEST_DATABASE_URL, reason="set MIGRATION_TEST_DATABASE_URL to a disposable PostgreSQL database")
+class TestOwnershipAndFencingOnPostgres(_PostgresHosts):
+    """Two storage roots (host A, host B) sharing one disposable database."""
+
+    def _attempts_and_status(self, document_id: int) -> tuple:
+        event = self._event(document_id)
+        return event["status"], event["attempt_count"], self._document(document_id)["status"]
+
+    # P2-01 ---------------------------------------------------------------------
+
+    def test_host_b_cannot_consume_attempts_of_a_document_staged_on_host_a(self, monkeypatch, tmp_path):
+        self._use_host(monkeypatch, tmp_path / "host-a")
+        document_id = self._attach_without_finalizing(monkeypatch)
+
+        self._use_host(monkeypatch, tmp_path / "host-b")
+        for _ in range(outbox_processor.MAX_ATTEMPTS + 1):
+            outbox_processor.process_host_local_pending()  # recovery path
+            outbox_processor.process_pending(include_host_local=True)  # manual operator path
+            outbox_processor.process_event_by_key(f"document_finalize:{document_id}")  # by-key path
+            import db_client
+
+            db_client.execute("update outbox_events set available_at = now()", {})
+        assert self._attempts_and_status(document_id) == ("pending", 0, "pending")
+
+        self._use_host(monkeypatch, tmp_path / "host-a")
+        outbox_processor.process_host_local_pending()
+        assert self._attempts_and_status(document_id) == ("delivered", 0, "available")
+
+    def test_event_without_an_owner_is_never_claimed_by_any_host(self, monkeypatch, tmp_path):
+        import db_client
+
+        self._use_host(monkeypatch, tmp_path / "host-a")
+        document_id = self._attach_without_finalizing(monkeypatch)
+        db_client.execute(  # an event enqueued before ownership existed
+            "update outbox_events set payload = payload - 'storage_owner' where idempotency_key = :k",
+            {"k": f"document_finalize:{document_id}"},
+        )
+        for host in ("host-a", "host-b"):
+            self._use_host(monkeypatch, tmp_path / host)
+            outbox_processor.process_host_local_pending()
+            outbox_processor.process_pending(include_host_local=True)
+            assert outbox_processor.process_event_by_key(f"document_finalize:{document_id}") is None
+        assert self._attempts_and_status(document_id) == ("pending", 0, "pending")
+
+    def test_unreadable_owner_identity_fails_closed_before_any_write(self, monkeypatch, tmp_path):
+        import db_client
+        from application.documents.commands import attach_load_document
+        from application.exceptions import CommandFailedError
+
+        host = tmp_path / "host-a"
+        self._use_host(monkeypatch, host)
+        (host / ".storage_owner").write_text("not-a-valid-owner")
+        with pytest.raises(CommandFailedError):
+            attach_load_document(
+                actor=DISPATCHER, load_id=SYNTHETIC_LOAD_ID, uploaded_file=_FakeUploadedFile("pod.pdf", PDF_BYTES)
+            )
+        assert db_client.read_records("select count(*) as n from documents where load_id = :id", {"id": SYNTHETIC_LOAD_ID})[0]["n"] == 0
+        assert not (host / ".staging").exists() or not list((host / ".staging").glob("*"))
+        assert outbox_processor.process_host_local_pending() == []  # nothing claimable without an identity
+
+    def test_storage_owner_identity_is_stable_per_root_and_distinct_across_roots(self, monkeypatch, tmp_path):
+        from services.document_storage_service import storage_owner_id
+
+        self._use_host(monkeypatch, tmp_path / "host-a")
+        owner_a = storage_owner_id()
+        assert owner_a and storage_owner_id() == owner_a
+        self._use_host(monkeypatch, tmp_path / "host-b")
+        assert storage_owner_id() not in (None, owner_a)
+
+    # P2-02 ---------------------------------------------------------------------
+
+    def test_stale_failure_cannot_revert_an_available_document_or_delivered_event(self, monkeypatch, tmp_path):
+        import db_client
+        from db_client import transaction
+        from repositories import outbox_repo
+
+        self._use_host(monkeypatch, tmp_path / "host-a")
+        document_id = self._attach_without_finalizing(monkeypatch)
+        key = f"document_finalize:{document_id}"
+
+        from services.document_storage_service import storage_owner_id
+
+        with transaction() as conn:  # attempt 1 claims, then stalls
+            stale = outbox_repo.claim_pending_by_key(conn, key, owned_by=storage_owner_id())
+        db_client.execute("update outbox_events set claimed_at = now() - interval '1 hour' where idempotency_key = :k", {"k": key})
+        with transaction() as conn:
+            outbox_repo.reclaim_stuck_processing(conn, older_than=outbox_processor.RECLAIM_STALE_AFTER)
+        assert outbox_processor.process_event_by_key(key)["outcome"] == "delivered"  # attempt 2 succeeds
+
+        monkeypatch.setitem(outbox_processor._EVENT_HANDLERS, "document.file.finalize", _fail_finalize)
+        late = outbox_processor._process_claimed(stale)  # attempt 1 finally reports failure
+        assert late["outcome"] == "superseded"
+        assert self._attempts_and_status(document_id) == ("delivered", 0, "available")
+        published = db_client.read_records(
+            "select event_type from domain_events where aggregate_type = 'document' and aggregate_id = :id order by id",
+            {"id": str(document_id)},
+        )
+        assert [e["event_type"] for e in published] == ["document.available"]
+
+    def test_concurrent_finalization_delivers_exactly_once(self, monkeypatch, tmp_path):
+        import threading
+
+        host = tmp_path / "host-a"
+        self._use_host(monkeypatch, host)
+        document_id = self._attach_without_finalizing(monkeypatch)
+        key = f"document_finalize:{document_id}"
+        barrier, results = threading.Barrier(4), []
+
+        def finalize():
+            barrier.wait()
+            results.append(outbox_processor.process_event_by_key(key))
+
+        threads = [threading.Thread(target=finalize) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        outcomes = sorted(r["outcome"] for r in results if r is not None)
+        assert outcomes == ["delivered"]
+        assert self._attempts_and_status(document_id) == ("delivered", 0, "available")
+        assert (host / self._document(document_id)["file_path"]).read_bytes() == PDF_BYTES
+
+    def test_unrelated_outbox_events_still_process_and_are_fenced(self, monkeypatch, tmp_path):
+        import db_client
+        from db_client import transaction
+        from repositories import outbox_repo
+
+        db_client.execute(
+            "insert into outbox_events (event_type, aggregate_type, aggregate_id, payload, idempotency_key) "
+            "values ('test.other', 'test', '1', cast('{}' as jsonb), 'p2:other')",
+            {},
+        )
+        with transaction() as conn:
+            stale = outbox_repo.claim_next_pending(conn)
+        db_client.execute("update outbox_events set claimed_at = now() - interval '1 hour' where idempotency_key = 'p2:other'", {})
+        monkeypatch.setitem(outbox_processor._EVENT_HANDLERS, "test.other", lambda payload: (True, "ok", ""))
+        assert [r["outcome"] for r in outbox_processor.process_pending()] == ["delivered"]
+
+        monkeypatch.setitem(outbox_processor._EVENT_HANDLERS, "test.other", lambda payload: (False, None, "late"))
+        assert outbox_processor._process_claimed(stale)["outcome"] == "superseded"
+        row = db_client.read_records("select status, last_error from outbox_events where idempotency_key = 'p2:other'")[0]
+        assert (row["status"], row["last_error"]) == ("delivered", None)
