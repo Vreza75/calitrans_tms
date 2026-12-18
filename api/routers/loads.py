@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+
+from fastapi.responses import Response
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 
 from api.auth import (
@@ -34,6 +37,7 @@ from api.schemas.loads import (
 )
 from application.dispatch.commands import log_dispatch_communication
 from application.documents.commands import attach_load_document
+from application.documents.queries import get_load_document_content
 from application.exceptions import ValidationError
 from application.loads.commands import (
     cancel_load,
@@ -178,6 +182,28 @@ def get_load_communications_endpoint(
 )
 def get_load_documents_endpoint(load_id: int, limit: int = Query(50, ge=1, le=200)) -> list[LoadDocumentMetaOut]:
     return [LoadDocumentMetaOut.from_domain(doc) for doc in get_load_documents(load_id, limit=limit)]
+
+
+@router.get("/{load_id}/documents/{document_id}/content", dependencies=[Depends(require_role(*READ_LOADS))])
+def get_load_document_content_endpoint(
+    load_id: int, document_id: int, actor: AuthenticatedActor = Depends(require_auth)
+) -> Response:
+    """ATTACH-DURABILITY-01: the stored bytes of one available document of
+    this load, after load authorization and ownership checks
+    (application/documents/queries.py). The storage reference is never
+    returned. PDFs and images display inline; anything else downloads."""
+    content = get_load_document_content(actor=actor, load_id=load_id, document_id=document_id)
+    disposition = "inline" if content.content_type != "application/octet-stream" else "attachment"
+    safe_name = re.sub(r'[^A-Za-z0-9._ -]+', "_", content.filename)[:150] or "document"
+    return Response(
+        content=content.data,
+        media_type=content.content_type,
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.post(

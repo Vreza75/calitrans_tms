@@ -297,7 +297,54 @@ though the underlying event delivery is still at-least-once (the
 handler may run more than once, but only the first run ever actually
 moves a file).
 
+## Durable storage backends (ATTACH-DURABILITY-01)
+
+`services/object_storage.py` is a reusable byte store, independent of
+documents, email and business rules, with two backends that never
+overwrite: local disk (`LocalObjectStore`, hard-link into place) and a
+private Supabase Storage bucket (`SupabaseObjectStore`, REST via
+`requests`, `x-upsert: false`, `(5s connect, 30s read)` timeouts, at most
+3 attempts with 0.5s/1s backoff on connection errors, timeouts, 429 and
+5xx).
+
+- **Default is local.** `DOCUMENT_STORAGE_BACKEND=supabase` (with
+  `DOCUMENT_STORAGE_BUCKET`, `SUPABASE_URL`, `SUPABASE_STORAGE_SECRET_KEY`)
+  sends new uploads to the bucket. Missing or invalid settings refuse the
+  upload before any write.
+- **References name their backend.** `documents.file_path` holds either a
+  local key (unchanged format; legacy root-prefixed paths still accepted)
+  or `supabase:<bucket>/documents/<generated ascii key>`. Reads resolve
+  the reference itself, never the current default, so existing local
+  documents stay readable. References outside the storage root (hidden
+  files, subfolders, `..`) or outside the configured bucket and
+  `documents/` prefix are refused.
+- **The secret key is full-access.** A Supabase secret key acts as the
+  service_role for the whole project; it does not confine access to one
+  bucket. The code enforces the bucket and prefix itself; the key stays
+  server-side and never appears in logs, errors or responses.
+- **Finalize** (still host-local, owner-scoped and claim-fenced, as in
+  DOC-FINALIZE-01): an existing object counts as success only if its
+  checksum matches; otherwise the checksum-verified staged bytes are
+  stored with `put_if_absent`, and an "already exists" answer (an
+  overlapping attempt, or this attempt's lost response) is resolved by
+  verifying the stored bytes. Staging is deleted only after the object is
+  confirmed. If staging is already gone - for example the app stopped
+  after the upload but before the database recorded the result - the
+  stored object decides, so recovery works without staging.
+
 ## Download/read path
+
+`GET /api/v1/loads/{load_id}/documents/{document_id}/content`
+(`application/documents/queries.py::get_load_document_content`) is the
+only route returning document bytes. It requires `LOAD_VIEW`, the
+document to belong to that load (otherwise 404, so other loads' documents
+are not revealed) and to be `available` (otherwise 409), then reads from
+the backend its reference names and verifies the recorded checksum (rows
+from before Phase 6B have none). The reference is never returned. PDFs
+and images display inline with `nosniff` and `no-store`. Streamlit and
+web buttons are the next task (DOC-ACCESS-01).
+
+## Download/read path (before ATTACH-DURABILITY-01)
 
 No dedicated byte-serving download route exists for `documents` table
 rows in this codebase (a separate, unrelated attachment subsystem -

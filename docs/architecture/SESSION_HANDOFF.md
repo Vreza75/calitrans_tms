@@ -1,5 +1,14 @@
 # Session Handoff
 
+## ATTACH-DURABILITY-01 durable document storage (2026-12-18)
+
+Branch `feat/attach-durability-01` from master `da10899`. Owner-approved design (local and private Supabase backends, `supabase:` references in `documents.file_path`, authorized content API). Project-native equivalents of toolkit PB-001, PB-002 and PB-007. Details: [DOCUMENT_LIFECYCLE.md](DOCUMENT_LIFECYCLE.md).
+
+- **Adds:** `services/object_storage.py` (reusable, never-overwrite local and Supabase backends with timeouts and bounded retries; reference validation), recovering `finalize`, `application/documents/queries.py` and `GET /api/v1/loads/{load_id}/documents/{document_id}/content`.
+- **Default unchanged:** local storage. No schema change, no dependency, no live bucket, no migration of existing documents; D1 email attachments untouched.
+- **PR #36 P3s:** P3-1 (overwrite window) and P3-2 (misleading message) closed; P3-3 tests kept, race injection moved to the new window.
+- **Next:** independent review; owner creates the private bucket and a server-side secret key before switching `DOCUMENT_STORAGE_BACKEND=supabase`; then DOC-ACCESS-01 (Streamlit and web buttons).
+
 ## DOC-FINALIZE-01 document finalize on the staging host (2026-12-18)
 
 Branch `feat/doc-finalize-01` from master `8a08778` (PR #36, draft). Project-native equivalents of toolkit PB-001, PB-002 and PB-007. Details: [DOCUMENT_LIFECYCLE.md](DOCUMENT_LIFECYCLE.md).

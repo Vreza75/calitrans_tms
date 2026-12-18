@@ -4,7 +4,12 @@ from __future__ import annotations
 
 """Phase 6B: staged, atomic file storage for document attachments.
 
-Storage assumption (see docs/architecture/DOCUMENT_LIFECYCLE.md's
+ATTACH-DURABILITY-01: uploads are still staged on this host's disk; the
+final copy goes to the backend named by its reference
+(services/object_storage.py) - local disk by default, or a private
+Supabase Storage bucket when DOCUMENT_STORAGE_BACKEND=supabase.
+
+Original storage assumption (see docs/architecture/DOCUMENT_LIFECYCLE.md's
 "Storage architecture" section for the full analysis - NOT assumed
 durable, explicitly flagged): local disk, one directory
 (config.DOCUMENT_STORAGE_DIR), a single filesystem. Path.rename is only
@@ -30,6 +35,7 @@ import uuid
 from pathlib import Path
 
 from config import DOCUMENT_STORAGE_DIR
+from services import object_storage
 
 _STAGING_SUBDIR = ".staging"
 
@@ -122,67 +128,113 @@ def stage_upload(uploaded_file, *, load_id: int) -> tuple[str, str, str, str]:
     staging_path = _staging_dir() / staging_name
     staging_path.write_bytes(data)
 
-    final_storage_key = f"load_{load_id}_{token}_{original_filename}"
+    # ATTACH-DURABILITY-01: the stored reference names its backend
+    # (services/object_storage.py); local keeps the existing key format.
+    final_storage_key = object_storage.new_reference(
+        local_key=f"load_{load_id}_{token}_{original_filename}",
+        safe_stem=f"load_{int(load_id)}_{token}",
+        original_filename=original_filename,
+    )
 
     return str(Path(_STAGING_SUBDIR) / staging_name), final_storage_key, original_filename, checksum
 
 
-def _sha256_of_file(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+def ensure_storage_available() -> None:
+    """Fail closed before any write: raises object_storage.StorageError if
+    the configured default backend cannot be used."""
+    if object_storage.configured_backend() == object_storage.SUPABASE:
+        object_storage.supabase_store()
+
+
+def content_type_for(filename: str) -> str:
+    return _CONTENT_TYPES.get(Path(filename or "").suffix.lower(), "application/octet-stream")
+
+
+_CONTENT_TYPES = {
+    ".pdf": "application/pdf",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+}
 
 
 def finalize(*, staging_relative_path: str, final_storage_key: str, expected_checksum: str) -> tuple[bool, str]:
-    """Atomically move a staged file to its final path - the
+    """Store a staged upload at its final reference - the
     'document.file.finalize' outbox event handler
-    (services/outbox_processor.py) calls this.
+    (services/outbox_processor.py) calls this. Returns (success, error);
+    error is "" on success.
 
-    Idempotent: if the final file already exists with a matching
-    checksum, this is treated as already-succeeded rather than an error
-    - a retry after a crash between the rename and the outbox result
-    commit must not fail (the file really is there, correctly) or try to
-    re-move a staged file that no longer exists (it was already moved).
-    A final file existing with a DIFFERENT checksum is refused, not
-    overwritten - that would silently corrupt an unrelated document that
-    happens to occupy the same computed key (astronomically unlikely
-    given the uuid4 token, but refusing beats overwriting either way).
-
-    Overlapping attempts (DOC-FINALIZE-01): two attempts can both find no
-    destination before one of them renames the staged file; the other's
-    rename then fails with FileNotFoundError. That attempt re-checks the
-    destination with the same rule - success only if it holds exactly the
-    expected bytes - rather than reporting a failure for a document that
-    was in fact finalized. (The staged file is not checked separately
-    before the rename: a separate check would open the same window.)
-
-    Returns (success, error) - error is "" on success."""
+    Idempotent and never overwrites (ATTACH-DURABILITY-01):
+    - An object already at the reference counts as success only if its
+      checksum matches; a different object is refused and left untouched.
+    - Otherwise the staged bytes, checked against expected_checksum, are
+      stored with put_if_absent - which never overwrites, locally (hard
+      link) or in Supabase (x-upsert false). If it reports the object
+      already exists (an overlapping attempt, or an earlier attempt of
+      this one whose response was lost), the stored bytes are verified.
+    - The staged file is deleted only after the object is confirmed.
+    - If the staged file is gone - an overlapping attempt, or an earlier
+      attempt that stored the object and was interrupted before its
+      result was recorded - the stored object decides: matching bytes
+      are success, nothing stored is a controlled failure.
+    Storage errors (network, timeouts after bounded retries,
+    configuration) are returned as failures, so the outbox retries."""
     root = _storage_root()
     staging_path = root / staging_relative_path
-    final_path = root / final_storage_key
-
-    if final_path.exists():
-        return _verify_final(final_path, expected_checksum)
-
+    if staging_path.parent.resolve() != _staging_dir().resolve():
+        return False, "Staging reference is outside the staging folder - refusing it."
     try:
-        staging_path.rename(final_path)
-    except FileNotFoundError:
-        # No staged file - never staged, or an overlapping attempt moved
-        # it after the check above: judge by what is at the destination now.
-        if final_path.exists():
-            return _verify_final(final_path, expected_checksum)
-        return False, f"Staged file not found: {staging_relative_path}"
-    return True, ""
+        store, key = object_storage.resolve_reference(final_storage_key, local_root=root)
+        existing = store.get(key)
+        if existing is not None:
+            return _verify_stored(existing, expected_checksum)
+        try:
+            data = staging_path.read_bytes()
+        except FileNotFoundError:
+            existing = store.get(key)
+            if existing is not None:
+                return _verify_stored(existing, expected_checksum)
+            return False, f"Staged file not found: {staging_relative_path}"
+        if hashlib.sha256(data).hexdigest() != expected_checksum:
+            return False, "The staged file does not match its recorded checksum - refusing to store it."
+        if store.put_if_absent(key, data, content_type=content_type_for(key)) == "exists":
+            stored = store.get(key)
+            if stored is None:
+                return False, "Storage reported an existing object that could not be read back."
+            outcome = _verify_stored(stored, expected_checksum)
+            if not outcome[0]:
+                return outcome
+        staging_path.unlink(missing_ok=True)
+        return True, ""
+    except object_storage.StorageError as exc:
+        return False, str(exc)
 
 
-def _verify_final(final_path: Path, expected_checksum: str) -> tuple[bool, str]:
-    """Success only if the file at the final path has the expected
-    checksum; a different file is refused and left untouched."""
-    if _sha256_of_file(final_path) == expected_checksum:
+def _verify_stored(data: bytes, expected_checksum: str) -> tuple[bool, str]:
+    """Success only if the stored bytes have the expected checksum; a
+    different object is refused and left untouched."""
+    if hashlib.sha256(data).hexdigest() == expected_checksum:
         return True, ""
     return False, "A file already exists at the final path with a different checksum - refusing to overwrite."
+
+
+class DocumentIntegrityError(object_storage.StorageError):
+    """Stored bytes do not match the document's recorded checksum."""
+
+
+def read_document_bytes(reference: str, *, expected_checksum: str | None) -> bytes | None:
+    """The stored bytes for a document reference, from the backend the
+    reference names (not the current default). None if nothing is stored
+    there. Verified against expected_checksum when the row has one (rows
+    from before Phase 6B have none). Raises object_storage.StorageError
+    (InvalidReference, StorageNotConfigured, DocumentIntegrityError, or
+    unavailable)."""
+    store, key = object_storage.resolve_reference(reference, local_root=_storage_root())
+    data = store.get(key)
+    if data is not None and expected_checksum and hashlib.sha256(data).hexdigest() != expected_checksum:
+        raise DocumentIntegrityError("The stored document does not match its recorded checksum.")
+    return data
 
 
 def reclaim_orphaned_staging_files(*, older_than_hours: int = 24) -> int:

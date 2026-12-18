@@ -62,6 +62,14 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
     storage_owner = storage_owner_id()
     if storage_owner is None:
         raise CommandFailedError("Document storage is not available on this server; the upload was not saved.")
+    # ATTACH-DURABILITY-01: the configured backend must be usable too.
+    from services.document_storage_service import ensure_storage_available
+    from services.object_storage import StorageError
+
+    try:
+        ensure_storage_available()
+    except StorageError:
+        raise CommandFailedError("Document storage is not configured on this server; the upload was not saved.") from None
 
     staging_path, final_storage_key, original_filename, checksum = stage_upload(uploaded_file, load_id=load_id)
 
