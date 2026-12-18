@@ -350,8 +350,11 @@ private Supabase Storage bucket (`SupabaseObjectStore`, REST via
   refused untouched, and an unverifiable result stays a retryable
   failure. Staging is kept until success is confirmed, and a staged copy
   made redundant by a verified object is removed.
-- **Deadline:** one wall-clock budget (`object_storage.deadline`) covers
-  every attempt's connect/read timeouts and the backoff between them:
+- **Deadline:** one wall-clock budget (`object_storage.deadline`) caps
+  each attempt's connect/read timeouts and the backoff between attempts,
+  and no attempt starts once it is spent. It is not a hard bound inside a
+  single transfer: requests' read timeout applies per socket read, so a
+  response or upload that keeps trickling can overrun it. Budgets:
   60 s per finalize by default, 20 s for the work inside an upload
   request (`SYNC_FINALIZE_BUDGET_SECONDS`). Older events are claimed for
   recovery only while 10 s remain, so recovery never starts an attempt it

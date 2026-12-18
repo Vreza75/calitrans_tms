@@ -72,10 +72,12 @@ class StorageDeadlineExceeded(StorageError):
 
 # --- wall-clock budget ------------------------------------------------------------
 #
-# Every network attempt, its timeouts and the backoff between attempts are
-# taken from one shared deadline, so connect/read timeouts, retries and
-# backoff together can never exceed it. _clock is module-level so tests can
-# drive it deterministically.
+# Every network attempt's timeouts and the backoff between attempts are
+# taken from one shared deadline, and no attempt or backoff starts once it
+# is (nearly) spent. requests' read timeout applies to each socket read, so
+# a single transfer that keeps making progress (a trickling response or a
+# slow upload) can still run past the deadline; retries and backoff cannot.
+# _clock is module-level so tests can drive it deterministically.
 
 _clock: Callable[[], float] = time.monotonic
 FINALIZE_BUDGET_SECONDS = 60.0  # one finalize when no caller set a tighter budget
@@ -262,7 +264,7 @@ class SupabaseObjectStore:
                 left = budget.remaining()
                 if left < _MIN_ATTEMPT_SECONDS:
                     raise StorageDeadlineExceeded(f"Document storage time budget ran out ({last}).")
-                # connect + read together can never exceed what is left
+                # per-wait limits fit in what is left (a trickling transfer can still overrun)
                 timeout = (min(self.timeout[0], left * 0.2), min(self.timeout[1], left * 0.8))
             try:
                 response = http.request(method, url, timeout=timeout, allow_redirects=False, **kwargs)
