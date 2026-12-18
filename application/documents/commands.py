@@ -22,6 +22,17 @@ finalizes the file (atomic rename) and flips status to 'available' only
 once that succeeds - the DB never claims a document is available before
 its file is actually there.
 
+DOC-FINALIZE-01 (EI-EVID-01 D4): the staged file exists only on the host
+that ran this command, so this same host finalizes it, right after the
+commit (services/outbox_processor.py::process_event_by_key, same handler
+and status projection as before). The scheduled outbox runner skips
+document finalize events (HOST_LOCAL_EVENT_TYPES); a finalize that could
+not complete here is retried by the next upload on this host
+(process_host_local_pending) or by an operator on this host. The event
+carries this storage root's owner id, and only that owner may claim it
+(DOC-FINALIZE-01-P2); without a valid owner id the upload is refused
+before anything is written.
+
 DispatchDatabaseClient.attach_file_to_row() (db_client.py) is
 deliberately NOT touched or reused here - it remains exactly as it was,
 still used only by the confirmed-dead pages_app/documents.py::
@@ -43,7 +54,14 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
     from db_client import transaction
     from repositories.document_repo import insert_pending_document
     from repositories.outbox_repo import enqueue_outbox_event
-    from services.document_storage_service import stage_upload
+    from application.exceptions import CommandFailedError
+    from services.document_storage_service import stage_upload, storage_owner_id
+
+    # Fail closed before any write: an event with no valid owner could
+    # never be finalized by anyone (DOC-FINALIZE-01-P2).
+    storage_owner = storage_owner_id()
+    if storage_owner is None:
+        raise CommandFailedError("Document storage is not available on this server; the upload was not saved.")
 
     staging_path, final_storage_key, original_filename, checksum = stage_upload(uploaded_file, load_id=load_id)
 
@@ -74,9 +92,29 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
                 "staging_path": staging_path,
                 "final_storage_key": final_storage_key,
                 "checksum": checksum,
+                "storage_owner": storage_owner,
             },
             idempotency_key=f"document_finalize:{document_id}",
             actor=actor.actor,
         )
 
+    _finalize_on_this_host(document_id)
     return document_id
+
+
+def _finalize_on_this_host(document_id: int) -> None:
+    """Finalize the just-committed upload here, where its staged file is,
+    then recover a few earlier host-local events. Never raises: the
+    upload is already committed, and a document left 'pending' is
+    recoverable (see the module docstring)."""
+    import logging
+
+    from services.outbox_processor import process_event_by_key, process_host_local_pending
+
+    try:
+        process_event_by_key(f"document_finalize:{document_id}")
+        process_host_local_pending()
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        logging.getLogger(__name__).warning(
+            "document finalize deferred for document_id=%s (%s)", document_id, type(exc).__name__
+        )

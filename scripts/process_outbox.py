@@ -56,7 +56,7 @@ def _cmd_process(args: argparse.Namespace) -> int:
             )
         print(f"Reclaimed {reclaimed} stuck event(s).")
 
-    results = process_pending(max_events=args.max_events)
+    results = process_pending(max_events=args.max_events, include_host_local=args.include_host_local_events)
     if not results:
         print("Nothing to process.")
         return 0
@@ -155,6 +155,12 @@ def main() -> int:
         default=None,
         help="Force a reclaim of events stuck 'processing' longer than this many minutes, before processing "
         "(process_pending already does this automatically with a built-in default - use this to override it).",
+    )
+    process_parser.add_argument(
+        "--include-host-local-events",
+        action="store_true",
+        help="Also process host-local events (document finalize). Only correct on the host that stores the "
+        "uploaded documents; the scheduled runner must not use it.",
     )
     process_parser.set_defaults(func=_cmd_process)
 

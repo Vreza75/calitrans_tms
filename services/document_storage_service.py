@@ -23,6 +23,8 @@ for SMS).
 """
 
 import hashlib
+import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -36,6 +38,42 @@ def _storage_root() -> Path:
     root = Path(DOCUMENT_STORAGE_DIR)
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+_OWNER_FILE = ".storage_owner"
+_OWNER_PATTERN = re.compile(r"[0-9a-f]{32}")
+
+
+def storage_owner_id() -> str | None:
+    """This storage root's stable identity (DOC-FINALIZE-01-P2): a random
+    id written once into the root itself, so every process using the same
+    root shares it, and a different root - another host, or this host's
+    disk after it was wiped - gets a different one. Staged files exist
+    only in their own root, so only its owner may finalize them.
+
+    Created by hard-linking a fully written temporary file into place, so
+    the file never exists half-written and concurrent first calls agree on
+    one id. Returns None - fail closed, nothing host-local is processed or
+    enqueued - if the file cannot be created or read, or does not hold
+    exactly one id."""
+    root = _storage_root()
+    path = root / _OWNER_FILE
+    if not path.exists():
+        candidate = root / f"{_OWNER_FILE}.{uuid.uuid4().hex}.tmp"
+        try:
+            candidate.write_text(uuid.uuid4().hex)
+            os.link(candidate, path)
+        except FileExistsError:
+            pass  # another process created it first; use theirs
+        except OSError:
+            return None
+        finally:
+            candidate.unlink(missing_ok=True)
+    try:
+        value = path.read_text().strip()
+    except OSError:
+        return None
+    return value if _OWNER_PATTERN.fullmatch(value) else None
 
 
 def _staging_dir() -> Path:
@@ -112,21 +150,39 @@ def finalize(*, staging_relative_path: str, final_storage_key: str, expected_che
     happens to occupy the same computed key (astronomically unlikely
     given the uuid4 token, but refusing beats overwriting either way).
 
+    Overlapping attempts (DOC-FINALIZE-01): two attempts can both find no
+    destination before one of them renames the staged file; the other's
+    rename then fails with FileNotFoundError. That attempt re-checks the
+    destination with the same rule - success only if it holds exactly the
+    expected bytes - rather than reporting a failure for a document that
+    was in fact finalized. (The staged file is not checked separately
+    before the rename: a separate check would open the same window.)
+
     Returns (success, error) - error is "" on success."""
     root = _storage_root()
     staging_path = root / staging_relative_path
     final_path = root / final_storage_key
 
     if final_path.exists():
-        if _sha256_of_file(final_path) == expected_checksum:
-            return True, ""
-        return False, "A file already exists at the final path with a different checksum - refusing to overwrite."
+        return _verify_final(final_path, expected_checksum)
 
-    if not staging_path.exists():
+    try:
+        staging_path.rename(final_path)
+    except FileNotFoundError:
+        # No staged file - never staged, or an overlapping attempt moved
+        # it after the check above: judge by what is at the destination now.
+        if final_path.exists():
+            return _verify_final(final_path, expected_checksum)
         return False, f"Staged file not found: {staging_relative_path}"
-
-    staging_path.rename(final_path)
     return True, ""
+
+
+def _verify_final(final_path: Path, expected_checksum: str) -> tuple[bool, str]:
+    """Success only if the file at the final path has the expected
+    checksum; a different file is refused and left untouched."""
+    if _sha256_of_file(final_path) == expected_checksum:
+        return True, ""
+    return False, "A file already exists at the final path with a different checksum - refusing to overwrite."
 
 
 def reclaim_orphaned_staging_files(*, older_than_hours: int = 24) -> int:

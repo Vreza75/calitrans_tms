@@ -18,7 +18,7 @@ from application.dispatch.commands import (
     update_dispatch_assignment,
 )
 from application.documents.commands import attach_load_document
-from application.exceptions import AuthorizationError, ConflictError, NotFoundError
+from application.exceptions import AuthorizationError, CommandFailedError, ConflictError, NotFoundError
 from application.loads.commands import transition_load
 from services.dispatch_data_service import (
     _read_dispatch_messages,
@@ -731,7 +731,7 @@ def render_dispatch_workspace(
         if st.button("Attach Document", key=f"attach_doc_{load_id}", disabled=not can_attach) and uploaded is not None:
             try:
                 attach_load_document(actor=principal, load_id=load_id, uploaded_file=uploaded, source="dispatch_workspace")
-            except AuthorizationError as exc:
+            except (AuthorizationError, CommandFailedError) as exc:
                 st.error(str(exc))
             else:
                 st.success("Document received - finalizing storage.")

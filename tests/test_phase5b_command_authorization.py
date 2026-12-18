@@ -13,6 +13,16 @@ import pytest
 from application.auth.models import AuthenticatedActor, Role
 from application.exceptions import AuthorizationError, ValidationError
 
+
+@pytest.fixture(autouse=True)
+def _isolated_document_storage(tmp_path, monkeypatch):
+    """Keep every document-storage write (staging, owner identity) out of
+    the repository's own storage/ folder."""
+    import services.document_storage_service as storage_service
+
+    monkeypatch.setattr(storage_service, "DOCUMENT_STORAGE_DIR", str(tmp_path / "isolated-storage"))
+
+
 DISPATCHER = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
 MANAGER = AuthenticatedActor(actor="manager@calitranscorp.com", role=Role.MANAGER)
 ADMIN = AuthenticatedActor(actor="admin@calitranscorp.com", role=Role.ADMIN)

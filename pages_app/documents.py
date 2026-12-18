@@ -6,7 +6,7 @@ import streamlit as st
 from application.auth.models import AuthenticatedActor
 from application.auth.permissions import Permission, has_permission
 from application.documents.commands import attach_load_document
-from application.exceptions import AuthorizationError
+from application.exceptions import AuthorizationError, CommandFailedError
 from db_client import DispatchDatabaseClient, read_df
 from services.order_parser import extract_text_from_pdf, parse_order_text
 from services.tms_data_service import refresh_data as _refresh_tms_data
@@ -76,7 +76,7 @@ def render_documents(df: pd.DataFrame, principal: AuthenticatedActor) -> None:
         if st.button("Attach Document", disabled=not can_attach) and uploaded is not None:
             try:
                 attach_load_document(actor=principal, load_id=row_id, uploaded_file=uploaded, source=doc_type)
-            except AuthorizationError as exc:
+            except (AuthorizationError, CommandFailedError) as exc:
                 st.error(str(exc))
             else:
                 st.success("Document received - finalizing storage.")

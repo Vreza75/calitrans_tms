@@ -23,6 +23,16 @@ import db_client
 from application.auth.models import AuthenticatedActor, Role
 from application.exceptions import AuthorizationError
 
+
+@pytest.fixture(autouse=True)
+def _isolated_document_storage(tmp_path, monkeypatch):
+    """Keep every document-storage write (staging, owner identity) out of
+    the repository's own storage/ folder."""
+    import services.document_storage_service as storage_service
+
+    monkeypatch.setattr(storage_service, "DOCUMENT_STORAGE_DIR", str(tmp_path / "isolated-storage"))
+
+
 DISPATCHER = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
 ACCOUNTING = AuthenticatedActor(actor="accountant@calitranscorp.com", role=Role.ACCOUNTING)
 
