@@ -647,3 +647,24 @@ input {
   font-size: 0.8rem;
   color: color-mix(in srgb, var(--foreground) 55%, transparent);
 }
+
+/* DOC-ACCESS-01: preview/download controls - wrap on narrow screens and
+   keep touch targets at least 44px tall. */
+.load-workspace__document-name {
+  overflow-wrap: anywhere;
+}
+
+.load-workspace__document-note {
+  font-size: 0.8rem;
+}
+
+.load-workspace__document-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.load-workspace__document-actions button {
+  min-height: 44px;
+  min-width: 96px;
+}

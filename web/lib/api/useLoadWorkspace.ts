@@ -17,11 +17,18 @@ import type {
   UpdateLoadFieldsRequest,
 } from "@/lib/api/types";
 
+export const DOCUMENT_PENDING_REFRESH_MS = 4000;
+
 export function useLoadDocuments(loadId: number | null) {
   return useQuery({
     queryKey: loadKeys.documents(loadId ?? ""),
     queryFn: ({ signal }) => apiClient.get<LoadDocumentMeta[]>(`/api/v1/loads/${loadId}/documents`, signal),
     enabled: loadId !== null,
+    // DOC-ACCESS-01: while an upload is still being finalized, re-check
+    // every few seconds so Preview/Download appear without a page reload.
+    // Stops as soon as nothing is pending.
+    refetchInterval: (query) =>
+      query.state.data?.some((doc) => doc.status === "pending") ? DOCUMENT_PENDING_REFRESH_MS : false,
   });
 }
 
