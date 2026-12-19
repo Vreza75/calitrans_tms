@@ -69,7 +69,7 @@ def test_scheduled_processing_skips_host_local_events_by_default():
     # Non-host-local first, then only host-local events owned by this host.
     assert process_one.call_args_list == [
         mock.call(exclude_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES),
-        mock.call(only_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES, owned_by=owner),
+        mock.call(only_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES, owned_by=owner, local_references_only=False),
     ]
 
     with mock.patch.object(outbox_processor, "transaction"), mock.patch(

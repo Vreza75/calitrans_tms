@@ -112,10 +112,13 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
 
 # ATTACH-DURABILITY-01: wall-clock budget for the finalize work done inside
 # the upload request (the user is waiting). Storage timeouts, retries and
-# backoff all come out of it (services/object_storage.deadline). An older
-# event is only claimed for recovery while at least RECOVERY_MIN_SECONDS
-# remain, so recovery never starts an attempt it cannot finish - and an
-# unclaimed event keeps its attempts for a later upload or an operator.
+# backoff come out of it (services/object_storage.deadline). After the new
+# upload, older events are recovered only if their file goes to local
+# storage, and only while at least RECOVERY_MIN_SECONDS remain. Older
+# remote (supabase:) events are never retried from inside an upload: on
+# slow but working storage a shortened attempt could time out and spend
+# one of their attempts on every upload. They keep their attempts for
+# explicit owner-scoped recovery, which has the full budget.
 SYNC_FINALIZE_BUDGET_SECONDS = 20.0
 RECOVERY_MIN_SECONDS = 10.0
 RECOVERY_MAX_EVENTS = 5
@@ -123,8 +126,8 @@ RECOVERY_MAX_EVENTS = 5
 
 def _finalize_on_this_host(document_id: int) -> None:
     """Finalize the just-committed upload here, where its staged file is,
-    then recover up to RECOVERY_MAX_EVENTS earlier host-local events while
-    the budget allows. Never raises: the upload is already committed, and a
+    then recover up to RECOVERY_MAX_EVENTS earlier local-storage events
+    while the budget allows. Never raises: the upload is already committed, and a
     document left 'pending' is recoverable (see the module docstring). A
     finalize cut short by the budget is an ordinary retryable failure."""
     import logging
@@ -138,7 +141,7 @@ def _finalize_on_this_host(document_id: int) -> None:
             for _ in range(RECOVERY_MAX_EVENTS):
                 if budget.remaining() < RECOVERY_MIN_SECONDS:
                     break
-                if not process_host_local_pending(max_events=1):
+                if not process_host_local_pending(max_events=1, local_storage_only=True):
                     break
     except Exception as exc:  # noqa: BLE001 - see docstring
         logging.getLogger(__name__).warning(

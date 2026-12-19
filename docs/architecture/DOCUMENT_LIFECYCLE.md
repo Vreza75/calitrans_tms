@@ -356,11 +356,20 @@ private Supabase Storage bucket (`SupabaseObjectStore`, REST via
   single transfer: requests' read timeout applies per socket read, so a
   response or upload that keeps trickling can overrun it. Budgets:
   60 s per finalize by default, 20 s for the work inside an upload
-  request (`SYNC_FINALIZE_BUDGET_SECONDS`). Older events are claimed for
-  recovery only while 10 s remain, so recovery never starts an attempt it
-  cannot finish. Running out of budget is an ordinary retryable failure;
-  claim fencing, storage ownership and outbox retry semantics are
-  unchanged.
+  request (`SYNC_FINALIZE_BUDGET_SECONDS`). It is a soft deadline: it stops
+  new attempts and backoff, and shortens each wait to what is left, but it
+  cannot interrupt one transfer that keeps making progress. Running out of
+  budget is an ordinary retryable failure; claim fencing, storage
+  ownership and outbox retry semantics are unchanged.
+- **Upload-triggered recovery is local-only:** after finalizing the new
+  upload, an upload request recovers older events only if their file goes
+  to local storage (and only while 10 s remain). Older `supabase:` events
+  are never retried from inside an upload request: with a shortened budget
+  on slow but working storage, each upload could otherwise spend one of
+  their attempts until they were terminally `failed`. They keep their
+  attempts for explicit owner-scoped recovery with the full budget
+  (`process_host_local_pending()` on the document host, or
+  `scripts/process_outbox.py process --include-host-local-events`).
 
 ## Download/read path
 

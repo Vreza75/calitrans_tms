@@ -451,3 +451,80 @@ def test_deadline_exhaustion_is_a_retryable_failure_that_keeps_staging(slow_supa
         success, error = finalize(**staged)
     assert success is False and "budget" in error
     assert _staged_file(settings, staged).exists()
+
+
+# --- recovery closure: upload-triggered recovery must not spend older attempts ------
+
+class _SlowForSomeKeys(FakeSupabaseStorage):
+    """Storage that works, on a controlled clock: requests for keys in
+    `slow_keys` take `delay` seconds, everything else is instant. A request
+    whose read timeout is shorter than its delay times out (and stores
+    nothing)."""
+
+    def __init__(self, delay: float):
+        super().__init__()
+        self.now, self.delay, self.slow_keys = 1000.0, delay, set()
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def request(self, method, url, timeout=None, headers=None, data=None, allow_redirects=True):
+        if any(url.endswith(key) for key in self.slow_keys):
+            if timeout[1] < self.delay:
+                self.now += timeout[1]
+                raise requests.Timeout("simulated slow storage")
+            self.now += self.delay
+        return super().request(method, url, timeout=timeout, headers=headers, data=data, allow_redirects=allow_redirects)
+
+
+@pytest.mark.skipif(not os.environ.get("MIGRATION_TEST_DATABASE_URL"), reason="set MIGRATION_TEST_DATABASE_URL to a disposable PostgreSQL database")
+class TestUploadRecoveryOnPostgres(TestRemediationOnPostgres):
+    test_ambiguous_upload_at_the_retry_limit_does_not_fail_an_intact_document = None
+    test_synchronous_upload_is_bounded_and_skips_recovery_without_budget = None
+
+    @pytest.fixture
+    def slow_older_storage(self, settings, monkeypatch):
+        network = _SlowForSomeKeys(delay=9.0)
+        settings.update(
+            DOCUMENT_STORAGE_BACKEND="supabase", DOCUMENT_STORAGE_BUCKET=BUCKET,
+            SUPABASE_URL="https://example.invalid", SUPABASE_STORAGE_SECRET_KEY=SECRET,
+        )
+        monkeypatch.setattr(
+            object_storage,
+            "supabase_store",
+            lambda: SupabaseObjectStore(
+                base_url="https://example.invalid", bucket=BUCKET, secret_key=SECRET, session=network, sleep=network.sleep
+            ),
+        )
+        monkeypatch.setattr(object_storage, "_clock", network.clock)
+        return network
+
+    def test_repeated_uploads_cannot_exhaust_an_older_documents_attempts(self, slow_older_storage, settings):
+        import db_client
+        from services import outbox_processor
+
+        older = self._attach(finalize_now=False)
+        reference = self._row(older)["file_path"]
+        slow_older_storage.slow_keys.add(reference.split("/", 1)[1])
+
+        for _ in range(outbox_processor.MAX_ATTEMPTS + 1):
+            newest = self._attach()  # the new upload itself still finalizes at once
+            assert self._row(newest)["status"] == "available"
+            db_client.execute("update outbox_events set available_at = now() where status = 'pending'", {})
+
+        assert self._event(older) == {"status": "pending", "attempt_count": 0}
+        assert self._row(older)["status"] == "pending"
+
+        # Explicit owner-scoped recovery still finishes it, with full timeouts.
+        outbox_processor.process_host_local_pending()
+        assert self._row(older)["status"] == "available"
+        assert self._event(older)["status"] == "delivered"
+
+    def test_local_backend_uploads_still_recover_older_local_documents(self, settings):
+        older = self._attach(finalize_now=False)
+        assert not self._row(older)["file_path"].startswith("supabase:")
+        self._attach()
+        assert self._row(older)["status"] == "available"

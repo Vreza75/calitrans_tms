@@ -247,13 +247,18 @@ def process_one(
     only_event_types: tuple[str, ...] = (),
     exclude_event_types: tuple[str, ...] = (),
     owned_by: str | None = None,
+    local_references_only: bool = False,
 ) -> dict[str, Any] | None:
     """Claim and process exactly one pending, due outbox event. Returns a
     small result dict for logging/observability, or None if nothing was
     claimable right now (an empty queue is not an error)."""
     with transaction() as conn:
         event = outbox_repo.claim_next_pending(
-            conn, only_event_types=only_event_types, exclude_event_types=exclude_event_types, owned_by=owned_by
+            conn,
+            only_event_types=only_event_types,
+            exclude_event_types=exclude_event_types,
+            owned_by=owned_by,
+            local_references_only=local_references_only,
         )
     if event is None:
         return None
@@ -281,18 +286,28 @@ def process_event_by_key(idempotency_key: str) -> dict[str, Any] | None:
     return _process_claimed(event)
 
 
-def process_host_local_pending(*, max_events: int = 5) -> list[dict[str, Any]]:
+def process_host_local_pending(*, max_events: int = 5, local_storage_only: bool = False) -> list[dict[str, Any]]:
     """Recovery on the host that owns host-local events: process up to
     max_events pending, due ones owned by this host's storage root (e.g. a
     finalize whose immediate attempt failed or was interrupted). Events of
     another owner, or with no owner, are never claimed here. Bounded so it
-    never noticeably delays the request that triggers it."""
+    never noticeably delays the request that triggers it.
+
+    local_storage_only (ATTACH-DURABILITY-01): claim only events whose file
+    goes to local storage. Upload-triggered recovery uses it: a remote
+    upload attempted with what is left of a request's short budget could
+    time out on slow but working storage and spend one of that older
+    event's attempts on every upload. Remote events are left for explicit
+    recovery (this function without the flag, or process_outbox.py
+    --include-host-local-events), which runs with the full budget."""
     owner = _this_storage_owner()
     if owner is None:
         return []
     results = []
     for _ in range(max_events):
-        result = process_one(only_event_types=HOST_LOCAL_EVENT_TYPES, owned_by=owner)
+        result = process_one(
+            only_event_types=HOST_LOCAL_EVENT_TYPES, owned_by=owner, local_references_only=local_storage_only
+        )
         if result is None:
             break
         results.append(result)
