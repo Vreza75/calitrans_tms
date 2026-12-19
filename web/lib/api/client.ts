@@ -121,16 +121,74 @@ export class PopupBlockedError extends Error {
   }
 }
 
-// Opens an attachment in a new tab. A plain `<a href>` cannot work here for
-// two independent reasons: (1) a relative href resolves against Next.js's
-// own origin, not FastAPI's - broken whenever the two run on different
-// origins (the default dev/prod topology, per CORS_ALLOWED_ORIGINS existing
-// specifically to support that split); (2) even with the right origin, this
-// endpoint requires a Bearer token (api/auth.py's require_auth reads only
-// the Authorization header, never a cookie) - a browser-native navigation
-// can't attach one. So: fetch with the same auth header every other call
-// uses, then open the resulting bytes as a blob URL.
-export async function openAttachment(attachmentRef: string, workItemId: string): Promise<void> {
+// Content types a blob: URL may render as-is (DOC-ACCESS-01: shared by
+// Inbox attachments and load documents). Bytes are untrusted: a blob: URL
+// created on this page's origin renders with that origin's privileges, so
+// an HTML or SVG file (even one mislabeled as a PDF) could run script with
+// access to this page's sessionStorage, including the Bearer token. Only
+// these inert-to-render types pass through; everything else is forced to
+// application/octet-stream, so it downloads instead of rendering. Enforced
+// on the blob the browser acts on, whatever Content-Type the server sent.
+const RENDERABLE_TYPES = new Set(["application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "text/plain"]);
+
+// File extensions the UI offers "Preview" for (the server decides the real
+// type; RENDERABLE_TYPES still gates what is rendered).
+const PREVIEWABLE_EXTENSIONS = new Set(["pdf", "png", "jpg", "jpeg", "gif", "webp"]);
+
+export function isPreviewableFilename(filename: string | null | undefined): boolean {
+  const extension = (filename ?? "").split(".").pop()?.toLowerCase() ?? "";
+  return (filename ?? "").includes(".") && PREVIEWABLE_EXTENSIONS.has(extension);
+}
+
+export type ContentMode = "preview" | "download";
+
+// A download name with no path separators, control characters or
+// leading dots - the browser applies its own rules on top.
+export function safeDownloadName(filename: string | null | undefined): string {
+  const cleaned = (filename ?? "")
+    .replace(/[\u0000-\u001f\u007f/\\]+/g, "_")
+    .replace(/^\.+/, "")
+    .trim()
+    .slice(0, 150);
+  return cleaned || "document";
+}
+
+async function fetchProtected(path: string): Promise<Response> {
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const response = await fetch(`${API_BASE_URL}${path}`, { headers });
+  if (response.status === 401) {
+    onUnauthorized?.();
+  }
+  if (!response.ok) {
+    throw await parseErrorBody(response);
+  }
+  return response;
+}
+
+// Opens protected content (an API path that needs the Bearer token) either
+// as a preview in a new tab or as a file download. A plain `<a href>`
+// cannot work here for two independent reasons: (1) a relative href
+// resolves against Next.js's own origin, not FastAPI's - broken whenever
+// the two run on different origins (the default dev/prod topology, per
+// CORS_ALLOWED_ORIGINS existing specifically to support that split); (2)
+// even with the right origin, these endpoints require a Bearer token
+// (api/auth.py's require_auth reads only the Authorization header, never a
+// cookie) - a browser-native navigation can't attach one. So: fetch with
+// the same auth header every other call uses, then hand the resulting
+// bytes to the browser as a blob URL.
+export async function openProtectedContent(
+  path: string,
+  options: { mode: ContentMode; filename?: string | null },
+): Promise<void> {
+  if (options.mode === "download") {
+    await downloadProtectedContent(path, options.filename);
+    return;
+  }
+
   // Must open the tab synchronously, before the `await` below - calling
   // window.open() after an async gap loses the user-gesture context and
   // every major browser silently blocks it as a popup (no error, no
@@ -142,20 +200,11 @@ export async function openAttachment(attachmentRef: string, workItemId: string):
   const tab = window.open("", "_blank");
 
   // window.open() returns null when the popup is blocked. Fetching the
-  // attachment bytes anyway and quietly dropping them on the floor (the
-  // old behavior: `if (tab) { tab.location.href = ... }`, then a plain
-  // `return`) reports success to the caller with nothing having happened -
-  // the dispatcher sees "Opening..." finish and has no idea the attachment
-  // never opened. Fail loudly instead, before spending a network request
-  // on bytes that can never be shown.
+  // bytes anyway and quietly dropping them would report success with
+  // nothing having happened. Fail loudly instead, before spending a
+  // network request on bytes that can never be shown.
   if (!tab) {
     throw new PopupBlockedError();
-  }
-
-  const token = getToken();
-  const headers: Record<string, string> = {};
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
   }
 
   // Every failure path below (network error, non-2xx response, a body
@@ -166,29 +215,7 @@ export async function openAttachment(attachmentRef: string, workItemId: string):
   // object URL un-revoked.
   let blobUrl: string | null = null;
   try {
-    const response = await fetch(
-      `${API_BASE_URL}/api/v1/attachments/${encodeURIComponent(attachmentRef)}/content?work_item_id=${encodeURIComponent(workItemId)}`,
-      { headers },
-    );
-
-    if (response.status === 401) {
-      onUnauthorized?.();
-    }
-    if (!response.ok) {
-      throw await parseErrorBody(response);
-    }
-
-    // Security: attachment bytes are customer-supplied (email
-    // attachments), not trusted content. A blob: URL created on this
-    // page's origin renders with that origin's privileges - an HTML or
-    // SVG attachment (even one mislabeled as a PDF) could execute script
-    // with access to this page's sessionStorage, including the Bearer
-    // token. Only a narrow allowlist of genuinely inert-to-render types is
-    // passed through as-is; everything else is forced to a type no
-    // browser will execute, so it downloads instead of rendering. This is
-    // enforced on the blob the browser acts on, independent of whatever
-    // Content-Type the server reports.
-    const RENDERABLE_TYPES = new Set(["application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "text/plain"]);
+    const response = await fetchProtected(path);
     const reportedType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
     const safeType = RENDERABLE_TYPES.has(reportedType) ? reportedType : "application/octet-stream";
 
@@ -204,13 +231,57 @@ export async function openAttachment(attachmentRef: string, workItemId: string):
     throw error;
   }
 
-  // Reaching here means the try block above completed without throwing,
-  // so blobUrl was always assigned - this guard only satisfies the
-  // compiler's string|null narrowing, it is never expected to trigger.
-  if (!blobUrl) return;
-
   // Revoke once the tab has had time to load the blob - revoking
   // immediately can race the tab's own fetch of the object URL.
   const urlToRevoke = blobUrl;
   setTimeout(() => URL.revokeObjectURL(urlToRevoke), 30_000);
+}
+
+// Saves protected content as a file. The blob is always
+// application/octet-stream, so nothing is rendered on this origin; the
+// name comes from our own document record, cleaned by safeDownloadName.
+async function downloadProtectedContent(path: string, filename?: string | null): Promise<void> {
+  const response = await fetchProtected(path);
+  const rawBlob = await response.blob();
+  const blob = new Blob([await rawBlob.arrayBuffer()], { type: "application/octet-stream" });
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = safeDownloadName(filename);
+    link.rel = "noopener";
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } catch (error) {
+    URL.revokeObjectURL(blobUrl);
+    throw error;
+  }
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 30_000);
+}
+
+// Inbox evidence: an email attachment, authorized through its work item
+// (api/routers/attachments.py). Always a preview.
+export async function openAttachment(attachmentRef: string, workItemId: string): Promise<void> {
+  await openProtectedContent(
+    `/api/v1/attachments/${encodeURIComponent(attachmentRef)}/content?work_item_id=${encodeURIComponent(workItemId)}`,
+    { mode: "preview" },
+  );
+}
+
+// Official load document (DOC-ACCESS-01): authorized through the load
+// (LOAD_VIEW, document must belong to the load and be available -
+// application/documents/queries.py). A separate endpoint and boundary from
+// Inbox evidence.
+export async function openLoadDocument(
+  loadId: number,
+  documentId: number,
+  mode: ContentMode,
+  filename?: string | null,
+): Promise<void> {
+  await openProtectedContent(
+    `/api/v1/loads/${encodeURIComponent(String(loadId))}/documents/${encodeURIComponent(String(documentId))}/content`,
+    { mode, filename },
+  );
 }
