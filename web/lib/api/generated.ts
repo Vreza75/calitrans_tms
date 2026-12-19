@@ -438,6 +438,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/loads/{load_id}/documents/{document_id}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Load Document Content Endpoint
+         * @description ATTACH-DURABILITY-01: the stored bytes of one available document of
+         *     this load, after load authorization and ownership checks
+         *     (application/documents/queries.py). The storage reference is never
+         *     returned. PDFs and images display inline; anything else downloads.
+         */
+        get: operations["get_load_document_content_endpoint_api_v1_loads__load_id__documents__document_id__content_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/loads/{load_id}/transition": {
         parameters: {
             query?: never;
@@ -2540,6 +2563,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DocumentUploadOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_load_document_content_endpoint_api_v1_loads__load_id__documents__document_id__content_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                load_id: number;
+                document_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
