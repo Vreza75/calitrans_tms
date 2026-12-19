@@ -69,7 +69,7 @@ def test_scheduled_processing_skips_host_local_events_by_default():
     # Non-host-local first, then only host-local events owned by this host.
     assert process_one.call_args_list == [
         mock.call(exclude_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES),
-        mock.call(only_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES, owned_by=owner),
+        mock.call(only_event_types=outbox_processor.HOST_LOCAL_EVENT_TYPES, owned_by=owner, local_references_only=False),
     ]
 
     with mock.patch.object(outbox_processor, "transaction"), mock.patch(
@@ -422,27 +422,33 @@ class TestOwnershipAndFencingOnPostgres(_PostgresHosts):
 
 @contextmanager
 def _lost_rename_race(winner: str):
-    """Just before this attempt's rename, "another attempt" acts on the
-    same staged file (once): 'moves' it to the destination (the real
-    winner), 'replaces' the destination with different bytes, or
-    'removes' it without creating any destination. This attempt's rename
-    then hits FileNotFoundError, exactly as in an overlapping finalize."""
-    original = Path.rename
+    """An overlapping attempt acts on the same staged file (once), right
+    after this attempt's first check of the destination found nothing:
+    it 'moves' the staged bytes to the destination (the real winner),
+    'replaces' them with a different destination file, or 'removes' the
+    staged file without storing anything. (Before ATTACH-DURABILITY-01
+    this window sat just before Path.rename; finalize now stores through
+    services.object_storage, so the window is after the first get.)"""
+    import services.document_storage_service as storage
+    from services.object_storage import LocalObjectStore
+
+    original_get = LocalObjectStore.get
     state = {"fired": False}
 
-    def racing_rename(self, target):
+    def racing_get(self, key):
+        result = original_get(self, key)
         if not state["fired"]:
             state["fired"] = True
+            root = Path(storage.DOCUMENT_STORAGE_DIR)
+            staged = next((root / ".staging").glob("*.staging"))
             if winner == "moves":
-                original(self, target)
+                (root / key).write_bytes(staged.read_bytes())
             elif winner == "replaces":
-                Path(target).write_bytes(b"different content")
-                self.unlink()
-            else:
-                self.unlink()
-        return original(self, target)
+                (root / key).write_bytes(b"different content")
+            staged.unlink()
+        return result
 
-    with mock.patch.object(Path, "rename", racing_rename):
+    with mock.patch.object(LocalObjectStore, "get", racing_get):
         yield
 
 

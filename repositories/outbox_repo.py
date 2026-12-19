@@ -75,6 +75,7 @@ def claim_next_pending(
     only_event_types: tuple[str, ...] = (),
     exclude_event_types: tuple[str, ...] = (),
     owned_by: str | None = None,
+    local_references_only: bool = False,
 ) -> dict[str, Any] | None:
     """Atomically claim one pending, due event and mark it 'processing' -
     caller must commit this short transaction immediately (see
@@ -94,7 +95,9 @@ def claim_next_pending(
     be claimed; owned_by additionally requires payload.storage_owner to
     equal it (DOC-FINALIZE-01: host-local events belong to the storage
     root that staged their files - see services/outbox_processor.py::
-    HOST_LOCAL_EVENT_TYPES). All filters sit inside the locked subquery,
+    HOST_LOCAL_EVENT_TYPES); local_references_only skips events whose
+    payload.final_storage_key is a remote "supabase:" reference. All
+    filters sit inside the locked subquery,
     so they are rechecked on the row actually claimed.
 
     The returned claimed_at and attempt_count are the claim's token for
@@ -110,6 +113,10 @@ def claim_next_pending(
     if owned_by is not None:
         filters += " and payload->>'storage_owner' = :owned_by"
         params["owned_by"] = owned_by
+    if local_references_only:
+        # ATTACH-DURABILITY-01: skip events whose file goes to remote
+        # (supabase:) storage - see outbox_processor.process_host_local_pending.
+        filters += " and coalesce(payload->>'final_storage_key', '') not like 'supabase:%'"
     return _claim(
         conn,
         f"""
