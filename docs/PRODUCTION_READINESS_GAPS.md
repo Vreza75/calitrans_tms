@@ -34,6 +34,8 @@ Baseline: `5faaf0f8007ac0f1e3073761d57282ed7e1a73ce`, reviewed 2026-08-18. Verdi
 
 ## Web migration
 
+> Superseded 2026-12-19: the owner accepted TMS-ARCH-03. Next.js is the only future interface, Streamlit is retired after parity, and QuickBooks replaces ProfitTools. The current order is in [TMS_ARCH_03_DIRECTION.md](architecture/TMS_ARCH_03_DIRECTION.md#reconciled-roadmap). The list below is kept for history.
+
 1. Accept Next.js Operations Inbox in staging while Streamlit remains fallback.
 2. Migrate Dispatch Board using existing application commands and realtime events.
 3. Migrate load workspace mutations and driver assignment.

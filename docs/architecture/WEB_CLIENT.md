@@ -233,6 +233,10 @@ reads alone, confirming the fallback described above.
 
 ## Migration plan
 
+> 2026-12-19: the owner accepted TMS-ARCH-03. Next.js is the only future
+> interface, and Streamlit is retired after parity rather than kept as a
+> fallback. Current order: [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md).
+
 ```text
 Phase 10  - auth, API client, realtime foundation, read-only Loads proof
 Phase 10A - Operations Inbox web migration (in progress - see
