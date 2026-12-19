@@ -335,6 +335,55 @@ input {
   }
 }
 
+/* DOC-ACCESS-01: phone-width shell. The fixed 220px sidebar pushed page
+   content (including Load Workspace document controls) off-screen below
+   ~640px. Stack the navigation above the content and let wide rows wrap or
+   scroll inside themselves instead of widening the page. CSS only; desktop
+   layout is unchanged. */
+@media (max-width: 640px) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  .app-shell__sidebar {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding: 0.75rem 1rem;
+  }
+
+  .app-shell__brand {
+    margin-bottom: 0.5rem;
+  }
+
+  .app-shell__sidebar nav ul {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .app-shell__main {
+    min-width: 0;
+  }
+
+  .app-shell__topbar,
+  .page-header {
+    flex-wrap: wrap;
+  }
+
+  .app-shell__topbar,
+  .app-shell__content {
+    padding: 1rem;
+  }
+
+  .load-workspace__tabs {
+    overflow-x: auto;
+  }
+
+  .load-workspace__tab input[type="file"] {
+    max-width: 100%;
+  }
+}
+
 .inbox-queue-nav ul {
   list-style: none;
   margin: 0;
