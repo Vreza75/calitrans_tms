@@ -41,7 +41,7 @@ export function useOperationalStages(serviceFlow: string) {
 // load.status_changed/load.assignment_changed - so a dispatcher's own
 // action updates their screen immediately, without waiting on the
 // realtime round-trip.
-function useInvalidateLoad(loadId: number) {
+function useInvalidateLoad(loadId: string | number) {
   const queryClient = useQueryClient();
   return () => {
     queryClient.invalidateQueries({ queryKey: loadKeys.lists() });
@@ -50,7 +50,7 @@ function useInvalidateLoad(loadId: number) {
   };
 }
 
-export function useAssignDriver(loadId: number) {
+export function useAssignDriver(loadId: string | number) {
   const invalidate = useInvalidateLoad(loadId);
   return useMutation({
     mutationFn: (payload: AssignDriverRequest) =>
@@ -68,7 +68,7 @@ export function useAssignDriver(loadId: number) {
   });
 }
 
-export function useTransitionLoad(loadId: number) {
+export function useTransitionLoad(loadId: string | number) {
   const invalidate = useInvalidateLoad(loadId);
   return useMutation({
     mutationFn: (payload: TransitionLoadRequest) =>

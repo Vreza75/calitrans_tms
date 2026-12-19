@@ -3,7 +3,7 @@
 import { useLoadTimeline } from "@/lib/api/useLoadWorkspace";
 
 type Props = {
-  loadId: number;
+  loadId: string | number;
 };
 
 export function TimelineTab({ loadId }: Props) {

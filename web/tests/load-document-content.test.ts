@@ -50,7 +50,7 @@ describe("openLoadDocument", () => {
     vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(fakeResponse({ contentType: "application/pdf" }));
 
-    await openLoadDocument(7, 42, "preview", "pod.pdf");
+    await openLoadDocument("7", "42", "preview", "pod.pdf");
 
     const [url, init] = fetchSpy.mock.calls[0];
     expect(url).toBe("http://localhost:8000/api/v1/loads/7/documents/42/content");
@@ -65,7 +65,7 @@ describe("openLoadDocument", () => {
     vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
     vi.spyOn(globalThis, "fetch").mockResolvedValue(fakeResponse({ contentType: "text/html", body: "<script>x</script>" }));
 
-    await openLoadDocument(7, 42, "preview", "pod.pdf");
+    await openLoadDocument("7", "42", "preview", "pod.pdf");
     expect(createdBlobs[0].type).toBe("application/octet-stream");
   });
 
@@ -78,7 +78,7 @@ describe("openLoadDocument", () => {
       clicks.push({ download: this.download, href: this.href, inDocument: document.body.contains(this) });
     });
 
-    await openLoadDocument(7, 42, "download", "../Proof of Delivery.pdf");
+    await openLoadDocument("7", "42", "download", "../Proof of Delivery.pdf");
 
     expect(openSpy).not.toHaveBeenCalled();
     expect(clicks).toEqual([{ download: "_Proof of Delivery.pdf", href: "blob:mock-url", inDocument: true }]);
@@ -92,7 +92,7 @@ describe("openLoadDocument", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       fakeResponse({ status: 409, json: { error: { code: "conflict", message: "This document is not available yet." } } }),
     );
-    await expect(openLoadDocument(7, 42, "download", "pod.pdf")).rejects.toMatchObject({
+    await expect(openLoadDocument("7", "42", "download", "pod.pdf")).rejects.toMatchObject({
       status: 409,
       message: "This document is not available yet.",
     });
@@ -105,14 +105,14 @@ describe("openLoadDocument", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       fakeResponse({ status: 404, json: { error: { code: "not_found", message: "Document not found for this load." } } }),
     );
-    await expect(openLoadDocument(7, 42, "preview", "pod.pdf")).rejects.toMatchObject({ status: 404 });
+    await expect(openLoadDocument("7", "42", "preview", "pod.pdf")).rejects.toMatchObject({ status: 404 });
     expect(tab.close).toHaveBeenCalledTimes(1);
   });
 
   it("reports a blocked popup without fetching", async () => {
     vi.spyOn(window, "open").mockReturnValue(null);
     const fetchSpy = vi.spyOn(globalThis, "fetch");
-    await expect(openLoadDocument(7, 42, "preview", "pod.pdf")).rejects.toBeInstanceOf(PopupBlockedError);
+    await expect(openLoadDocument("7", "42", "preview", "pod.pdf")).rejects.toBeInstanceOf(PopupBlockedError);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -120,14 +120,14 @@ describe("openLoadDocument", () => {
     const onUnauthorized = vi.fn();
     setUnauthorizedHandler(onUnauthorized);
     vi.spyOn(globalThis, "fetch").mockResolvedValue(fakeResponse({ status: 401, json: { error: { message: "Sign in." } } }));
-    await expect(openLoadDocument(7, 42, "download", "pod.pdf")).rejects.toMatchObject({ status: 401 });
+    await expect(openLoadDocument("7", "42", "download", "pod.pdf")).rejects.toMatchObject({ status: 401 });
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("preview allowlist and download names", () => {
   it.each([
-    ["pod.pdf", true], ["SCAN.JPG", true], ["photo.jpeg", true], ["a.png", true], ["a.gif", true], ["a.webp", true],
+    ["pod.pdf", true], ["SCAN.JPG", true], ["photo.jpeg", true], ["a.png", true], ["a.gif", true], ["a.webp", false],
     ["invoice.html", false], ["drawing.svg", false], ["notes.txt", false], ["archive.zip", false], ["noextension", false], ["", false],
   ])("%s previewable: %s", (name, expected) => {
     expect(isPreviewableFilename(name)).toBe(expected);

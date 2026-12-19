@@ -219,7 +219,7 @@ def test_attach_document_endpoint_returns_pending(client: TestClient, monkeypatc
     r = client.post("/api/v1/loads/1/documents", files={"file": ("rate.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")})
 
     assert r.status_code == 200
-    assert r.json() == {"ok": True, "document_id": 42, "status": "pending"}
+    assert r.json() == {"ok": True, "document_id": "42", "status": "pending"}
 
 
 def test_attach_document_endpoint_passes_filename_through_the_sync_adapter(client: TestClient, monkeypatch):
@@ -259,7 +259,7 @@ def test_attach_document_endpoint_allows_accounting(monkeypatch):
     )
 
     assert r.status_code == 200
-    assert r.json()["document_id"] == 7
+    assert r.json()["document_id"] == "7"
 
 
 def test_attach_document_endpoint_unauthenticated_returns_401(monkeypatch):
@@ -435,7 +435,7 @@ def test_attach_document_endpoint_accepts_valid_formats(client: TestClient, monk
     r = client.post("/api/v1/loads/1/documents", files={"file": ("rate.pdf", io.BytesIO(content), "application/pdf")})
 
     assert r.status_code == 200
-    assert r.json() == {"ok": True, "document_id": 99, "status": "pending"}
+    assert r.json() == {"ok": True, "document_id": "99", "status": "pending"}
 
 
 # ---------------------------------------------------------------------------
@@ -546,7 +546,7 @@ def test_attach_document_endpoint_accepts_valid_upload_for_every_load_id_represe
     )
 
     assert r.status_code == 200
-    assert r.json() == {"ok": True, "document_id": 99, "status": "pending"}
+    assert r.json() == {"ok": True, "document_id": "99", "status": "pending"}
 
 
 def test_other_routes_are_not_subject_to_the_document_upload_ingress_limit(client: TestClient, monkeypatch):

@@ -10,13 +10,14 @@ import {
   PopupBlockedError,
   type ContentMode,
 } from "@/lib/api/client";
+import type { EntityId } from "@/lib/api/identifiers";
 import { useAttachDocument, useLoadDocuments } from "@/lib/api/useLoadWorkspace";
 
 type Props = {
-  loadId: number;
+  loadId: EntityId;
 };
 
-type Opening = { documentId: number; mode: ContentMode } | null;
+type Opening = { documentId: EntityId; mode: ContentMode } | null;
 
 // DOC-ACCESS-01: official load documents are opened through the load's own
 // document-content endpoint (LOAD_VIEW + document ownership), never through
@@ -44,7 +45,7 @@ export function DocumentsTab({ loadId }: Props) {
   const attach = useAttachDocument(loadId);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [opening, setOpening] = useState<Opening>(null);
-  const [openErrors, setOpenErrors] = useState<Record<number, string>>({});
+  const [openErrors, setOpenErrors] = useState<Record<EntityId, string>>({});
 
   function handleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -56,7 +57,7 @@ export function DocumentsTab({ loadId }: Props) {
     });
   }
 
-  async function handleOpen(documentId: number, mode: ContentMode, filename: string) {
+  async function handleOpen(documentId: EntityId, mode: ContentMode, filename: string) {
     // Called directly from the click so a preview's new tab opens inside
     // the user gesture (see openProtectedContent).
     setOpening({ documentId, mode });

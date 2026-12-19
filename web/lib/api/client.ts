@@ -5,6 +5,7 @@
 // the caller/auth context redirect to /login - this module has no
 // router access itself).
 import type { ApiErrorEnvelope } from "./types";
+import type { EntityId } from "./identifiers";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
@@ -133,7 +134,7 @@ const RENDERABLE_TYPES = new Set(["application/pdf", "image/png", "image/jpeg", 
 
 // File extensions the UI offers "Preview" for (the server decides the real
 // type; RENDERABLE_TYPES still gates what is rendered).
-const PREVIEWABLE_EXTENSIONS = new Set(["pdf", "png", "jpg", "jpeg", "gif", "webp"]);
+const PREVIEWABLE_EXTENSIONS = new Set(["pdf", "png", "jpg", "jpeg", "gif"]);
 
 export function isPreviewableFilename(filename: string | null | undefined): boolean {
   const extension = (filename ?? "").split(".").pop()?.toLowerCase() ?? "";
@@ -275,13 +276,13 @@ export async function openAttachment(attachmentRef: string, workItemId: string):
 // application/documents/queries.py). A separate endpoint and boundary from
 // Inbox evidence.
 export async function openLoadDocument(
-  loadId: number,
-  documentId: number,
+  loadId: EntityId,
+  documentId: EntityId,
   mode: ContentMode,
   filename?: string | null,
 ): Promise<void> {
   await openProtectedContent(
-    `/api/v1/loads/${encodeURIComponent(String(loadId))}/documents/${encodeURIComponent(String(documentId))}/content`,
+    `/api/v1/loads/${encodeURIComponent(loadId)}/documents/${encodeURIComponent(documentId)}/content`,
     { mode, filename },
   );
 }

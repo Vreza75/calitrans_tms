@@ -19,7 +19,7 @@ import type {
 
 export const DOCUMENT_PENDING_REFRESH_MS = 4000;
 
-export function useLoadDocuments(loadId: number | null) {
+export function useLoadDocuments(loadId: string | number | null) {
   return useQuery({
     queryKey: loadKeys.documents(loadId ?? ""),
     queryFn: ({ signal }) => apiClient.get<LoadDocumentMeta[]>(`/api/v1/loads/${loadId}/documents`, signal),
@@ -32,7 +32,7 @@ export function useLoadDocuments(loadId: number | null) {
   });
 }
 
-export function useLoadCommunications(loadId: number | null) {
+export function useLoadCommunications(loadId: string | number | null) {
   return useQuery({
     queryKey: loadKeys.communications(loadId ?? ""),
     queryFn: ({ signal }) =>
@@ -41,7 +41,7 @@ export function useLoadCommunications(loadId: number | null) {
   });
 }
 
-export function useLoadTimeline(loadId: number | null) {
+export function useLoadTimeline(loadId: string | number | null) {
   return useQuery({
     queryKey: loadKeys.timeline(loadId ?? ""),
     queryFn: ({ signal }) => apiClient.get<LoadTimelinePage>(`/api/v1/loads/${loadId}/timeline?page=1&limit=50`, signal),
@@ -54,7 +54,7 @@ export function useLoadTimeline(loadId: number | null) {
 // its matching event type - so a user's own action updates their screen
 // immediately, without waiting on the realtime round-trip (same pattern
 // as lib/api/useDispatch.ts's useInvalidateLoad).
-function useInvalidateLoadWorkspace(loadId: number) {
+function useInvalidateLoadWorkspace(loadId: string | number) {
   const queryClient = useQueryClient();
   return (scope: "fields" | "documents" | "communications" = "fields") => {
     queryClient.invalidateQueries({ queryKey: loadKeys.lists() });
@@ -65,7 +65,7 @@ function useInvalidateLoadWorkspace(loadId: number) {
   };
 }
 
-export function useUpdateLoadFields(loadId: number) {
+export function useUpdateLoadFields(loadId: string | number) {
   const invalidate = useInvalidateLoadWorkspace(loadId);
   return useMutation({
     mutationFn: (payload: UpdateLoadFieldsRequest) =>
@@ -82,7 +82,7 @@ export function useUpdateLoadFields(loadId: number) {
   });
 }
 
-export function useSaveLoadNote(loadId: number) {
+export function useSaveLoadNote(loadId: string | number) {
   const invalidate = useInvalidateLoadWorkspace(loadId);
   return useMutation({
     mutationFn: (payload: SaveLoadNoteRequest) =>
@@ -94,7 +94,7 @@ export function useSaveLoadNote(loadId: number) {
   });
 }
 
-function useStatusQuickAction(loadId: number, action: "mark-missing-info" | "verify-booking" | "cancel") {
+function useStatusQuickAction(loadId: string | number, action: "mark-missing-info" | "verify-booking" | "cancel") {
   const invalidate = useInvalidateLoadWorkspace(loadId);
   return useMutation({
     mutationFn: (payload: LoadNoteOnlyRequest = { note: "" }) =>
@@ -103,19 +103,19 @@ function useStatusQuickAction(loadId: number, action: "mark-missing-info" | "ver
   });
 }
 
-export function useMarkMissingInfo(loadId: number) {
+export function useMarkMissingInfo(loadId: string | number) {
   return useStatusQuickAction(loadId, "mark-missing-info");
 }
 
-export function useVerifyBooking(loadId: number) {
+export function useVerifyBooking(loadId: string | number) {
   return useStatusQuickAction(loadId, "verify-booking");
 }
 
-export function useCancelLoad(loadId: number) {
+export function useCancelLoad(loadId: string | number) {
   return useStatusQuickAction(loadId, "cancel");
 }
 
-export function useLogCommunication(loadId: number) {
+export function useLogCommunication(loadId: string | number) {
   const invalidate = useInvalidateLoadWorkspace(loadId);
   return useMutation({
     mutationFn: (payload: LogCommunicationRequest) =>
@@ -127,7 +127,7 @@ export function useLogCommunication(loadId: number) {
 // Multipart upload - apiClient.post()'s underlying apiRequest() detects
 // a FormData body and skips JSON-encoding/the Content-Type header (see
 // lib/api/client.ts), so the browser sets its own multipart boundary.
-export function useAttachDocument(loadId: number) {
+export function useAttachDocument(loadId: string | number) {
   const invalidate = useInvalidateLoadWorkspace(loadId);
   return useMutation({
     mutationFn: (file: File) => {

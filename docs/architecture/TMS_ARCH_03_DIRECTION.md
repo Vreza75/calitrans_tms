@@ -30,10 +30,12 @@ This replaces the order in [PRODUCTION_READINESS_GAPS.md](../PRODUCTION_READINES
 | 3 | BEIE-INTAKE-01 | TMS consumes BEIE contract v1 events and evidence | BEIE_INTEGRATION.md "Not yet built" |
 | 4 | CORRECTION-FEEDBACK-01 | Dispatcher corrections returned to BEIE as learning input | Same |
 | 5 | COMMS-01 | Web customer communications (English and Spanish) | Web migration item 4 (communications half) |
-| 6 | BILLING-01 | QuickBooks integration and web billing; ProfitTools export retired | Web migration item 5 (Billing/ProfitTools) |
+| 6 | BILLING-01 | A. Internal web billing workspace and approval. B. QuickBooks handoff and invoice confirmation. C. Direct integration and payment reconciliation. Retire the ProfitTools export after cutover and reconciliation. | Web migration item 5 (Billing/ProfitTools) |
 | 7 | DISPATCH-ADMIN-01 | Web master data, admin and diagnostics, including failed-job and outbox recovery | Web migration item 6; Reliability item 3 |
 | 8 | PORT-01 | Port Houston beyond read-only lookups | Integration readiness: Port Houston |
 | 9 | MOTIVE-01 | Motive driver and vehicle integration (currently a stub) | Integration readiness: Motive |
 | 10 | WEB-RETIRE | Remove Streamlit page by page after parity, then the Streamlit runtime | Web migration items 1 and 6 (fallback wording) |
+
+BILLING-01 A can proceed independently of BEIE intake and QuickBooks access. TMS owns operational billing preparation and approval. QuickBooks owns invoices, payments, accounts receivable, and financial records.
 
 Not sequenced, awaiting a decision: WORKER-JOB-HANG-DIAG. Since PR #35, scheduled job 132 reaches the 120 s timeout on every run.

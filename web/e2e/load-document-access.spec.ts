@@ -22,15 +22,15 @@ const PNG_BYTES = Buffer.from(
 );
 const PDF_BYTES = Buffer.from("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n");
 
-type Doc = { id: number; filename: string; status: string };
+type Doc = { id: string; filename: string; status: string };
 
 function docRow(doc: Doc) {
   return { id: doc.id, document_type: "load_pdf", filename: doc.filename, source: "web", status: doc.status, created_at: "2026-12-19T12:00:00Z" };
 }
 
-function loadDetail() {
+function loadDetail(loadId = "1") {
   return {
-    id: 1, type: "Import", load_id: "1", booking_number: "BKG-001", reference_number: "REF-001", container_number: "CONT-001",
+    id: loadId, type: "Import", load_id: "1", booking_number: "BKG-001", reference_number: "REF-001", container_number: "CONT-001",
     customer: "Acme Imports", port: "Port of LA", warehouse: "Main Warehouse", address: "123 Harbor Blvd",
     document_cutoff: null, delivery_need_date: null, load_date: null, lfd: null, status: "Ready to Dispatch",
     driver_name: "", truck_assigned: "", chassis: "", size: "40", billing_notes: "", dispatcher_notes: "",
@@ -45,14 +45,14 @@ const empty = { items: [], page: 1, page_size: 50, total_items: 0, total_pages: 
 
 type Recorder = { contentRequests: { url: string; authorization: string | undefined }[]; attachmentRequests: string[] };
 
-async function mockBackend(page: Page, docs: () => Doc[]): Promise<Recorder> {
+async function mockBackend(page: Page, docs: () => Doc[], loadId = "1"): Promise<Recorder> {
   const recorder: Recorder = { contentRequests: [], attachmentRequests: [] };
   await page.route("**/api/v1/auth/login", (route) => route.fulfill({ json: { token: "test-session-token", actor: DISPATCHER_ME.email, role: "dispatcher" } }));
   await page.route("**/api/v1/me", (route) => route.fulfill({ json: DISPATCHER_ME }));
-  await page.route("**/api/v1/loads/1/detail", (route) => route.fulfill({ json: loadDetail() }));
-  await page.route("**/api/v1/loads/1/communications**", (route) => route.fulfill({ json: empty }));
-  await page.route("**/api/v1/loads/1/timeline**", (route) => route.fulfill({ json: empty }));
-  await page.route("**/api/v1/loads/1/documents", (route) => route.fulfill({ json: docs().map(docRow) }));
+  await page.route(`**/api/v1/loads/${loadId}/detail`, (route) => route.fulfill({ json: loadDetail(loadId) }));
+  await page.route(`**/api/v1/loads/${loadId}/communications**`, (route) => route.fulfill({ json: empty }));
+  await page.route(`**/api/v1/loads/${loadId}/timeline**`, (route) => route.fulfill({ json: empty }));
+  await page.route(`**/api/v1/loads/${loadId}/documents`, (route) => route.fulfill({ json: docs().map(docRow) }));
   // Official documents must never be fetched through the Inbox evidence route.
   await page.route("**/api/v1/attachments/**", (route) => {
     recorder.attachmentRequests.push(route.request().url());
@@ -61,11 +61,11 @@ async function mockBackend(page: Page, docs: () => Doc[]): Promise<Recorder> {
   return recorder;
 }
 
-async function serveContent(page: Page, recorder: Recorder, handler: (documentId: number, route: Route) => Promise<void>) {
-  await page.route(/\/api\/v1\/loads\/1\/documents\/(\d+)\/content$/, async (route) => {
+async function serveContent(page: Page, recorder: Recorder, handler: (documentId: string, route: Route) => Promise<void>, loadId = "1") {
+  await page.route(`**/api/v1/loads/${loadId}/documents/*/content`, async (route) => {
     const request = route.request();
     recorder.contentRequests.push({ url: request.url(), authorization: await request.headerValue("authorization") ?? undefined });
-    const documentId = Number(/documents\/(\d+)\/content/.exec(request.url())![1]);
+    const documentId = /documents\/(\d+)\/content/.exec(request.url())![1];
     await handler(documentId, route);
   });
 }
@@ -74,13 +74,21 @@ function refusal(status: number, code: string, message: string) {
   return { status, contentType: "application/json", body: JSON.stringify({ error: { code, message } }) };
 }
 
-async function openDocuments(page: Page) {
+async function openDocuments(page: Page, loadId = "1", fromLoadList = false) {
   await page.goto("/login");
   await page.getByLabel("Email").fill(DISPATCHER_ME.email);
   await page.getByLabel("Password").fill("correct-password");
   await page.getByRole("button", { name: "Sign In" }).click();
   await page.waitForURL("**/app/**");
-  await page.goto("/app/loads/1");
+  if (fromLoadList) {
+    await page.route("**/api/v1/loads/search**", (route) =>
+      route.fulfill({ json: { ...empty, items: [loadDetail(loadId)], total_items: 1 } }));
+    await page.goto("/app/loads");
+    await page.getByRole("link", { name: "BKG-001" }).click();
+    await page.waitForURL(`**/app/loads/${loadId}`);
+  } else {
+    await page.goto(`/app/loads/${loadId}`);
+  }
   await page.getByRole("button", { name: "Documents" }).click();
 }
 
@@ -95,8 +103,8 @@ test("upload, wait for finalization, then preview and download the stored bytes"
   });
   await page.route("**/api/v1/loads/1/documents", (route) => {
     if (route.request().method() === "POST") {
-      docs = [{ id: 11, filename: "scan.png", status: "pending" }];
-      return route.fulfill({ json: { ok: true, document_id: 11, status: "pending" } });
+      docs = [{ id: "11", filename: "scan.png", status: "pending" }];
+      return route.fulfill({ json: { ok: true, document_id: "11", status: "pending" } });
     }
     return route.fallback();
   });
@@ -135,11 +143,11 @@ test("upload, wait for finalization, then preview and download the stored bytes"
 
 test("a PDF previews in a new tab and a non-previewable file offers download only", async ({ page }) => {
   const recorder = await mockBackend(page, () => [
-    { id: 1, filename: "pod.pdf", status: "available" },
-    { id: 2, filename: "rates.xlsx", status: "available" },
+    { id: "1", filename: "pod.pdf", status: "available" },
+    { id: "2", filename: "rates.xlsx", status: "available" },
   ]);
   await serveContent(page, recorder, async (id, route) =>
-    id === 1
+    id === "1"
       ? route.fulfill({ status: 200, contentType: "application/pdf", body: PDF_BYTES })
       : route.fulfill({ status: 200, contentType: "application/octet-stream", body: Buffer.from("xlsx-bytes") }),
   );
@@ -156,8 +164,8 @@ test("a PDF previews in a new tab and a non-previewable file offers download onl
 
 test("pending and failed documents show their state and no open controls", async ({ page }) => {
   await mockBackend(page, () => [
-    { id: 3, filename: "bol.pdf", status: "pending" },
-    { id: 4, filename: "lost.pdf", status: "failed" },
+    { id: "3", filename: "bol.pdf", status: "pending" },
+    { id: "4", filename: "lost.pdf", status: "failed" },
   ]);
   await openDocuments(page);
   await expect(page.getByText(/will be available shortly/)).toBeVisible();
@@ -175,7 +183,7 @@ const REFUSALS: [string, number, string, string, string][] = [
 
 for (const [label, status, code, message, shown] of REFUSALS) {
   test(`refusal: ${label} (HTTP ${status}) is shown on the row for preview and download`, async ({ page, context }) => {
-    const recorder = await mockBackend(page, () => [{ id: 5, filename: "pod.pdf", status: "available" }]);
+    const recorder = await mockBackend(page, () => [{ id: "5", filename: "pod.pdf", status: "available" }]);
     await serveContent(page, recorder, async (_id, route) => route.fulfill(refusal(status, code, message)));
     await openDocuments(page);
 
@@ -200,7 +208,7 @@ test.describe("mobile", () => {
 
   test("controls fit the screen, have touch-sized targets, and download on tap", async ({ page }) => {
     const recorder = await mockBackend(page, () => [
-      { id: 6, filename: "Proof of Delivery - Container MSCU1234567 - very long scanned filename.pdf", status: "available" },
+      { id: "6", filename: "Proof of Delivery - Container MSCU1234567 - very long scanned filename.pdf", status: "available" },
     ]);
     await serveContent(page, recorder, async (_id, route) => route.fulfill({ status: 200, contentType: "application/pdf", body: PDF_BYTES }));
     await openDocuments(page);
@@ -219,4 +227,27 @@ test.describe("mobile", () => {
     const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: `Download ${name}` }).tap()]);
     expect(download.suggestedFilename()).toBe(name);
   });
+});
+
+test("keyboard and mouse preserve adjacent BIGINT document IDs and the load route", async ({ page }) => {
+  const loadId = "9007199254740993";
+  const docs = [
+    { id: "9007199254740992", filename: "first.pdf", status: "available" },
+    { id: "9007199254740993", filename: "second.pdf", status: "available" },
+  ];
+  const recorder = await mockBackend(page, () => docs, loadId);
+  await serveContent(page, recorder, async (id, route) =>
+    route.fulfill({ contentType: "application/pdf", body: Buffer.from(id) }), loadId);
+  await openDocuments(page, loadId, true);
+
+  const first = page.getByRole("button", { name: "Download first.pdf" });
+  const second = page.getByRole("button", { name: "Download second.pdf" });
+  const [firstDownload] = await Promise.all([page.waitForEvent("download"), first.press("Enter")]);
+  const [secondDownload] = await Promise.all([page.waitForEvent("download"), second.click()]);
+  const { readFile } = await import("node:fs/promises");
+  expect(await readFile(await firstDownload.path(), "utf8")).toBe(docs[0].id);
+  expect(await readFile(await secondDownload.path(), "utf8")).toBe(docs[1].id);
+  expect(recorder.contentRequests.map(({ url }) => new URL(url).pathname)).toEqual(
+    docs.map(({ id }) => `/api/v1/loads/${loadId}/documents/${id}/content`),
+  );
 });

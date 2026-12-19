@@ -27,17 +27,17 @@ vi.mock("@/lib/auth/AuthContext", () => ({
 }));
 
 const DOCS = [
-  { id: 1, document_type: "load_pdf", filename: "pod.pdf", source: "web", status: "available", created_at: "2026-12-19T10:00:00Z" },
-  { id: 2, document_type: "load_pdf", filename: "rate.xlsx", source: "web", status: "available", created_at: "2026-12-19T10:01:00Z" },
-  { id: 3, document_type: "load_pdf", filename: "bol.pdf", source: "web", status: "pending", created_at: "2026-12-19T10:02:00Z" },
-  { id: 4, document_type: "load_pdf", filename: "lost.pdf", source: "web", status: "failed", created_at: "2026-12-19T10:03:00Z" },
+  { id: "1", document_type: "load_pdf", filename: "pod.pdf", source: "web", status: "available", created_at: "2026-12-19T10:00:00Z" },
+  { id: "2", document_type: "load_pdf", filename: "rate.xlsx", source: "web", status: "available", created_at: "2026-12-19T10:01:00Z" },
+  { id: "3", document_type: "load_pdf", filename: "bol.pdf", source: "web", status: "pending", created_at: "2026-12-19T10:02:00Z" },
+  { id: "4", document_type: "load_pdf", filename: "lost.pdf", source: "web", status: "failed", created_at: "2026-12-19T10:03:00Z" },
 ];
 
 function renderTab() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={queryClient}>
-      <DocumentsTab loadId={7} />
+      <DocumentsTab loadId={"7"} />
     </QueryClientProvider>,
   );
 }
@@ -74,9 +74,9 @@ describe("DocumentsTab preview and download", () => {
   it("opens through the load-document helper, never the Inbox attachment route", async () => {
     renderTab();
     fireEvent.click(await screen.findByRole("button", { name: "Preview pod.pdf" }));
-    await waitFor(() => expect(openLoadDocumentMock).toHaveBeenCalledWith(7, 1, "preview", "pod.pdf"));
+    await waitFor(() => expect(openLoadDocumentMock).toHaveBeenCalledWith("7", "1", "preview", "pod.pdf"));
     fireEvent.click(screen.getByRole("button", { name: "Download rate.xlsx" }));
-    await waitFor(() => expect(openLoadDocumentMock).toHaveBeenCalledWith(7, 2, "download", "rate.xlsx"));
+    await waitFor(() => expect(openLoadDocumentMock).toHaveBeenCalledWith("7", "2", "download", "rate.xlsx"));
     expect(openAttachmentMock).not.toHaveBeenCalled();
   });
 

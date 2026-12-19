@@ -922,8 +922,12 @@ export interface components {
         DocumentUploadOut: {
             /** Ok */
             ok: boolean;
-            /** Document Id */
-            document_id: number;
+            /**
+             * Document Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            document_id: string;
             /**
              * Status
              * @default pending
@@ -1075,8 +1079,12 @@ export interface components {
         };
         /** LoadDetailOut */
         LoadDetailOut: {
-            /** Id */
-            id: number;
+            /**
+             * Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            id: string;
             /** Type */
             type: string;
             /** Load Id */
@@ -1154,8 +1162,12 @@ export interface components {
          *     API response (STEP 12).
          */
         LoadDocumentMetaOut: {
-            /** Id */
-            id: number;
+            /**
+             * Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            id: string;
             /** Document Type */
             document_type: string;
             /** Filename */
@@ -1169,8 +1181,12 @@ export interface components {
         };
         /** LoadListItemOut */
         LoadListItemOut: {
-            /** Id */
-            id: number;
+            /**
+             * Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            id: string;
             /** Type */
             type: string;
             /** Booking Number */
@@ -2369,7 +2385,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2513,7 +2529,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2546,7 +2562,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2583,8 +2599,8 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
-                document_id: number;
+                load_id: string;
+                document_id: string;
             };
             cookie?: never;
         };
