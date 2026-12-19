@@ -297,7 +297,93 @@ though the underlying event delivery is still at-least-once (the
 handler may run more than once, but only the first run ever actually
 moves a file).
 
+## Durable storage backends (ATTACH-DURABILITY-01)
+
+`services/object_storage.py` is a reusable byte store, independent of
+documents, email and business rules, with two backends that never
+overwrite: local disk (`LocalObjectStore`, hard-link into place) and a
+private Supabase Storage bucket (`SupabaseObjectStore`, REST via
+`requests`, `x-upsert: false`, `(5s connect, 30s read)` timeouts, at most
+3 attempts with 0.5s/1s backoff on connection errors, timeouts, 429 and
+5xx).
+
+- **Default is local.** `DOCUMENT_STORAGE_BACKEND=supabase` (with
+  `DOCUMENT_STORAGE_BUCKET`, `SUPABASE_URL`, `SUPABASE_STORAGE_SECRET_KEY`)
+  sends new uploads to the bucket. Missing or invalid settings refuse the
+  upload before any write.
+- **References name their backend.** `documents.file_path` holds either a
+  local key (unchanged format; legacy root-prefixed paths still accepted)
+  or `supabase:<bucket>/documents/<generated ascii key>`. Reads resolve
+  the reference itself, never the current default, so existing local
+  documents stay readable. References outside the storage root (hidden
+  files, subfolders, `..`) or outside the configured bucket and
+  `documents/` prefix are refused.
+- **The secret key is full-access.** A Supabase secret key acts as the
+  service_role for the whole project; it does not confine access to one
+  bucket. The code enforces the bucket and prefix itself; the key stays
+  server-side and never appears in logs, errors or responses.
+- **Finalize** (still host-local, owner-scoped and claim-fenced, as in
+  DOC-FINALIZE-01): an existing object counts as success only if its
+  checksum matches; otherwise the checksum-verified staged bytes are
+  stored with `put_if_absent`, and an "already exists" answer (an
+  overlapping attempt, or this attempt's lost response) is resolved by
+  verifying the stored bytes. Staging is deleted only after the object is
+  confirmed. If staging is already gone - for example the app stopped
+  after the upload but before the database recorded the result - the
+  stored object decides, so recovery works without staging.
+
+### Review hardening (ATTACH-DURABILITY-01-P2)
+
+- **Credentials:** storage requests never follow redirects (a 3xx is
+  refused), and `SUPABASE_URL` must be a bare HTTPS origin - valid host
+  name and port, no credentials, path, query or fragment - so the key is
+  only ever sent to that origin.
+- **Filesystem:** staged and local stored files are opened relative to
+  their folder's descriptor with `O_NOFOLLOW` (openat), must be regular
+  files, and staged files must have a single link. A symlinked staging
+  file or folder, a hard link, or a path swapped for a symlink just
+  before reading is refused - outside bytes cannot be published. (Where
+  openat/`O_NOFOLLOW` are unavailable, e.g. Windows development, the
+  checks are best-effort.)
+- **Ambiguous uploads:** if every upload response is lost, finalize reads
+  the object back: matching bytes are success, a different object is
+  refused untouched, and an unverifiable result stays a retryable
+  failure. Staging is kept until success is confirmed, and a staged copy
+  made redundant by a verified object is removed.
+- **Deadline:** one wall-clock budget (`object_storage.deadline`) caps
+  each attempt's connect/read timeouts and the backoff between attempts,
+  and no attempt starts once it is spent. It is not a hard bound inside a
+  single transfer: requests' read timeout applies per socket read, so a
+  response or upload that keeps trickling can overrun it. Budgets:
+  60 s per finalize by default, 20 s for the work inside an upload
+  request (`SYNC_FINALIZE_BUDGET_SECONDS`). It is a soft deadline: it stops
+  new attempts and backoff, and shortens each wait to what is left, but it
+  cannot interrupt one transfer that keeps making progress. Running out of
+  budget is an ordinary retryable failure; claim fencing, storage
+  ownership and outbox retry semantics are unchanged.
+- **Upload-triggered recovery is local-only:** after finalizing the new
+  upload, an upload request recovers older events only if their file goes
+  to local storage (and only while 10 s remain). Older `supabase:` events
+  are never retried from inside an upload request: with a shortened budget
+  on slow but working storage, each upload could otherwise spend one of
+  their attempts until they were terminally `failed`. They keep their
+  attempts for explicit owner-scoped recovery with the full budget
+  (`process_host_local_pending()` on the document host, or
+  `scripts/process_outbox.py process --include-host-local-events`).
+
 ## Download/read path
+
+`GET /api/v1/loads/{load_id}/documents/{document_id}/content`
+(`application/documents/queries.py::get_load_document_content`) is the
+only route returning document bytes. It requires `LOAD_VIEW`, the
+document to belong to that load (otherwise 404, so other loads' documents
+are not revealed) and to be `available` (otherwise 409), then reads from
+the backend its reference names and verifies the recorded checksum (rows
+from before Phase 6B have none). The reference is never returned. PDFs
+and images display inline with `nosniff` and `no-store`. Streamlit and
+web buttons are the next task (DOC-ACCESS-01).
+
+## Download/read path (before ATTACH-DURABILITY-01)
 
 No dedicated byte-serving download route exists for `documents` table
 rows in this codebase (a separate, unrelated attachment subsystem -

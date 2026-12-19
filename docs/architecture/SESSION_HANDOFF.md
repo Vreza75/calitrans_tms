@@ -1,5 +1,17 @@
 # Session Handoff
 
+## ATTACH-DURABILITY-01 durable document storage (2026-12-18)
+
+Branch `feat/attach-durability-01` from master `da10899`. Owner-approved design (local and private Supabase backends, `supabase:` references in `documents.file_path`, authorized content API). Project-native equivalents of toolkit PB-001, PB-002 and PB-007. Details: [DOCUMENT_LIFECYCLE.md](DOCUMENT_LIFECYCLE.md).
+
+- **Adds:** `services/object_storage.py` (reusable, never-overwrite local and Supabase backends with timeouts and bounded retries; reference validation), recovering `finalize`, `application/documents/queries.py` and `GET /api/v1/loads/{load_id}/documents/{document_id}/content`.
+- **Default unchanged:** local storage. No schema change, no dependency, no live bucket, no migration of existing documents; D1 email attachments untouched.
+- **PR #36 P3s:** P3-1 (overwrite window) and P3-2 (misleading message) closed; P3-3 tests kept, race injection moved to the new window.
+- **Review HOLD remediated (2026-12-18):** redirects refused and `SUPABASE_URL` reduced to a validated HTTPS origin (P2-01); no-follow, descriptor-relative opens for staged and local files, single-link staged files (P2-02); read-back verification after an upload whose responses were all lost (P2-03); one wall-clock deadline for timeouts, retries and backoff, 20 s inside the upload request, recovery only with 10 s left (P2-04); redundant staging removed after verification (P3-01).
+- **Accepted P3s from the remediation review (deferred):** the deadline is not a hard bound within one trickling transfer (docs corrected); the staging folder is opened without `O_NOFOLLOW` after its symlink check; staging removal and temp cleanup are path-based, and opening a FIFO planted at a stored name would block (add `O_NONBLOCK`).
+- **Recovery closure (2026-12-18):** upload-triggered recovery now claims only older events with local storage references; older `supabase:` events are left for explicit owner-scoped recovery with the full budget, so repeated uploads can no longer exhaust their attempts through shortened request budgets (regression: six uploads on slow but working storage leave the older event at 0 attempts). Retry accounting unchanged. Remote older events now wait for an operator or the document host's explicit recovery.
+- **Next:** owner decision on merge; owner creates the private bucket and a server-side secret key before switching `DOCUMENT_STORAGE_BACKEND=supabase`; then DOC-ACCESS-01 (Streamlit and web buttons).
+
 ## DOC-FINALIZE-01 document finalize on the staging host (2026-12-18)
 
 Branch `feat/doc-finalize-01` from master `8a08778` (PR #36, draft). Project-native equivalents of toolkit PB-001, PB-002 and PB-007. Details: [DOCUMENT_LIFECYCLE.md](DOCUMENT_LIFECYCLE.md).
