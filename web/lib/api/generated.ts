@@ -2385,7 +2385,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: string;
+                load_id: number;
             };
             cookie?: never;
         };
@@ -2529,7 +2529,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: string;
+                load_id: number;
             };
             cookie?: never;
         };
@@ -2562,7 +2562,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: string;
+                load_id: number;
             };
             cookie?: never;
         };
@@ -2599,8 +2599,8 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: string;
-                document_id: string;
+                load_id: number;
+                document_id: number;
             };
             cookie?: never;
         };

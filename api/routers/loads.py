@@ -13,7 +13,6 @@ from api.auth import (
     require_auth,
     require_role,
 )
-from api.schemas.identifiers import BigIntIdIn
 from api.schemas.loads import (
     AssignDriverIn,
     DocumentUploadOut,
@@ -137,7 +136,7 @@ def get_load_endpoint(load_id: int) -> LoadSummaryOut:
 
 
 @router.get("/{load_id}/detail", response_model=LoadDetailOut, dependencies=[Depends(require_role(*READ_LOADS))])
-def get_load_detail_endpoint(load_id: BigIntIdIn) -> LoadDetailOut:
+def get_load_detail_endpoint(load_id: int) -> LoadDetailOut:
     """Richer than GET /loads/{load_id} - excludes timeline/communications/
     documents on purpose (STEP 9: "list DTO != detail DTO", and detail
     itself should not eagerly join large related collections either).
@@ -181,13 +180,13 @@ def get_load_communications_endpoint(
 @router.get(
     "/{load_id}/documents", response_model=list[LoadDocumentMetaOut], dependencies=[Depends(require_role(*READ_LOADS))]
 )
-def get_load_documents_endpoint(load_id: BigIntIdIn, limit: int = Query(50, ge=1, le=200)) -> list[LoadDocumentMetaOut]:
+def get_load_documents_endpoint(load_id: int, limit: int = Query(50, ge=1, le=200)) -> list[LoadDocumentMetaOut]:
     return [LoadDocumentMetaOut.from_domain(doc) for doc in get_load_documents(load_id, limit=limit)]
 
 
 @router.get("/{load_id}/documents/{document_id}/content", dependencies=[Depends(require_role(*READ_LOADS))])
 def get_load_document_content_endpoint(
-    load_id: BigIntIdIn, document_id: BigIntIdIn, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: int, document_id: int, actor: AuthenticatedActor = Depends(require_auth)
 ) -> Response:
     """ATTACH-DURABILITY-01: the stored bytes of one available document of
     this load, after load authorization and ownership checks
@@ -460,7 +459,7 @@ def _validate_upload_or_raise(file: UploadFile) -> None:
     dependencies=[Depends(require_role(*DOCUMENT_MUTATE))],
 )
 def attach_load_document_endpoint(
-    load_id: BigIntIdIn, file: UploadFile = File(...), actor: AuthenticatedActor = Depends(require_auth)
+    load_id: int, file: UploadFile = File(...), actor: AuthenticatedActor = Depends(require_auth)
 ) -> DocumentUploadOut:
     """Accounting is included in this route's role gate (DOCUMENT_MUTATE,
     not MUTATE_OPERATIONS) because Permission.DOCUMENT_ATTACH grants
