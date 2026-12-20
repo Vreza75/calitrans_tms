@@ -27,22 +27,38 @@ from tests.integration.operations_inbox.harness import (
 )
 
 CUSTOMER = "Synthetic EI Shipper"
+OTHER_CUSTOMER = "Synthetic EI Consignee"
+ADJACENT_FLOOR = 2 ** 53 + 3  # odd and above 2^53: not an exact JavaScript number
 TABLES = ("loads", "status_events", "order_intake", "order_intake_drafts",
           "documents", "load_communications", "domain_events", "dispatcher_actions")
 
 
-def _intake(conn, *, booking, body, request_type, matched=None, subject="Synthetic EI email"):
+def _intake(conn, *, booking, body, request_type, matched=None, subject="Synthetic EI email", intake_id=None):
     from services.load_matching_service import record_customer_provenance
 
     parsed = {"Customer": CUSTOMER, "Booking Number": booking, "TYPE": "Export"}
     record_customer_provenance(parsed, subject, body)  # a current-code email record
-    return conn.execute(text("""
-        insert into order_intake (source, source_subject, raw_text, parsed_data, intake_status,
-                                  request_type, matched_load_id, conversation_key)
-        values ('operations_email', :subject, :body, cast(:parsed as jsonb), 'Synced', :type, :matched, :booking)
+    return conn.execute(text(f"""
+        insert into order_intake ({'id, ' if intake_id else ''}source, source_subject, raw_text, parsed_data,
+                                  intake_status, request_type, matched_load_id, conversation_key)
+        values ({':id, ' if intake_id else ''}'operations_email', :subject, :body, cast(:parsed as jsonb), 'Synced',
+                :type, :matched, :booking)
         returning id
-    """), {"subject": subject, "body": body, "parsed": json.dumps(parsed), "type": request_type,
+    """), {"id": intake_id, "subject": subject, "body": body, "parsed": json.dumps(parsed), "type": request_type,
            "matched": matched, "booking": booking}).scalar_one()
+
+
+def _customers(conn, *names):
+    conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
+                 [{"name": name} for name in names])
+
+
+def _next_adjacent_id(conn, table_name):
+    """An odd id n >= 2^53 + 3, so n and n + 1 are the same JavaScript number
+    (n rounds to its even neighbour n + 1), above every existing id."""
+    value = conn.execute(text(f"select greatest(coalesce(max(id), 0) + 1, :floor) from {table_name}"),
+                         {"floor": ADJACENT_FLOOR}).scalar_one()
+    return value if value % 2 else value + 1
 
 
 def _load(conn, booking, customer=CUSTOMER, warehouse=None):
@@ -81,6 +97,33 @@ def scenario(engine, name):
             return {"intake": _intake(conn, booking=booking, body=f"New booking\nBooking Number: {booking}\n",
                                       request_type="New Booking", subject=f"New Booking {booking}"),
                     "booking": booking}
+        # EI-1A-WEB-01: customer confirmation through the Web control.
+        if name == "weak_other_customer":
+            _customers(conn, CUSTOMER, OTHER_CUSTOMER)
+            booking = f"EI-OTHER-{tag}"
+            return {"intake": _intake(conn, booking=booking, body=f"New booking\nBooking Number: {booking}\n",
+                                      request_type="New Booking", subject=f"New Booking {booking}"),
+                    "booking": booking}
+        if name == "conflicting_customer":
+            _customers(conn, CUSTOMER, OTHER_CUSTOMER)
+            booking = f"EI-CONF-{tag}"
+            body = f"New booking\nBooking Number: {booking}\nCustomer: {CUSTOMER}\nCustomer: {OTHER_CUSTOMER}\n"
+            return {"intake": _intake(conn, booking=booking, body=body, request_type="New Booking",
+                                      subject=f"New Booking {booking}")}
+        if name == "adjacent_ids":
+            # Two customers and two intakes with consecutive ids above 2^53.
+            # Returned as strings: JSON numbers this large lose precision in Node.
+            first_customer = _next_adjacent_id(conn, "customers")
+            names = (f"Adjacent Alpha {tag}", f"Adjacent Beta {tag}")
+            for offset, company in enumerate(names):
+                conn.execute(text("insert into customers (id, company_name) values (:id, :name)"),
+                             {"id": first_customer + offset, "name": company})
+            first_intake = _next_adjacent_id(conn, "order_intake")
+            intakes = [_intake(conn, booking=f"EI-ADJ{offset}-{tag}", intake_id=first_intake + offset,
+                               body=f"New booking\nBooking Number: EI-ADJ{offset}-{tag}\n", request_type="New Booking",
+                               subject=f"New Booking EI-ADJ{offset}-{tag}") for offset in (0, 1)]
+            return {"intakes": [str(i) for i in intakes],
+                    "customers": [{"id": str(first_customer + o), "name": n} for o, n in enumerate(names)]}
         if name == "child_link":
             booking = f"EI-GRP-{tag}"
             source = _intake(conn, booking=booking,
@@ -103,6 +146,24 @@ def scenario(engine, name):
                              request_type="Booking Update", subject=f"Re: booking {booking}")
         return {"intake": follow, "child": result.load_ids_by_slot[2]}
     raise SystemExit(f"unknown scenario {name}")
+
+
+def touch_intake(engine, intake):
+    """Change the email evidence after a confirmation (makes it stale)."""
+    with engine.begin() as conn:
+        conn.execute(text("update order_intake set raw_text = raw_text || :note where id = :i"),
+                     {"note": "\nPlease also note the updated cut-off.\n", "i": int(intake)})
+    return {"touched": str(intake)}
+
+
+def confirmation_for(engine, intake):
+    with engine.connect() as conn:
+        row = conn.execute(text("""
+            select id, metadata->>'customer_id' as customer_id, metadata->>'customer' as customer
+            from dispatcher_actions where intake_id = :i and action_type = 'work_item_customer_confirmed'
+            order by id desc limit 1
+        """), {"i": int(intake)}).mappings().first()
+    return {"confirmation": None if row is None else {k: str(v) for k, v in row.items()}}
 
 
 def snapshot(engine):
@@ -149,6 +210,10 @@ def main(argv):
             out = loads_for(engine, args[0])
         elif command == "load":
             out = load_row(engine, args[0])
+        elif command == "touch-intake":
+            out = touch_intake(engine, args[0])
+        elif command == "confirmation-for":
+            out = confirmation_for(engine, args[0])
         else:
             raise SystemExit(f"unknown command {command}")
     print(json.dumps(out, default=str))
