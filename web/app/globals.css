@@ -331,7 +331,17 @@ input {
 
 @media (max-width: 960px) {
   .inbox-layout {
-    grid-template-columns: 1fr;
+    /* minmax(0, ...) lets the single column shrink below its widest
+       child's content; plain 1fr widened the whole page on phones. */
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .inbox-layout > * {
+    min-width: 0;
+  }
+
+  .inbox-work-item-detail {
+    overflow-wrap: anywhere;
   }
 }
 
