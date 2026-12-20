@@ -215,6 +215,50 @@ class ConfirmCustomerOut(BaseModel):
     confirmation_id: BigIntIdOut  # dispatcher_actions.id (bigserial)
 
 
+class ConfirmationCandidateOut(BaseModel):
+    customer_id: BigIntIdOut  # customers.id (bigserial)
+    company_name: str
+    suggested: bool
+    selectable: bool
+
+
+class RecordedConfirmationOut(BaseModel):
+    confirmation_id: BigIntIdOut  # dispatcher_actions.id (bigserial)
+    customer_id: BigIntIdOut | None
+    customer: str
+    actor: str
+    confirmed_at: datetime | None
+    current: bool
+
+
+class CustomerConfirmationStateOut(BaseModel):
+    """EI-1A-WEB-01 read model. state: verified, confirmed,
+    needs_confirmation, stale, blocked or not_applicable; reason is the
+    canonical authority basis. Hints only: confirm-customer re-decides."""
+
+    work_item_id: BigIntIdOut
+    applicable: bool
+    state: str
+    reason: str
+    evidence_status: str
+    evidence_customer: str
+    authorized_customer_id: BigIntIdOut | None
+    authorized_customer: str | None
+    latest_confirmation: RecordedConfirmationOut | None
+    candidates: list[ConfirmationCandidateOut]
+    candidates_truncated: bool
+    can_confirm: bool
+
+    @classmethod
+    def from_domain(cls, state) -> "CustomerConfirmationStateOut":
+        data = dict(state.__dict__)
+        data["latest_confirmation"] = (
+            RecordedConfirmationOut(**state.latest_confirmation.__dict__) if state.latest_confirmation else None
+        )
+        data["candidates"] = [ConfirmationCandidateOut(**c.__dict__) for c in state.candidates]
+        return cls(**data)
+
+
 class CommandResultOut(BaseModel):
     ok: bool
     work_item_id: BigIntIdOut

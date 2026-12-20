@@ -13,6 +13,7 @@ from api.schemas.work_items import (
     CommandResultOut,
     ConfirmCustomerIn,
     ConfirmCustomerOut,
+    CustomerConfirmationStateOut,
     LinkLoadIn,
     QueueCountOut,
     WorkItemDetailOut,
@@ -25,7 +26,10 @@ from application.loads.commands import create_load_from_work_item, update_load_f
 from application.order_drafts.commands import update_order_draft
 from application.order_drafts.queries import get_order_draft
 from application.work_items import commands as work_item_commands
-from application.work_items.customer_confirmation import confirm_work_item_customer
+from application.work_items.customer_confirmation import (
+    confirm_work_item_customer,
+    get_customer_confirmation_state,
+)
 from application.work_items.queries import (
     get_work_item_detail,
     get_work_item_queue_counts,
@@ -210,6 +214,19 @@ def link_work_item_to_load(
 ) -> CommandResultOut:
     result = work_item_commands.link_work_item_to_load(work_item_id, payload.load_id, actor=actor)
     return CommandResultOut(**result.__dict__)
+
+
+@router.get("/{work_item_id}/customer-confirmation", response_model=CustomerConfirmationStateOut)
+def get_customer_confirmation(
+    work_item_id: BigIntIdIn,
+    search: str = Query("", max_length=200),
+    actor: AuthenticatedActor = Depends(require_auth),
+) -> CustomerConfirmationStateOut:
+    """Read-only EI-1A customer authority for an email work item: its state,
+    the confirmed or verified customer, and the customer-master records an
+    explicit confirmation may name now (EI-1A-WEB-01)."""
+    state = get_customer_confirmation_state(work_item_id, actor=actor, search=search)
+    return CustomerConfirmationStateOut.from_domain(state)
 
 
 @router.post(

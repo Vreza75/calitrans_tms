@@ -178,6 +178,39 @@ def find_customer_matches(conn, customer: str) -> list:
     """), {"name": customer}).mappings().all()
 
 
+def list_confirmation_candidates(
+    conn, *, ids: list[int] | None = None, search: str = "", limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Customer-master records offered for explicit confirmation (EI-1A-WEB-01,
+    read path, no locks): every record, or only ``ids``, filtered by a
+    case-insensitive name substring, ordered by name. ``unique_name`` is
+    False when another record shares the name's identity key (confirm by
+    name would be refused as customer_ambiguous). Returns up to ``limit``+1
+    rows so callers can report truncation. Eligibility itself is decided by
+    application.work_items.email_matching.confirmation_ineligibility."""
+    if ids is not None and not ids:
+        return []
+    key = _identity_key_sql("c.company_name")
+    where, params = [], {"limit": int(limit) + 1}
+    if ids is not None:
+        where.append("c.id = any(cast(:ids as bigint[]))")
+        params["ids"] = [int(i) for i in ids]
+    term = " ".join(safe_str(search).split())
+    if term:
+        where.append("strpos(lower(c.company_name), lower(:term)) > 0")
+        params["term"] = term[:200]
+    rows = conn.execute(text(f"""
+        select c.id, c.company_name,
+               (select count(*) from customers o where {_identity_key_sql('o.company_name')} = {key}) = 1
+                   as unique_name
+        from customers c
+        {"where " + " and ".join(where) if where else ""}
+        order by lower(c.company_name), c.id
+        limit :limit
+    """), params).mappings().all()
+    return [dict(row) for row in rows]
+
+
 def get_customer(conn, customer_id: int):
     """The customer-master record (stable ID and canonical name), locked."""
     return conn.execute(text("""
