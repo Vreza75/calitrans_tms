@@ -1,5 +1,16 @@
 # Session Handoff
 
+## DOC-ACCESS-01 web preview and download of load documents (2026-12-19)
+
+Branch `feat/doc-access-01` from master `9576012` (PR #37 merge). The owner accepted TMS-ARCH-03 in the same instruction; it is recorded with the reconciled roadmap in [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md).
+
+- **Adds:** Preview (PDF and images) and Download (every available document) in the Load Workspace Documents tab, through PR #37's content route. Also: per-row busy and error states, a processing note with a 4 s re-check while anything is pending, and a failed-upload note. `openAttachment` (Inbox) and the new `openLoadDocument` share one fetch helper (`openProtectedContent`) but keep their own routes and authorization.
+- **Safety:** preview renders only allowlisted types (anything else becomes opaque bytes); download always saves opaque bytes under a cleaned filename; the blank preview tab opens inside the click and is closed on any refusal.
+- **Mobile:** below 640 px the app shell stacks its navigation above the content (CSS only; desktop unchanged). Before this, the fixed sidebar pushed page content off-screen on phones.
+- **Also:** `web/lib/api/generated.ts` regenerated; it had not yet picked up PR #37's content route.
+- **Not done:** no Streamlit buttons (Streamlit is being retired), D1 email attachment durability, storage activation. The live Inbox attachment spec (`e2e/inbox-attachment-link.spec.ts`) needs the owner's synthetic-account stack and was not run here.
+- **Next:** independent review, then owner decision on merge.
+
 ## ATTACH-DURABILITY-01 durable document storage (2026-12-18)
 
 Branch `feat/attach-durability-01` from master `da10899`. Owner-approved design (local and private Supabase backends, `supabase:` references in `documents.file_path`, authorized content API). Project-native equivalents of toolkit PB-001, PB-002 and PB-007. Details: [DOCUMENT_LIFECYCLE.md](DOCUMENT_LIFECYCLE.md).

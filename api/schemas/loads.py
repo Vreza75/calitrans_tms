@@ -94,7 +94,7 @@ class UpdateLoadOut(BaseModel):
 
 
 class LoadListItemOut(BaseModel):
-    id: int
+    id: BigIntIdOut
     type: str
     booking_number: str
     reference_number: str
@@ -121,7 +121,7 @@ class LoadPageOut(PageOut[LoadListItemOut]):
 
 
 class LoadDetailOut(BaseModel):
-    id: int
+    id: BigIntIdOut
     type: str
     load_id: str
     booking_number: str
@@ -211,7 +211,7 @@ class LoadDocumentMetaOut(BaseModel):
     """Deliberately excludes file_path - never a raw storage path in an
     API response (STEP 12)."""
 
-    id: int
+    id: BigIntIdOut
     document_type: str
     filename: str
     source: str
@@ -284,5 +284,5 @@ class DocumentUploadOut(BaseModel):
     document.failed invalidation, not from this response."""
 
     ok: bool
-    document_id: int
+    document_id: BigIntIdOut
     status: str = "pending"

@@ -66,7 +66,7 @@ export default function LoadDetailPage() {
   const connectionState = useRealtimeChannels(topics);
 
   const { data, isLoading, isError, error, isFetching } = useLoadDetail(loadId);
-  const numericLoadId = data ? data.id : null;
+  const detailLoadId = data ? data.id : null;
 
   return (
     <section>
@@ -88,7 +88,7 @@ export default function LoadDetailPage() {
         </p>
       )}
 
-      {data && numericLoadId !== null && (
+      {data && detailLoadId !== null && (
         <>
           <nav className="load-workspace__tabs" aria-label="Load workspace sections">
             {TABS.map((tab) => (
@@ -124,9 +124,9 @@ export default function LoadDetailPage() {
             </>
           )}
 
-          {activeTab === "Documents" && <DocumentsTab loadId={numericLoadId} />}
-          {activeTab === "Communications" && <CommunicationsTab loadId={numericLoadId} />}
-          {activeTab === "Timeline" && <TimelineTab loadId={numericLoadId} />}
+          {activeTab === "Documents" && <DocumentsTab loadId={loadId} />}
+          {activeTab === "Communications" && <CommunicationsTab loadId={detailLoadId} />}
+          {activeTab === "Timeline" && <TimelineTab loadId={detailLoadId} />}
         </>
       )}
     </section>

@@ -24,7 +24,7 @@ def test_search_loads_returns_pagination_envelope(client: TestClient, monkeypatc
     from application.loads.models import LoadListItem
 
     item = LoadListItem(
-        id=1, type="Export", booking_number="BOOK001", reference_number="", container_number="",
+        id=9007199254740993, type="Export", booking_number="BOOK001", reference_number="", container_number="",
         customer="Continental", port="Houston", warehouse="", status="Active", driver_name="",
         truck_assigned="", delivery_need_date=None, document_cutoff=None, invoice_status="Ready",
         driver_pay_status="Pending", updated_at=None,
@@ -40,6 +40,7 @@ def test_search_loads_returns_pagination_envelope(client: TestClient, monkeypatc
     assert r.status_code == 200
     body = r.json()
     assert body["total_items"] == 1
+    assert body["items"][0]["id"] == "9007199254740993"
     assert body["items"][0]["booking_number"] == "BOOK001"
     assert "next_cursor" not in body  # page/offset, not cursor - confirms the chosen convention
 

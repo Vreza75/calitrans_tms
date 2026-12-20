@@ -33,7 +33,7 @@ vi.mock("@/lib/auth/AuthContext", () => ({
 
 function load(overrides: Partial<LoadDetail> = {}): LoadDetail {
   return {
-    id: 1,
+    id: "1",
     type: "Import",
     load_id: "1",
     booking_number: "BKG-001",

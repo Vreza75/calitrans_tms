@@ -7,7 +7,7 @@ import { ApiError } from "@/lib/api/client";
 import { useLoadCommunications, useLogCommunication } from "@/lib/api/useLoadWorkspace";
 
 type Props = {
-  loadId: number;
+  loadId: string | number;
 };
 
 const MESSAGE_TYPES = ["note", "driver_communication", "customer_note", "operational_note"] as const;

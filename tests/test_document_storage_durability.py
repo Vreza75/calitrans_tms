@@ -604,3 +604,46 @@ class TestDurableDocumentsOnPostgres:
         assert db_client.read_records("select count(*) as n from documents where id = :id", {"id": document_id})[0]["n"] == 1
         with pytest.raises(NotFoundError, match="not available on this server"):
             get_load_document_content(actor=DISPATCHER, load_id=SYNTHETIC_LOAD_ID, document_id=document_id)
+
+    def test_adjacent_bigint_documents_preserve_identity_over_http(self, settings, monkeypatch):
+        import hashlib
+        from pathlib import Path
+
+        import db_client
+        from fastapi.testclient import TestClient
+
+        from api.main import app
+
+        load_id = 9007199254740993
+        document_ids = (9007199254740992, 9007199254740993)
+        monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+        root = Path(settings["_root"])
+        root.mkdir(parents=True, exist_ok=True)
+        db_client.execute(
+            "insert into loads (id, status, booking_number) values (:id, 'New', 'SYNTHETIC-BIGINT-DOC')",
+            {"id": load_id},
+        )
+        try:
+            for document_id in document_ids:
+                key = f"doc_{document_id}.pdf"
+                content = str(document_id).encode()
+                (root / key).write_bytes(content)
+                db_client.execute(
+                    "insert into documents (id, load_id, document_type, filename, file_path, source, status, checksum) "
+                    "values (:id, :load, 'load_pdf', :key, :key, 'web', 'available', :checksum)",
+                    {"id": document_id, "load": load_id, "key": key, "checksum": hashlib.sha256(content).hexdigest()},
+                )
+            client = TestClient(app)
+            assert client.get(f"/api/v1/loads/{load_id}/detail").json()["id"] == str(load_id)
+            endpoint = f"/api/v1/loads/{load_id}/documents"
+            listing = client.get(endpoint)
+            assert listing.status_code == 200
+            assert {row["id"] for row in listing.json()} == {str(id_) for id_ in document_ids}
+            for document_id in document_ids:
+                response = client.get(f"{endpoint}/{document_id}/content")
+                assert response.status_code == 200
+                assert response.content == str(document_id).encode()
+                assert client.get(f"/api/v1/loads/{OTHER_LOAD_ID}/documents/{document_id}/content").status_code == 404
+        finally:
+            db_client.execute("delete from documents where load_id = :id", {"id": load_id})
+            db_client.execute("delete from loads where id = :id", {"id": load_id})

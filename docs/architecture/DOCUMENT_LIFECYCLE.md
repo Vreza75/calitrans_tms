@@ -380,8 +380,21 @@ document to belong to that load (otherwise 404, so other loads' documents
 are not revealed) and to be `available` (otherwise 409), then reads from
 the backend its reference names and verifies the recorded checksum (rows
 from before Phase 6B have none). The reference is never returned. PDFs
-and images display inline with `nosniff` and `no-store`. Streamlit and
-web buttons are the next task (DOC-ACCESS-01).
+and images display inline with `nosniff` and `no-store`.
+
+**Web client (DOC-ACCESS-01).** The Load Workspace Documents tab
+(`web/components/load-workspace/DocumentsTab.tsx`) offers Download for
+every `available` document and Preview for PDF and image filenames. Both
+call this route with the session's bearer token through
+`openLoadDocument` in `web/lib/api/client.ts`, which shares one fetch
+helper with the Inbox `openAttachment` but never its route, so the two
+authorization boundaries stay separate. Preview renders only allowlisted
+types (PDF, PNG, JPEG, GIF, WebP, plain text); anything else becomes
+opaque bytes. Download always saves opaque bytes under a cleaned
+filename. Pending documents show a processing note and are re-checked
+every 4 s until none is pending; failed ones ask for a new upload.
+Refusals (403, 404, 409, 400) appear on the row. No Streamlit button is
+added: Streamlit is being retired ([TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md)).
 
 ## Download/read path (before ATTACH-DURABILITY-01)
 
