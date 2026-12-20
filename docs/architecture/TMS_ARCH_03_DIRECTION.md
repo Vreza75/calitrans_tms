@@ -38,4 +38,8 @@ This replaces the order in [PRODUCTION_READINESS_GAPS.md](../PRODUCTION_READINES
 
 BILLING-01 A can proceed independently of BEIE intake and QuickBooks access. TMS owns operational billing preparation and approval. QuickBooks owns invoices, payments, accounts receivable, and financial records.
 
+**Progress.**
+- DOC-ACCESS-01 is merged (PR #38).
+- EI-1A-WEB-01, the Web customer confirmation, is in review as a draft PR. It finishes an existing EI-1A item from [PHASE_EI_PLAN.md](PHASE_EI_PLAN.md) and is not a new initiative. It moves another Streamlit-free operator workflow to the web, part of WEB-RETIRE parity; Streamlit never had a confirmation screen.
+
 Not sequenced, awaiting a decision: WORKER-JOB-HANG-DIAG. Since PR #35, scheduled job 132 reaches the 120 s timeout on every run.

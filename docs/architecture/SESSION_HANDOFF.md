@@ -1,5 +1,30 @@
 # Session Handoff
 
+## EI-1A-WEB-01 Web customer confirmation (2026-12-20)
+
+Branch `feat/ei-1a-web-01` from master `7859e56` (PR #38 merge). Follows [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md).
+
+- **Backend (read-only, additive):** `GET /api/v1/work-items/{id}/customer-confirmation` returns:
+  - the item's customer-authority state: `verified`, `confirmed`, `needs_confirmation`, `stale`, `blocked` or `not_applicable`, with the canonical reason;
+  - the authorized customer and the latest recorded confirmation;
+  - the customer-master records a confirmation may name now.
+
+  Every decision reuses `resolve_customer_authority`, `resolve_label_identity` and `confirmation_ineligibility`. A lookup failure reads as `blocked / lookup_unavailable`. All IDs are decimal strings. The existing `confirm-customer` command is unchanged and re-decides everything under lock. There is no schema change and no migration.
+- **Web:** a Customer panel in the Inbox work item, with:
+  - the state and the reason in plain words;
+  - suggested and eligible customers as radio rows, with ambiguous names disabled;
+  - an explicit Confirm action, gated on `can_confirm`;
+  - refresh of the detail, the confirmation state and the lists after a confirmation;
+  - a re-read on refusal.
+- **Finding fixed in the web client:** Create and Update sent `parsed_data` as `approved_fields`. Its sender-derived `Customer` contradicts a confirmed different customer and was refused as `customer_mismatch`. They now send the server's authorized customer.
+- **Phones:** the Inbox grid used `1fr` below 960 px, which widened the page to its widest child (about 740 px on a phone). It is now `minmax(0, 1fr)`, CSS only.
+- **Tests:**
+  - `tests/integration/operations_inbox/test_ei1a_web_confirmation_state.py`
+  - `web/tests/customer-confirmation-panel.test.tsx`
+  - `web/e2e/inbox-customer-confirmation.spec.ts`
+  - `web/e2e/ei1a-integration-live.spec.ts`: the weak-customer test now confirms through the panel, and four live tests were added. The spec signs in once and reuses the session because of the API's 5-per-minute login limit.
+- **Next:** independent review, then owner decision on merge. PostgreSQL 17 certification still cannot run here (no Docker).
+
 ## DOC-ACCESS-01 web preview and download of load documents (2026-12-19)
 
 Branch `feat/doc-access-01` from master `9576012` (PR #37 merge). The owner accepted TMS-ARCH-03 in the same instruction; it is recorded with the reconciled roadmap in [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md).
