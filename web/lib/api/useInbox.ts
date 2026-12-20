@@ -9,9 +9,12 @@ import type {
   AttachmentSummary,
   CloseWorkItemRequest,
   CommandResult,
+  ConfirmCustomerRequest,
+  ConfirmCustomerResult,
   ConversationPage,
   CreateLoadRequest,
   CreateLoadResult,
+  CustomerConfirmationState,
   LinkLoadRequest,
   UpdateLoadRequest,
   UpdateLoadResult,
@@ -81,6 +84,24 @@ export function useInboxAttachments(id: EntityId | null) {
   });
 }
 
+// EI-1A-WEB-01: the server's customer authority for an email work item -
+// state, authorized customer and the records a confirmation may name now.
+// Hints only: confirm-customer re-decides everything under lock.
+export function useCustomerConfirmation(id: EntityId | null, search = "") {
+  const term = search.trim();
+  const params = term ? `?search=${encodeURIComponent(term)}` : "";
+  return useQuery({
+    queryKey: inboxKeys.customerConfirmation(id ?? "", term),
+    queryFn: ({ signal }) =>
+      apiClient.get<CustomerConfirmationState>(
+        `/api/v1/work-items/${encodeURIComponent(id ?? "")}/customer-confirmation${params}`,
+        signal,
+      ),
+    enabled: id !== null,
+    placeholderData: (previous) => previous,
+  });
+}
+
 // All four mutations invalidate the same shape: this work item's own
 // detail, the inbox lists/counts (queue membership may have changed),
 // and - for the two load-touching actions - the loads list/detail so the
@@ -89,6 +110,7 @@ function useInvalidateAfterAction(workItemId: EntityId) {
   const queryClient = useQueryClient();
   return (loadId?: EntityId | null) => {
     queryClient.invalidateQueries({ queryKey: inboxKeys.detail(workItemId) });
+    queryClient.invalidateQueries({ queryKey: inboxKeys.customerConfirmations(workItemId) });
     queryClient.invalidateQueries({ queryKey: inboxKeys.lists() });
     queryClient.invalidateQueries({ queryKey: [...inboxKeys.all, "counts"] });
     if (loadId != null) {
@@ -131,5 +153,25 @@ export function useCloseWorkItem(workItemId: EntityId) {
     mutationFn: (payload: CloseWorkItemRequest = { reason: "" }) =>
       apiClient.post<CommandResult>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/close`, payload),
     onSuccess: () => invalidate(),
+  });
+}
+
+// EI-1A-WEB-01: explicit customer confirmation. Refreshes this item's detail
+// (allowed actions), its confirmation state and the Inbox lists/counts on
+// success, and the confirmation state on refusal (stale or changed evidence).
+export function useConfirmCustomer(workItemId: EntityId) {
+  const invalidate = useInvalidateAfterAction(workItemId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: ConfirmCustomerRequest) =>
+      apiClient.post<ConfirmCustomerResult>(
+        `/api/v1/work-items/${encodeURIComponent(workItemId)}/confirm-customer`,
+        payload,
+      ),
+    onSuccess: () => invalidate(),
+    onError: () => {
+      queryClient.invalidateQueries({ queryKey: inboxKeys.customerConfirmations(workItemId) });
+      queryClient.invalidateQueries({ queryKey: inboxKeys.detail(workItemId) });
+    },
   });
 }

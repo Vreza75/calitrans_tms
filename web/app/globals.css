@@ -717,3 +717,96 @@ input {
   min-height: 44px;
   min-width: 96px;
 }
+
+/* EI-1A-WEB-01: customer confirmation panel. Rows are full-width,
+   touch-sized (44px) and wrap on narrow screens. */
+.inbox-customer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.inbox-customer__status {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.inbox-customer__id,
+.inbox-customer__meta,
+.inbox-customer__note {
+  font-size: 0.8rem;
+  color: color-mix(in srgb, var(--foreground) 60%, transparent);
+}
+
+.status-badge--ok {
+  border-color: #2f8f4e;
+}
+
+.status-badge--warn {
+  border-color: #b7791f;
+}
+
+.status-badge--error {
+  border-color: #c53030;
+}
+
+.inbox-customer__picker {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: 40rem;
+}
+
+.inbox-customer__picker input[type="search"] {
+  max-width: 100%;
+  min-height: 44px;
+}
+
+.inbox-customer__candidates {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  margin: 0;
+  padding: 0.25rem 0.5rem;
+  max-height: 20rem;
+  overflow-y: auto;
+}
+
+.inbox-customer__candidate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  padding: 0.25rem 0;
+  cursor: pointer;
+}
+
+.inbox-customer__candidate + .inbox-customer__candidate {
+  border-top: 1px solid var(--border);
+}
+
+.inbox-customer__candidate--disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.inbox-customer__candidate-name {
+  overflow-wrap: anywhere;
+}
+
+.inbox-customer__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.inbox-customer__buttons button,
+.inbox-customer > button {
+  min-height: 44px;
+}
+
+@media (max-width: 640px) {
+  .inbox-customer__buttons button {
+    flex: 1 1 100%;
+  }
+}
