@@ -857,10 +857,24 @@ export interface components {
             /** Last Message At */
             last_message_at: string | null;
         };
-        /** ConfirmCustomerIn */
+        /**
+         * ConfirmCustomerIn
+         * @description `customer` alone confirms by typed name (the original contract).
+         *     A selection from the customer-confirmation read model also sends the
+         *     record's exact id and the revision and evidence fingerprint the operator
+         *     saw - all three or none. With them the command confirms only that
+         *     record, only if `customer` is still its exact name, and only if nothing
+         *     changed since it was read (EI-1A-WEB-01-P2-CLOSURE).
+         */
         ConfirmCustomerIn: {
             /** Customer */
             customer: string;
+            /** Customer Id */
+            customer_id?: string | null;
+            /** Expected Revision */
+            expected_revision?: string | null;
+            /** Expected Evidence Fingerprint */
+            expected_evidence_fingerprint?: string | null;
         };
         /** ConfirmCustomerOut */
         ConfirmCustomerOut: {
@@ -882,6 +896,13 @@ export interface components {
              * @example 9007199254740993
              */
             confirmation_id: string;
+            /** Customer Id */
+            customer_id?: string | null;
+            /**
+             * Recorded
+             * @default true
+             */
+            recorded: boolean;
         };
         /** ConfirmationCandidateOut */
         ConfirmationCandidateOut: {
@@ -981,6 +1002,14 @@ export interface components {
             candidates_truncated: boolean;
             /** Can Confirm */
             can_confirm: boolean;
+            /**
+             * Confirmation Revision
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            confirmation_revision: string;
+            /** Evidence Fingerprint */
+            evidence_fingerprint: string;
         };
         /**
          * DocumentUploadOut

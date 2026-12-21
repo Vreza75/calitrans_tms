@@ -73,10 +73,17 @@ export function CustomerConfirmationPanel({ workItemId }: { workItemId: EntityId
     confirmedId !== null && state.state === "confirmed" && state.authorized_customer_id !== confirmedId;
 
   function handleConfirm() {
-    if (!selected) return;
+    if (!selected || !state) return;
     const target = selected.customer_id;
+    // The exact record and the exact state the operator is looking at: the
+    // server refuses the confirmation if either changed since (P2-01, P2-02).
     confirm.mutate(
-      { customer: selected.company_name },
+      {
+        customer: selected.company_name,
+        customer_id: selected.customer_id,
+        expected_revision: state.confirmation_revision,
+        expected_evidence_fingerprint: state.evidence_fingerprint,
+      },
       {
         onSuccess: () => {
           setConfirmedId(target);
@@ -151,6 +158,12 @@ export function CustomerConfirmationPanel({ workItemId }: { workItemId: EntityId
         </p>
       )}
 
+      {/* Outside the picker: a refusal re-reads the state, which may close the
+          picker (e.g. someone else confirmed); the reason must stay visible. */}
+      {confirm.isError && (
+        <p role="alert" className="field-error">{confirmErrorMessage(confirm.error)}</p>
+      )}
+
       {!state.can_confirm && (state.state === "needs_confirmation" || state.state === "stale") && (
         <p className="inline-status">Your role cannot confirm customers. Ask a dispatcher or manager.</p>
       )}
@@ -204,9 +217,6 @@ export function CustomerConfirmationPanel({ workItemId }: { workItemId: EntityId
           )}
           {state.candidates_truncated && (
             <p className="inline-status">Showing the first {state.candidates.length} customers. Type to narrow the list.</p>
-          )}
-          {confirm.isError && (
-            <p role="alert" className="field-error">{confirmErrorMessage(confirm.error)}</p>
           )}
           <div className="inbox-customer__buttons">
             <button type="button" disabled={!selected || confirm.isPending} onClick={handleConfirm}>

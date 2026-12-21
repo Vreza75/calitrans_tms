@@ -25,6 +25,7 @@ vi.mock("@/lib/auth/AuthContext", () => ({
 const ITEM = "9007199254740995"; // 2^53 + 3: not representable as a JavaScript number
 const ALPHA = "9007199254740993";
 const BETA = "9007199254740994";
+const FINGERPRINT = "a".repeat(64);
 
 function baseState(overrides: Partial<CustomerConfirmationState> = {}): CustomerConfirmationState {
   return {
@@ -44,6 +45,8 @@ function baseState(overrides: Partial<CustomerConfirmationState> = {}): Customer
     ],
     candidates_truncated: false,
     can_confirm: true,
+    confirmation_revision: "0",
+    evidence_fingerprint: FINGERPRINT,
     ...overrides,
   };
 }
@@ -104,7 +107,12 @@ describe("CustomerConfirmationPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm Adjacent Beta" }));
 
     await waitFor(() =>
-      expect(postMock).toHaveBeenCalledWith(`/api/v1/work-items/${ITEM}/confirm-customer`, { customer: "Adjacent Beta" }),
+      expect(postMock).toHaveBeenCalledWith(`/api/v1/work-items/${ITEM}/confirm-customer`, {
+        customer: "Adjacent Beta",
+        customer_id: BETA,
+        expected_revision: "0",
+        expected_evidence_fingerprint: FINGERPRINT,
+      }),
     );
     expect(await screen.findByText("Customer confirmed: Adjacent Beta.")).toBeInTheDocument();
     expect(screen.getByText(`#${BETA}`)).toBeInTheDocument();
@@ -131,6 +139,9 @@ describe("CustomerConfirmationPanel", () => {
   it.each([
     [409, "Email load action requires review (customer_evidence_mismatch).", "does not match the customer evidence"],
     [409, "Email load action requires review (customer_confirmation_stale).", "Confirm the customer again"],
+    [409, "Email load action requires review (customer_identity_changed).", "customer record changed while you were choosing"],
+    [409, "Email load action requires review (customer_confirmation_conflict).", "confirmed by someone else"],
+    [409, "Email load action requires review (customer_evidence_changed).", "email changed while you were choosing"],
     [403, "Your account is not currently authorized to confirm customers.", "not currently authorized"],
   ])("shows the refusal for HTTP %s", async (status, message, shown) => {
     const { ApiError } = await vi.importActual<typeof import("@/lib/api/client")>("@/lib/api/client");
@@ -139,6 +150,20 @@ describe("CustomerConfirmationPanel", () => {
     fireEvent.click(await screen.findByRole("radio", { name: /Adjacent Alpha/ }));
     fireEvent.click(screen.getByRole("button", { name: "Confirm Adjacent Alpha" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(shown);
+  });
+
+  it("keeps the refusal visible after the refreshed state closes the picker", async () => {
+    const { ApiError } = await vi.importActual<typeof import("@/lib/api/client")>("@/lib/api/client");
+    postMock.mockImplementation(async () => {
+      currentState = CONFIRMED_BETA; // someone else confirmed meanwhile
+      throw new ApiError(409, "Email load action requires review (customer_confirmation_conflict).");
+    });
+    renderWith(<CustomerConfirmationPanel workItemId={ITEM} />);
+    fireEvent.click(await screen.findByRole("radio", { name: /Adjacent Alpha/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Adjacent Alpha" }));
+    expect(await screen.findByText("Confirmed", { exact: true })).toBeInTheDocument();
+    expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("confirmed by someone else");
   });
 
   it("shows a verified customer with nothing to confirm", async () => {
@@ -150,6 +175,24 @@ describe("CustomerConfirmationPanel", () => {
     expect(await screen.findByText("Verified from email")).toBeInTheDocument();
     expect(screen.getByText(`#${ALPHA}`)).toBeInTheDocument();
     expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+  });
+
+  it("changes a confirmed customer against the revision the operator is looking at", async () => {
+    currentState = { ...CONFIRMED_BETA, confirmation_revision: "9007199254741001" };
+    postMock.mockResolvedValue({ ok: true, work_item_id: ITEM, customer: "Adjacent Alpha", evidence_status: "weak",
+      confirmation_id: "9007199254741002", customer_id: ALPHA, recorded: true });
+    renderWith(<CustomerConfirmationPanel workItemId={ITEM} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Change customer" }));
+    fireEvent.click(screen.getByRole("radio", { name: /Adjacent Alpha/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Adjacent Alpha" }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(`/api/v1/work-items/${ITEM}/confirm-customer`, {
+        customer: "Adjacent Alpha",
+        customer_id: ALPHA,
+        expected_revision: "9007199254741001",
+        expected_evidence_fingerprint: FINGERPRINT,
+      }),
+    );
   });
 
   it("lets a confirmed customer be changed only on request", async () => {

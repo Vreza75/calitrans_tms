@@ -14,6 +14,9 @@ const REASON_MESSAGES: Record<string, string> = {
   customer_evidence_mismatch: "That customer does not match the customer evidence in this email.",
   customer_mismatch: "This action names a different customer than the confirmed one.",
   lookup_unavailable: "Customer records are unavailable right now. Try again shortly.",
+  customer_identity_changed: "That customer record changed while you were choosing. Review the list and choose again.",
+  customer_confirmation_conflict: "The customer was confirmed by someone else while you were choosing. Review the current customer before changing it.",
+  customer_evidence_changed: "The email changed while you were choosing. Review the customer evidence and choose again.",
   customer_master_busy: "Customer records are being changed. Try again in a moment.",
   customer_master_guard_unavailable: "Customer protection is unavailable, so customer actions are refused. Contact an administrator.",
 };
