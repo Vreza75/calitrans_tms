@@ -1029,7 +1029,10 @@ client consumes the route yet (the Web confirmation UI is EI-1A-WEB-01).
   read-only `GET /work-items/{id}/customer-confirmation` built from
   `resolve_customer_authority`, `resolve_label_identity` and
   `confirmation_ineligibility`, plus the Inbox Customer panel. The live
-  browser spec now confirms through the panel.
+  browser spec now confirms through the panel. P2 closure (2026-12-21):
+  selections bind the customer ID, the observed confirmation revision and
+  the evidence fingerprint; the read path rechecks the current account;
+  identical retries are idempotent.
 - *Certification:* the canonical PostgreSQL 17 wrapper cannot run here (no
   Docker daemon). These runs used disposable PostgreSQL 16.
 - *P3 (separate):* a later email resets an approved draft's state.

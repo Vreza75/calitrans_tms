@@ -1,5 +1,16 @@
 # Session Handoff
 
+## EI-1A-WEB-01-P2-CLOSURE (2026-12-21)
+
+The independent review of PR #39 at `1d9c33f` returned HOLD with P2-01, P2-02, P2-03 and P3-01. Each was reproduced on that head with its own API, then closed with no schema change:
+
+- **P2-01, stable identity.** `confirm-customer` accepts a *selection*: `customer_id`, `expected_revision` and `expected_evidence_fingerprint`, all three or none. Under the existing locks, the selected record is read by ID. The request is refused with `customer_identity_changed` unless `customer` is still that record's exact name and that name still identifies only that record. A rename, or an old name given to another record, can't redirect the confirmation.
+- **P2-02, concurrency.** The read model returns `confirmation_revision` (the latest confirmation ID, or "0" when none) and `evidence_fingerprint` (the existing `evidence_fingerprint`). Both are checked inside the confirm transaction, after the work-item row lock, which serializes confirmations. A mismatch is refused with `customer_confirmation_conflict` or `customer_evidence_changed`, and the current confirmation is kept.
+- **P2-03, current account.** The read path share-locks and re-reads the account with `lock_current_account`. A disabled or unknown account gets 403. An account whose current role can't confirm gets no candidates and `can_confirm: false`.
+- **P3-01, idempotent retries.** A request with the same customer ID, evidence fingerprint and actor as the latest confirmation returns it (`recorded: false`) instead of adding history. A different customer, changed evidence or a different actor is still recorded.
+- **Contract:** a `customer`-only request keeps the original typed-name contract. `test_ei1a_customer_identity.py::test_client_supplied_customer_id_and_role_are_ignored` asserted that a stray `customer_id` was ignored. It now asserts that one can't steer the confirmation (422 alone, 409 when mismatched), and it was renamed.
+- **Web:** the panel sends the full selection from the state on screen and has wording for the three new reasons. A refusal now stays visible after the refreshed state closes the picker. This was found by the two-operator browser test.
+
 ## EI-1A-WEB-01 Web customer confirmation (2026-12-20)
 
 Branch `feat/ei-1a-web-01` from master `7859e56` (PR #38 merge). Follows [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md).
