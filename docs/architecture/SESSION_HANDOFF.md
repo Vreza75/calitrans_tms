@@ -1,5 +1,18 @@
 # Session Handoff
 
+## EI-1A-WEB-01-FINAL-CLOSURE (2026-12-21)
+
+The owner decided to make the protected confirmation contract mandatory and to close the three remaining P3s from the P2 review.
+
+- **Mandatory contract.** `POST /work-items/{id}/confirm-customer` requires `customer` (the name exactly as presented), `customer_id`, `expected_revision` and `expected_evidence_fingerprint`. A missing or incomplete request gets 422. `confirm_work_item_customer` requires the same values, and the name-only path is gone.
+  - Callers: the API router is the only production caller (the Web Inbox uses it). There are no Streamlit, service, worker or script callers.
+  - The integration tests now build the request with `harness.protected_confirmation()` / `protected_confirmation_kwargs()`, which reproduce what the Web client sends.
+  - Tests whose point was that a variant spelling (case, whitespace, NFD) confirms the canonical record now assert that it is refused (`customer_identity_changed`) and that the exact presented name binds. Ambiguity is still refused (`customer_ambiguous`).
+- **R-02.** The identical-retry shortcut also requires the latest confirmation's recorded role to still grant confirmation, as `resolve_customer_authority` does; otherwise the request is recorded anew.
+- **R-03.** The panel binds the chosen customer to the revision and fingerprint on screen *when it was chosen*. Confirm sends that snapshot, never a refreshed one. If the item changes afterwards, the panel says so and the server refuses the stale choice.
+- **R-04.** The confirmation-state tests clear the customer master per test (it is not among the harness's reset tables), and the exact-set candidate assertions are restored.
+- **Unchanged:** current-account authorization (read path and command), transactional validation, customer-master locking, idempotency. There is no schema change.
+
 ## EI-1A-WEB-01-P2-CLOSURE (2026-12-21)
 
 The independent review of PR #39 at `1d9c33f` returned HOLD with P2-01, P2-02, P2-03 and P3-01. Each was reproduced on that head with its own API, then closed with no schema change:

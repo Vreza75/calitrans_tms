@@ -1032,7 +1032,8 @@ client consumes the route yet (the Web confirmation UI is EI-1A-WEB-01).
   browser spec now confirms through the panel. P2 closure (2026-12-21):
   selections bind the customer ID, the observed confirmation revision and
   the evidence fingerprint; the read path rechecks the current account;
-  identical retries are idempotent.
+  identical retries are idempotent. Final closure (2026-12-21): the
+  selection is mandatory - there is no name-only confirmation.
 - *Certification:* the canonical PostgreSQL 17 wrapper cannot run here (no
   Docker daemon). These runs used disposable PostgreSQL 16.
 - *P3 (separate):* a later email resets an approved draft's state.
