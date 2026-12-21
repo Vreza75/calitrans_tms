@@ -168,7 +168,8 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
         )}
       </section>
 
-      <CustomerConfirmationPanel workItemId={workItemId} />
+      {/* key: a choice and its captured state never carry over to another work item. */}
+      <CustomerConfirmationPanel key={workItemId} workItemId={workItemId} />
 
       <section aria-label="Actions" className="inbox-actions">
         <h3>Actions</h3>

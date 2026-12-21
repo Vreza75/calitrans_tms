@@ -219,6 +219,56 @@ describe("CustomerConfirmationPanel", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("confirmed by someone else");
   });
 
+  it("after a refusal, clears the choice, keeps the reason, and re-chooses the same customer on refreshed state", async () => {
+    const { ApiError } = await vi.importActual<typeof import("@/lib/api/client")>("@/lib/api/client");
+    postMock.mockImplementationOnce(async () => {
+      currentState = baseState({ confirmation_revision: "9007199254741007", evidence_fingerprint: "c".repeat(64) });
+      throw new ApiError(409, "Email load action requires review (customer_evidence_changed).");
+    });
+    renderWith(<CustomerConfirmationPanel workItemId={ITEM} />);
+    fireEvent.click(await screen.findByRole("radio", { name: /Adjacent Beta/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Adjacent Beta" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("email changed while you were choosing");
+    await waitFor(() => expect(screen.getByRole("radio", { name: /Adjacent Beta/ })).not.toBeChecked());
+    expect(screen.getByRole("button", { name: "Confirm customer" })).toBeDisabled();
+
+    postMock.mockResolvedValueOnce({ ok: true, work_item_id: ITEM, customer: "Adjacent Beta", evidence_status: "weak",
+      confirmation_id: "9007199254741008", customer_id: BETA, recorded: true });
+    fireEvent.click(screen.getByRole("radio", { name: /Adjacent Beta/ }));
+    expect(screen.getByRole("alert")).toHaveTextContent("email changed while you were choosing");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Adjacent Beta" }));
+    await waitFor(() => expect(postMock).toHaveBeenCalledTimes(2));
+    expect(postMock.mock.calls[1][1]).toEqual({
+      customer: "Adjacent Beta",
+      customer_id: BETA,
+      expected_revision: "9007199254741007",
+      expected_evidence_fingerprint: "c".repeat(64),
+    });
+  });
+
+  it("re-choosing the checked customer after the item changed recaptures the current state", async () => {
+    postMock.mockResolvedValue({ ok: true, work_item_id: ITEM, customer: "Adjacent Beta", evidence_status: "weak",
+      confirmation_id: "9007199254741009", customer_id: BETA, recorded: true });
+    renderWith(<CustomerConfirmationPanel workItemId={ITEM} />);
+    fireEvent.click(await screen.findByRole("radio", { name: /Adjacent Beta/ }));
+    currentState = baseState({ confirmation_revision: "9007199254741010", evidence_fingerprint: "d".repeat(64) });
+    fireEvent.change(screen.getByLabelText("Find a customer"), { target: { value: "Adjacent" } });
+    expect(await screen.findByText(/This item changed after you chose Adjacent Beta/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: /Adjacent Beta/ }));
+    expect(screen.queryByText(/This item changed after you chose/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Adjacent Beta" }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(`/api/v1/work-items/${ITEM}/confirm-customer`, {
+        customer: "Adjacent Beta",
+        customer_id: BETA,
+        expected_revision: "9007199254741010",
+        expected_evidence_fingerprint: "d".repeat(64),
+      }),
+    );
+  });
+
   it("lets a confirmed customer be changed only on request", async () => {
     currentState = CONFIRMED_BETA;
     renderWith(<CustomerConfirmationPanel workItemId={ITEM} />);
@@ -304,6 +354,36 @@ describe("WorkItemDetail load actions after confirmation", () => {
         approved_fields: { Customer: "Adjacent Beta", "Booking Number": "EIW-1" },
       }),
     );
+  });
+
+  it("does not carry a customer choice over to another work item", async () => {
+    const OTHER = "9007199254740996";
+    currentState = baseState();
+    routeGets({
+      [`/work-items/${ITEM}`]: detail,
+      [`/work-items/${OTHER}`]: { ...detail, id: OTHER, source_subject: "Other booking" },
+      "/conversation?page=1&page_size=50": { messages: [], page: 1, page_size: 50, total_items: 0, total_pages: 1 },
+      "/attachments": { current: [], prior: [] },
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const at = (id: string) => <QueryClientProvider client={queryClient}><WorkItemDetail workItemId={id} /></QueryClientProvider>;
+    // Visit the other item first so it is cached: switching back then keeps
+    // the detail view mounted (the case where a choice used to carry over).
+    const view = render(at(OTHER));
+    expect(await screen.findByRole("heading", { name: "Other booking" })).toBeInTheDocument();
+    await screen.findByRole("radio", { name: /Adjacent Beta/ });
+    view.rerender(at(ITEM));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Other booking" })).not.toBeInTheDocument());
+    fireEvent.click(await screen.findByRole("radio", { name: /Adjacent Beta/ }));
+    expect(screen.getByRole("button", { name: "Confirm Adjacent Beta" })).toBeEnabled();
+
+    view.rerender(at(OTHER));
+    expect(await screen.findByRole("heading", { name: "Other booking" })).toBeInTheDocument();
+    const beta = await screen.findByRole("radio", { name: /Adjacent Beta/ });
+    expect(beta).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Confirm customer" })).toBeDisabled();
+    expect(screen.queryByText(/This item changed after you chose/)).not.toBeInTheDocument();
+    expect(postMock).not.toHaveBeenCalled();
   });
 
   it("explains a customer refusal on Create Load instead of the generic conflict notice", async () => {

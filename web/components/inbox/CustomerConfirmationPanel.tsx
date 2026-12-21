@@ -115,6 +115,10 @@ export function CustomerConfirmationPanel({ workItemId }: { workItemId: EntityId
           setSearchInput("");
           setSearch("");
         },
+        // A refused choice is spent: clear it so the operator can choose again
+        // (the same customer included) from the refreshed state. The refusal
+        // stays visible through confirm.error until the next attempt.
+        onError: () => setSelection(null),
       },
     );
   }
@@ -227,6 +231,9 @@ export function CustomerConfirmationPanel({ workItemId }: { workItemId: EntityId
                     checked={selectedId === candidate.customer_id}
                     disabled={!candidate.selectable || confirm.isPending}
                     onChange={() => choose(candidate)}
+                    // Re-choosing an already-checked customer (after the item
+                    // changed) recaptures the current revision and evidence.
+                    onClick={() => choose(candidate)}
                   />
                   <span className="inbox-customer__candidate-name">{candidate.company_name}</span>
                   {candidate.suggested && <span className="status-badge">Suggested</span>}
