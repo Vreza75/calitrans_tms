@@ -236,3 +236,53 @@ test("EI-1A-WEB-01: adjacent BIGINT work items and customers stay exact end to e
   await openWorkItem(page, intakes[0]);
   await expect(panel.getByText("Needs confirmation")).toBeVisible();
 });
+
+// EI-1A-WEB-01-P2-CLOSURE: the selection is bound to the exact record and the
+// state the operator saw, end to end through the real API and PostgreSQL.
+test("P2-01: a customer renamed and its name reassigned while choosing cannot redirect the confirmation", async ({ page }) => {
+  const { intakes, customers } = seed<{ intakes: string[]; customers: { id: string; name: string }[] }>("scenario", "adjacent_ids");
+  await login(page);
+  await openWorkItem(page, intakes[0]);
+  const panel = page.getByRole("region", { name: "Customer confirmation" });
+  const [target] = customers;
+  await panel.locator(`input[type=radio][value="${target.id}"]`).check();
+
+  seed("rename-customer", target.id, `${target.name} Former`);
+  const { customer_id: impostor } = seed<{ customer_id: string }>("add-customer", target.name);
+  const response = page.waitForResponse((r) => r.url().endsWith(`/work-items/${intakes[0]}/confirm-customer`));
+  await panel.getByRole("button", { name: `Confirm ${target.name}` }).click();
+  expect((await response).status()).toBe(409);
+  await expect(panel.getByRole("alert")).toContainText("customer record changed while you were choosing");
+  expect(seed<{ history: unknown[] }>("confirmation-history", intakes[0]).history).toEqual([]);
+
+  // The refreshed list shows the new record under that name; choosing it binds its own id.
+  await expect(panel.locator(`input[type=radio][value="${impostor}"]`)).toHaveCount(1);
+  await panel.locator(`input[type=radio][value="${impostor}"]`).check();
+  await panel.getByRole("button", { name: `Confirm ${target.name}` }).click();
+  await expect(panel.getByText(`Customer confirmed: ${target.name}.`)).toBeVisible();
+  expect(seed<{ history: { customer_id: string }[] }>("confirmation-history", intakes[0]).history.map((h) => h.customer_id))
+    .toEqual([impostor]);
+});
+
+test("P2-02: two operators confirming from the same view record exactly one confirmation", async ({ page, context }) => {
+  const { intake } = seed<{ intake: number }>("scenario", "weak_other_customer");
+  await login(page);
+  const other = await context.newPage();
+  await login(other); // session storage is per tab: reuse the signed-in session
+  await openWorkItem(page, intake);
+  await openWorkItem(other, intake);
+  const first = page.getByRole("region", { name: "Customer confirmation" });
+  const second = other.getByRole("region", { name: "Customer confirmation" });
+  await second.getByRole("radio", { name: /^Synthetic EI Shipper\b/ }).check();
+
+  await confirmInBrowser(page, intake, "Synthetic EI Consignee");
+  const response = other.waitForResponse((r) => r.url().endsWith(`/work-items/${intake}/confirm-customer`));
+  await second.getByRole("button", { name: "Confirm Synthetic EI Shipper" }).click();
+  expect((await response).status()).toBe(409);
+  await expect(second.getByRole("alert")).toContainText("confirmed by someone else");
+  await expect(second.getByText("Confirmed", { exact: true })).toBeVisible();
+  await expect(second.getByText("Synthetic EI Consignee", { exact: true })).toBeVisible();
+  expect(seed<{ history: unknown[] }>("confirmation-history", String(intake)).history).toHaveLength(1);
+  await expect(first.getByText("Confirmed", { exact: true })).toBeVisible();
+  await other.close();
+});

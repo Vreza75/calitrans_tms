@@ -11,6 +11,7 @@ const ITEM = "9007199254740995"; // 2^53 + 3
 const OTHER_ITEM = "9007199254740996"; // adjacent: the same JavaScript number as ITEM
 const ALPHA = "9007199254740993";
 const BETA = "9007199254740994";
+const FINGERPRINT = "f".repeat(64);
 
 const DISPATCHER = { email: "dispatcher@calitrans.test", display_name: "Dispatcher", role: "dispatcher", permissions: ["work_item:manage"] };
 const VIEWER = { email: "viewer@calitrans.test", display_name: "Viewer", role: "manager", permissions: [] as string[] };
@@ -28,14 +29,15 @@ function needsConfirmation(id: string, overrides: Partial<State> = {}): State {
   return {
     work_item_id: id, applicable: true, state: "needs_confirmation", reason: "customer_unconfirmed",
     evidence_status: "weak", evidence_customer: "Example", authorized_customer_id: null, authorized_customer: null,
-    latest_confirmation: null, candidates: CANDIDATES, candidates_truncated: false, can_confirm: true, ...overrides,
+    latest_confirmation: null, candidates: CANDIDATES, candidates_truncated: false, can_confirm: true,
+    confirmation_revision: "0", evidence_fingerprint: FINGERPRINT, ...overrides,
   };
 }
 
 function confirmedAs(id: string, candidate: Candidate): State {
   return needsConfirmation(id, {
     state: "confirmed", reason: "server_confirmation", authorized_customer_id: candidate.customer_id,
-    authorized_customer: candidate.company_name,
+    authorized_customer: candidate.company_name, confirmation_revision: "9007199254741001",
     latest_confirmation: { confirmation_id: "9007199254741001", customer_id: candidate.customer_id,
       customer: candidate.company_name, actor: DISPATCHER.email, confirmed_at: "2026-12-20T13:00:00Z", current: true },
   });
@@ -83,13 +85,23 @@ async function mockBackend(page: Page, me = DISPATCHER, initial?: Map<string, St
   });
   await page.route(/\/api\/v1\/work-items\/\d+\/confirm-customer$/, async (route) => {
     const id = idFrom(route.request());
-    const body = route.request().postDataJSON() as { customer: string };
+    const body = route.request().postDataJSON() as {
+      customer: string; customer_id: string; expected_revision: string; expected_evidence_fingerprint: string;
+    };
     backend.confirmRequests.push({ path: new URL(route.request().url()).pathname, body });
     const override = backend.confirmReply?.(id, body.customer);
     if (override) return route.fulfill({ status: override.status, json: override.body });
-    const candidate = backend.states.get(id)!.candidates.find((c) => c.company_name === body.customer)!;
+    // Behaves like the server's selection checks (P2-01, P2-02).
+    const current = backend.states.get(id)!;
+    const candidate = current.candidates.find((c) => c.customer_id === body.customer_id);
+    const conflict = (reason: string) =>
+      route.fulfill({ status: 409, json: { error: { code: "CONFLICT", message: `Email load action requires review (${reason}).`, details: {} } } });
+    if (!candidate || candidate.company_name !== body.customer) return conflict("customer_identity_changed");
+    if (body.expected_revision !== current.confirmation_revision) return conflict("customer_confirmation_conflict");
+    if (body.expected_evidence_fingerprint !== current.evidence_fingerprint) return conflict("customer_evidence_changed");
     backend.states.set(id, confirmedAs(id, candidate));
-    return route.fulfill({ json: { ok: true, work_item_id: id, customer: candidate.company_name, evidence_status: "weak", confirmation_id: "9007199254741001" } });
+    return route.fulfill({ json: { ok: true, work_item_id: id, customer: candidate.company_name, evidence_status: "weak",
+      confirmation_id: "9007199254741001", customer_id: candidate.customer_id, recorded: true } });
   });
   await page.route(/\/api\/v1\/work-items\/\d+\/create-load$/, (route) => {
     backend.createRequests.push({ path: new URL(route.request().url()).pathname, body: route.request().postDataJSON() });
@@ -130,7 +142,10 @@ test("an operator confirms the correct customer; the item refreshes and Create L
   await expect(panel(page).getByText("Customer confirmed: Adjacent Beta.")).toBeVisible();
   await expect(panel(page).getByText("Confirmed", { exact: true })).toBeVisible();
   await expect(panel(page).getByText(`#${BETA}`)).toBeVisible();
-  expect(backend.confirmRequests).toEqual([{ path: `/api/v1/work-items/${ITEM}/confirm-customer`, body: { customer: "Adjacent Beta" } }]);
+  expect(backend.confirmRequests).toEqual([{
+    path: `/api/v1/work-items/${ITEM}/confirm-customer`,
+    body: { customer: "Adjacent Beta", customer_id: BETA, expected_revision: "0", expected_evidence_fingerprint: FINGERPRINT },
+  }]);
   await expect.poll(() => backend.detailGets.get(ITEM) ?? 0).toBeGreaterThan(detailGetsBefore);
 
   await page.getByRole("region", { name: "Actions" }).getByRole("button", { name: "Create Load" }).click();
@@ -168,6 +183,32 @@ test("an ineligible selection is refused with the reason and the state is re-rea
   await expect(panel(page).getByRole("alert")).toHaveText("That customer does not match the customer evidence in this email.");
   await expect.poll(reads).toBeGreaterThan(before);
   expect(backend.states.get(ITEM)!.state).toBe("needs_confirmation");
+});
+
+test("a second operator's confirmation from the same view is refused and shows the first one's choice", async ({ browser }) => {
+  const shared = new Map([[ITEM, needsConfirmation(ITEM)]]);
+  const first = await browser.newPage();
+  const second = await browser.newPage();
+  const backends = [await mockBackend(first, DISPATCHER, shared), await mockBackend(second, DISPATCHER, shared)];
+  await openItem(first, DISPATCHER, ITEM);
+  await openItem(second, DISPATCHER, ITEM);
+
+  await panel(first).getByRole("radio", { name: /Adjacent Beta/ }).check();
+  await panel(first).getByRole("button", { name: "Confirm Adjacent Beta" }).click();
+  await expect(panel(first).getByText("Customer confirmed: Adjacent Beta.")).toBeVisible();
+
+  await panel(second).getByRole("radio", { name: /Adjacent Alpha/ }).check();
+  await panel(second).getByRole("button", { name: "Confirm Adjacent Alpha" }).click();
+  await expect(panel(second).getByRole("alert")).toHaveText(/confirmed by someone else/);
+  await expect(panel(second).getByText("Confirmed", { exact: true })).toBeVisible();
+  await expect(panel(second).getByText(`#${BETA}`)).toBeVisible();
+  // The refreshed state closes the picker; the reason stays on screen.
+  await expect(panel(second).getByRole("radio")).toHaveCount(0);
+  await expect(panel(second).getByRole("alert")).toHaveText(/confirmed by someone else/);
+  expect(shared.get(ITEM)!.authorized_customer_id).toBe(BETA);
+  expect(backends[1].confirmRequests[0].body).toMatchObject({ customer_id: ALPHA, expected_revision: "0" });
+  await first.close();
+  await second.close();
 });
 
 test("an unauthorized account is refused by the server and sees why", async ({ page }) => {

@@ -156,6 +156,27 @@ def touch_intake(engine, intake):
     return {"touched": str(intake)}
 
 
+def rename_customer(engine, customer_id, new_name):
+    with engine.begin() as conn:
+        conn.execute(text("update customers set company_name = :n where id = :i"), {"n": new_name, "i": int(customer_id)})
+    return {"renamed": str(customer_id)}
+
+
+def add_customer(engine, name):
+    with engine.begin() as conn:
+        new_id = conn.execute(text("insert into customers (company_name) values (:n) returning id"), {"n": name}).scalar_one()
+    return {"customer_id": str(new_id)}
+
+
+def confirmation_history(engine, intake):
+    with engine.connect() as conn:
+        rows = conn.execute(text("""
+            select id, metadata->>'customer_id' as customer_id from dispatcher_actions
+            where intake_id = :i and action_type = 'work_item_customer_confirmed' order by id
+        """), {"i": int(intake)}).mappings().all()
+    return {"history": [{k: str(v) for k, v in row.items()} for row in rows]}
+
+
 def confirmation_for(engine, intake):
     with engine.connect() as conn:
         row = conn.execute(text("""
@@ -214,6 +235,12 @@ def main(argv):
             out = touch_intake(engine, args[0])
         elif command == "confirmation-for":
             out = confirmation_for(engine, args[0])
+        elif command == "confirmation-history":
+            out = confirmation_history(engine, args[0])
+        elif command == "rename-customer":
+            out = rename_customer(engine, args[0], args[1])
+        elif command == "add-customer":
+            out = add_customer(engine, args[0])
         else:
             raise SystemExit(f"unknown command {command}")
     print(json.dumps(out, default=str))
