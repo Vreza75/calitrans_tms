@@ -3,7 +3,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from api.schemas.identifiers import BigIntIdIn, BigIntIdOut
 
@@ -204,7 +205,25 @@ class LinkLoadIn(BaseModel):
 
 
 class ConfirmCustomerIn(BaseModel):
-    customer: str
+    """A protected selection from the customer-confirmation read model, all
+    fields required (EI-1A-WEB-01-FINAL-CLOSURE; there is no name-only
+    confirmation): the record's exact id, its name exactly as presented,
+    and the confirmation revision and evidence fingerprint the operator
+    saw. The command confirms only that record, only if `customer` is still
+    its exact name, and only if nothing changed since it was read."""
+
+    customer: str = Field(min_length=1)
+    customer_id: BigIntIdIn
+    expected_revision: BigIntIdIn
+    expected_evidence_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _revision_not_negative(self) -> "ConfirmCustomerIn":
+        # PydanticCustomError carries no exception object in its context, so
+        # the 422 envelope can serialize it.
+        if self.expected_revision < 0:
+            raise PydanticCustomError("revision_negative", "expected_revision must not be negative.")
+        return self
 
 
 class ConfirmCustomerOut(BaseModel):
@@ -213,6 +232,56 @@ class ConfirmCustomerOut(BaseModel):
     customer: str
     evidence_status: str
     confirmation_id: BigIntIdOut  # dispatcher_actions.id (bigserial)
+    customer_id: BigIntIdOut | None = None  # the confirmed customers.id
+    recorded: bool = True  # False: an identical retry returned the existing confirmation
+
+
+class ConfirmationCandidateOut(BaseModel):
+    customer_id: BigIntIdOut  # customers.id (bigserial)
+    company_name: str
+    suggested: bool
+    selectable: bool
+
+
+class RecordedConfirmationOut(BaseModel):
+    confirmation_id: BigIntIdOut  # dispatcher_actions.id (bigserial)
+    customer_id: BigIntIdOut | None
+    customer: str
+    actor: str
+    confirmed_at: datetime | None
+    current: bool
+
+
+class CustomerConfirmationStateOut(BaseModel):
+    """EI-1A-WEB-01 read model. state: verified, confirmed,
+    needs_confirmation, stale, blocked or not_applicable; reason is the
+    canonical authority basis. Hints only: confirm-customer re-decides."""
+
+    work_item_id: BigIntIdOut
+    applicable: bool
+    state: str
+    reason: str
+    evidence_status: str
+    evidence_customer: str
+    authorized_customer_id: BigIntIdOut | None
+    authorized_customer: str | None
+    latest_confirmation: RecordedConfirmationOut | None
+    candidates: list[ConfirmationCandidateOut]
+    candidates_truncated: bool
+    can_confirm: bool
+    # Send both back with a selection: the latest confirmation's id ("0"
+    # when none) and the evidence fingerprint this state was read against.
+    confirmation_revision: BigIntIdOut
+    evidence_fingerprint: str
+
+    @classmethod
+    def from_domain(cls, state) -> "CustomerConfirmationStateOut":
+        data = dict(state.__dict__)
+        data["latest_confirmation"] = (
+            RecordedConfirmationOut(**state.latest_confirmation.__dict__) if state.latest_confirmation else None
+        )
+        data["candidates"] = [ConfirmationCandidateOut(**c.__dict__) for c in state.candidates]
+        return cls(**data)
 
 
 class CommandResultOut(BaseModel):

@@ -5,12 +5,15 @@ import { useState } from "react";
 import {
   useCloseWorkItem,
   useCreateLoadFromWorkItem,
+  useCustomerConfirmation,
   useInboxAttachments,
   useInboxConversation,
   useInboxDetail,
   useLinkWorkItemToLoad,
   useUpdateLoadFromWorkItem,
 } from "@/lib/api/useInbox";
+import { CustomerConfirmationPanel } from "@/components/inbox/CustomerConfirmationPanel";
+import { customerReasonMessage, reasonFromError } from "@/components/inbox/customerAuthority";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { ApiError, openAttachment } from "@/lib/api/client";
 import { type EntityId, parseEntityId } from "@/lib/api/identifiers";
@@ -21,6 +24,9 @@ const WORK_ITEM_MANAGE = "work_item:manage";
 // exception text - api/errors.py's envelope already carries a safe
 // message, but a 409/403/404 still deserve a workflow-specific one here.
 function actionErrorMessage(error: unknown): string {
+  // EI-1A-WEB-01: a customer-authority refusal says what to do next.
+  const customerReason = customerReasonMessage(reasonFromError(error));
+  if (customerReason) return customerReason;
   if (error instanceof ApiError) {
     if (error.status === 409) return "This item changed since you loaded it. Refreshing current state.";
     if (error.status === 403) return "You don't have permission to perform this action.";
@@ -37,6 +43,7 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
   const { data: detail, isLoading, isError } = useInboxDetail(workItemId);
   const { data: conversation } = useInboxConversation(workItemId);
   const { data: attachments } = useInboxAttachments(workItemId);
+  const { data: customerState } = useCustomerConfirmation(workItemId);
 
   const createLoad = useCreateLoadFromWorkItem(workItemId);
   const updateLoad = useUpdateLoadFromWorkItem(workItemId);
@@ -57,6 +64,14 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
   // value if any, otherwise the server's matched_load_id string.
   const updateTarget = parseEntityId(updateLoadId || detail.matched_load_id);
   const linkTarget = parseEntityId(linkLoadId);
+  // EI-1A-WEB-01: the parsed Customer may be sender-derived and would
+  // contradict a confirmed customer (refused as customer_mismatch). Send the
+  // server's authorized customer instead; with none, send what was parsed
+  // and let the command refuse it.
+  const approvedFields =
+    customerState?.applicable && customerState.authorized_customer
+      ? { ...detail.parsed_data, Customer: customerState.authorized_customer }
+      : detail.parsed_data;
   const anyActionError = createLoad.error ?? updateLoad.error ?? linkLoad.error ?? closeItem.error ?? attachmentError;
 
   async function handleOpenAttachment(attachmentRef: string) {
@@ -153,6 +168,9 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
         )}
       </section>
 
+      {/* key: a choice and its captured state never carry over to another work item. */}
+      <CustomerConfirmationPanel key={workItemId} workItemId={workItemId} />
+
       <section aria-label="Actions" className="inbox-actions">
         <h3>Actions</h3>
         {!canManage && <p className="inline-status">Your role does not have permission to act on work items.</p>}
@@ -163,7 +181,7 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
             <button
               type="button"
               disabled={!canManage || pending}
-              onClick={() => createLoad.mutate({ approved_fields: detail.parsed_data })}
+              onClick={() => createLoad.mutate({ approved_fields: approvedFields })}
             >
               Create Load
             </button>
@@ -194,7 +212,7 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
                   updateTarget !== null &&
                   updateLoad.mutate({
                     load_id: updateTarget,
-                    approved_fields: detail.parsed_data,
+                    approved_fields: approvedFields,
                     fill_blank_only: fillBlankOnly,
                   })
                 }

@@ -49,6 +49,12 @@ export type UpdateLoadResult = Schemas["UpdateLoadOut"];
 export type LinkLoadRequest = Schemas["LinkLoadIn"];
 export type CloseWorkItemRequest = Schemas["CloseWorkItemIn"];
 
+// EI-1A-WEB-01: customer confirmation.
+export type CustomerConfirmationState = Schemas["CustomerConfirmationStateOut"];
+export type ConfirmationCandidate = Schemas["ConfirmationCandidateOut"];
+export type ConfirmCustomerRequest = Schemas["ConfirmCustomerIn"];
+export type ConfirmCustomerResult = Schemas["ConfirmCustomerOut"];
+
 // The FastAPI error envelope every response from api/errors.py uses -
 // {"error": {"code", "message", "details"}} - never {"detail": ...}.
 export type ApiErrorEnvelope = {

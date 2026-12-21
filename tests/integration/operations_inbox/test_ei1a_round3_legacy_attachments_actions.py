@@ -31,6 +31,7 @@ from tests.integration.operations_inbox.test_ei1a_provenance_attachments_routing
     _state,
     _update,
 )
+from tests.integration.operations_inbox.harness import protected_confirmation
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -52,7 +53,7 @@ def _legacy(revision, env, body, **kwargs):
 
 
 def _confirm(env, intake, customer):
-    return env.post(intake, "confirm-customer", {"customer": customer})
+    return env.post(intake, "confirm-customer", protected_confirmation(intake, customer))
 
 
 # --- F1: legacy provenance ---------------------------------------------------

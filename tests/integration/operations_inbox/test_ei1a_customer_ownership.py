@@ -26,6 +26,7 @@ from tests.integration.operations_inbox.test_ei1a_customer_identity import (  # 
     _weak_update,
     env,
 )
+from tests.integration.operations_inbox.harness import protected_confirmation, protected_confirmation_kwargs
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -43,7 +44,7 @@ def _confirmed_update(env, confirm, load_customer, *, fields=None, route="update
     booking = _booking()
     load = env.load(booking, load_customer)
     intake = env.intake(_weak_update(booking))
-    confirmed = env.post(intake, "confirm-customer", {"customer": confirm})
+    confirmed = env.post(intake, "confirm-customer", protected_confirmation(intake, confirm))
     assert confirmed.status_code == 200, confirmed.text
     return intake, load, booking
 
@@ -119,7 +120,7 @@ def test_missing_or_unresolved_load_ownership_is_rejected(env, load_customer):
             values (:b, 'MSCU1234567', :c, 'Booking Verified') returning id
         """), {"b": booking, "c": load_customer}).scalar_one()
     intake = env.intake(_weak_update(booking))
-    assert env.post(intake, "confirm-customer", {"customer": "Gulf Coast Retail Distribution"}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, "Gulf Coast Retail Distribution")).status_code == 200
     env.blocked(lambda: _update(env, intake, load), 409)
 
 
@@ -173,7 +174,7 @@ def test_nbsp_and_regular_space_labels_are_conflicting(env):
     load = env.load(booking, NBSP_A)
     intake = _document_labeled_intake(env, booking, NBSP_A, SPACE_B)
     env.blocked(lambda: _update(env, intake, load), 409, "conflicting_customer")
-    env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": NBSP_A}), 409, "conflicting_customer")
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, NBSP_A)), 409, "conflicting_customer")
 
 
 def test_historical_email_body_nbsp_label_needs_dispatcher_confirmation(env):
@@ -188,7 +189,7 @@ def test_historical_email_body_nbsp_label_needs_dispatcher_confirmation(env):
     load_a = env.load(booking, NBSP_A)
     intake = env.intake(f"Customer: {NBSP_A}\n" + _weak_update(booking))
     env.blocked(lambda: _update(env, intake, load_a), 409, "customer_provenance_unverified")
-    assert env.post(intake, "confirm-customer", {"customer": NBSP_A}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, NBSP_A)).status_code == 200
     assert _update(env, intake, load_a).status_code == 200
 
 
@@ -200,7 +201,7 @@ def test_stale_confirmation_is_rejected_and_reconfirmation_restores_same_id_upda
         conn.execute(text("update order_intake set raw_text = raw_text || 'Please expedite.\n' where id=:i"),
                      {"i": intake})
     env.blocked(lambda: _update(env, intake, load), 409, "customer_confirmation_stale")
-    assert env.post(intake, "confirm-customer", {"customer": NBSP_A}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, NBSP_A)).status_code == 200
     assert _update(env, intake, load).status_code == 200
 
 
@@ -253,7 +254,7 @@ def test_child_approval_draft_with_the_other_space_variant_is_rejected_and_same_
     booking = _booking()
     intake = env.intake(f"New booking.\nBooking Number: {booking}\n", request_type="New Booking", booking=booking)
     _draft(env, intake, booking, SPACE_B)
-    confirm_work_item_customer(intake, NBSP_A, actor=actor)
+    confirm_work_item_customer(intake, NBSP_A, actor=actor, **protected_confirmation_kwargs(intake, NBSP_A))
     before = env.snapshot()
     with pytest.raises(ConflictError, match="ownership evidence differs"):
         approve_container_movements(actor=actor, intake_id=intake, conversation_key=booking, expected_quantity=2)
@@ -262,7 +263,7 @@ def test_child_approval_draft_with_the_other_space_variant_is_rejected_and_same_
     booking = _booking()
     intake = env.intake(f"New booking.\nBooking Number: {booking}\n", request_type="New Booking", booking=booking)
     _draft(env, intake, booking, NBSP_A)
-    confirm_work_item_customer(intake, NBSP_A, actor=actor)
+    confirm_work_item_customer(intake, NBSP_A, actor=actor, **protected_confirmation_kwargs(intake, NBSP_A))
     first = approve_container_movements(actor=actor, intake_id=intake, conversation_key=booking, expected_quantity=2)
     with env.engine.connect() as conn:
         assert conn.execute(text("select customer from loads where source_intake_id=:i order by id"),

@@ -22,6 +22,7 @@ from tests.integration.operations_inbox.harness import (
     reset_scratch_schema,
     scratch_database,
 )
+from tests.integration.operations_inbox.harness import protected_confirmation_kwargs
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -286,13 +287,13 @@ def test_server_confirmed_customer_authorizes_only_its_own_load(engine):
         _update(engine, intake, load_id, {"Customer": LOAD_CUSTOMER, "Warehouse": "X"})
     assert snapshot(engine) == before
 
-    confirm_work_item_customer(intake, "Another Shipper LLC", actor=DISPATCHER)
+    confirm_work_item_customer(intake, "Another Shipper LLC", actor=DISPATCHER, **protected_confirmation_kwargs(intake, "Another Shipper LLC"))
     before = snapshot(engine)
     with pytest.raises(ConflictError, match="customer_mismatch"):
         _update(engine, intake, load_id, {"Warehouse": "X"})
     assert snapshot(engine) == before
 
-    confirm_work_item_customer(intake, LOAD_CUSTOMER, actor=DISPATCHER)
+    confirm_work_item_customer(intake, LOAD_CUSTOMER, actor=DISPATCHER, **protected_confirmation_kwargs(intake, LOAD_CUSTOMER))
     result = _update(engine, intake, load_id, {"Warehouse": "Gulf Coast North DC"})
     assert result.ok
     with engine.connect() as conn:

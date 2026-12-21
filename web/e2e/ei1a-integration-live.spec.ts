@@ -43,17 +43,44 @@ test.beforeAll(() => {
   seed("user", email, password);
 });
 
+// The API allows 5 login attempts per minute per client (api/rate_limit.py).
+// Sign in through the real form once, then reuse that session in each new
+// browser context, as a returning operator's tab would.
+const SESSION_KEY = "calitrans_web_session_token";
+let sessionToken: string | null = null;
+
 async function login(page: Page) {
+  if (sessionToken) {
+    await page.addInitScript(([key, token]) => window.sessionStorage.setItem(key, token), [SESSION_KEY, sessionToken]);
+    await page.goto("/app/inbox");
+    await expect(page).not.toHaveURL(/\/login/);
+    return;
+  }
   await page.goto("/login");
   await page.getByLabel("Email").fill(email);
   await page.getByLabel("Password").fill(password);
   await page.getByRole("button", { name: "Sign In" }).click();
   await expect(page).not.toHaveURL(/\/login/);
+  sessionToken = await page.evaluate((key) => window.sessionStorage.getItem(key), SESSION_KEY);
+  expect(sessionToken).toBeTruthy();
 }
 
-async function openWorkItem(page: Page, id: number) {
+async function openWorkItem(page: Page, id: number | string) {
   await page.goto(`/app/inbox?id=${id}`);
   await expect(page.getByRole("region", { name: "Actions" })).toBeVisible();
+}
+
+// EI-1A-WEB-01: confirm a customer through the Customer panel and wait for
+// the real API's answer and the refreshed state.
+async function confirmInBrowser(page: Page, intake: number | string, customer: string) {
+  const panel = page.getByRole("region", { name: "Customer confirmation" });
+  await panel.getByRole("radio", { name: new RegExp(`^${customer}\\b`) }).check();
+  const response = page.waitForResponse((r) => r.url().endsWith(`/work-items/${intake}/confirm-customer`));
+  await panel.getByRole("button", { name: `Confirm ${customer}` }).click();
+  const res = await response;
+  expect(res.status()).toBe(200);
+  await expect(panel.getByText(`Customer confirmed: ${customer}.`)).toBeVisible();
+  return (await res.json()) as { work_item_id: string; customer: string; evidence_status: string; confirmation_id: string };
 }
 
 async function expectBlocked(page: Page, route: string, click: () => Promise<void>, reason: string) {
@@ -124,16 +151,11 @@ test("Weak sender customer cannot create until a server-side confirmation is rec
   await expectBlocked(page, `/work-items/${intake}/create-load`,
     () => page.getByRole("button", { name: "Create Load" }).click(), "customer_unconfirmed");
 
-  // Explicit confirmation through the authenticated API, with this browser session's token.
-  const token = await page.evaluate(() => window.sessionStorage.getItem("calitrans_web_session_token"));
-  const confirmed = await page.request.post(`${API_BASE}/api/v1/work-items/${intake}/confirm-customer`, {
-    headers: { Authorization: `Bearer ${token}` },
-    data: { customer: "Synthetic EI Shipper" },
-  });
-  expect(confirmed.status()).toBe(200);
-  expect((await confirmed.json()).evidence_status).toBe("weak");
+  // EI-1A-WEB-01: explicit confirmation through the Web control.
+  const confirmed = await confirmInBrowser(page, intake, "Synthetic EI Shipper");
+  expect(confirmed.evidence_status).toBe("weak");
 
-  await openWorkItem(page, intake);
+  // The item refreshes in place: no reload before acting.
   const response = page.waitForResponse((r) => r.url().endsWith(`/work-items/${intake}/create-load`));
   await page.getByRole("button", { name: "Create Load" }).click();
   expect((await response).status()).toBe(200);
@@ -141,4 +163,126 @@ test("Weak sender customer cannot create until a server-side confirmation is rec
   expect(loads).toHaveLength(1);
   expect(loads[0].source_movement_slot).toBeNull();
   expect(loads[0].customer).toBe("Synthetic EI Shipper");
+});
+
+test("EI-1A-WEB-01: confirming a customer other than the sender's creates the load for the confirmed customer", async ({ page }) => {
+  const { intake } = seed<{ intake: number }>("scenario", "weak_other_customer");
+  await login(page);
+  await openWorkItem(page, intake);
+  const panel = page.getByRole("region", { name: "Customer confirmation" });
+  await expect(panel.getByText("Needs confirmation")).toBeVisible();
+  await expect(panel.getByText("Suggested")).toBeVisible();
+
+  const result = await confirmInBrowser(page, intake, "Synthetic EI Consignee");
+  expect(result.work_item_id).toBe(String(intake));
+  const { confirmation } = seed<{ confirmation: { id: string; customer: string } }>("confirmation-for", String(intake));
+  expect(confirmation).toMatchObject({ id: result.confirmation_id, customer: "Synthetic EI Consignee" });
+
+  // parsed_data still says "Synthetic EI Shipper"; the Web client sends the
+  // authorized customer, so the confirmed one is accepted.
+  const response = page.waitForResponse((r) => r.url().endsWith(`/work-items/${intake}/create-load`));
+  await page.getByRole("region", { name: "Actions" }).getByRole("button", { name: "Create Load" }).click();
+  expect((await response).status()).toBe(200);
+  const { loads } = seed<{ loads: { customer: string }[] }>("loads-for", String(intake));
+  expect(loads.map((l) => l.customer)).toEqual(["Synthetic EI Consignee"]);
+});
+
+test("EI-1A-WEB-01: conflicting customer labels offer no confirmation and block Create Load", async ({ page }) => {
+  const { intake } = seed<{ intake: number }>("scenario", "conflicting_customer");
+  await login(page);
+  await openWorkItem(page, intake);
+  const panel = page.getByRole("region", { name: "Customer confirmation" });
+  await expect(panel.getByRole("alert")).toContainText("names more than one customer");
+  await expect(panel.getByRole("radio")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Actions" }).getByRole("button", { name: "Create Load" })).toHaveCount(0);
+});
+
+test("EI-1A-WEB-01: changed evidence makes a confirmation stale until confirmed again", async ({ page }) => {
+  const { intake } = seed<{ intake: number }>("scenario", "weak_create");
+  await login(page);
+  await openWorkItem(page, intake);
+  await confirmInBrowser(page, intake, "Synthetic EI Shipper");
+
+  seed("touch-intake", String(intake));
+  await openWorkItem(page, intake);
+  const panel = page.getByRole("region", { name: "Customer confirmation" });
+  await expect(panel.getByText("Confirmation out of date")).toBeVisible();
+  await expectBlocked(page, `/work-items/${intake}/create-load`,
+    () => page.getByRole("button", { name: "Create Load" }).click(), "customer_confirmation_stale");
+
+  await confirmInBrowser(page, intake, "Synthetic EI Shipper");
+  const response = page.waitForResponse((r) => r.url().endsWith(`/work-items/${intake}/create-load`));
+  await page.getByRole("region", { name: "Actions" }).getByRole("button", { name: "Create Load" }).click();
+  expect((await response).status()).toBe(200);
+});
+
+test("EI-1A-WEB-01: adjacent BIGINT work items and customers stay exact end to end", async ({ page }) => {
+  const { intakes, customers } = seed<{ intakes: string[]; customers: { id: string; name: string }[] }>("scenario", "adjacent_ids");
+  expect(BigInt(intakes[1]) - BigInt(intakes[0])).toBe(BigInt(1));
+  expect(Number(intakes[0])).toBe(Number(intakes[1])); // indistinguishable as JavaScript numbers
+  await login(page);
+  await openWorkItem(page, intakes[1]);
+  const panel = page.getByRole("region", { name: "Customer confirmation" });
+  for (const customer of customers) {
+    await expect(panel.locator(`input[type=radio][value="${customer.id}"]`)).toHaveCount(1);
+  }
+
+  const result = await confirmInBrowser(page, intakes[1], customers[1].name);
+  expect(result.work_item_id).toBe(intakes[1]);
+  await expect(panel.getByText(`#${customers[1].id}`)).toBeVisible();
+  expect(seed<{ confirmation: { customer_id: string } }>("confirmation-for", intakes[1]).confirmation.customer_id).toBe(customers[1].id);
+  expect(seed<{ confirmation: null }>("confirmation-for", intakes[0]).confirmation).toBeNull();
+
+  await openWorkItem(page, intakes[0]);
+  await expect(panel.getByText("Needs confirmation")).toBeVisible();
+});
+
+// EI-1A-WEB-01-P2-CLOSURE: the selection is bound to the exact record and the
+// state the operator saw, end to end through the real API and PostgreSQL.
+test("P2-01: a customer renamed and its name reassigned while choosing cannot redirect the confirmation", async ({ page }) => {
+  const { intakes, customers } = seed<{ intakes: string[]; customers: { id: string; name: string }[] }>("scenario", "adjacent_ids");
+  await login(page);
+  await openWorkItem(page, intakes[0]);
+  const panel = page.getByRole("region", { name: "Customer confirmation" });
+  const [target] = customers;
+  await panel.locator(`input[type=radio][value="${target.id}"]`).check();
+
+  seed("rename-customer", target.id, `${target.name} Former`);
+  const { customer_id: impostor } = seed<{ customer_id: string }>("add-customer", target.name);
+  const response = page.waitForResponse((r) => r.url().endsWith(`/work-items/${intakes[0]}/confirm-customer`));
+  await panel.getByRole("button", { name: `Confirm ${target.name}` }).click();
+  expect((await response).status()).toBe(409);
+  await expect(panel.getByRole("alert")).toContainText("customer record changed while you were choosing");
+  expect(seed<{ history: unknown[] }>("confirmation-history", intakes[0]).history).toEqual([]);
+
+  // The refreshed list shows the new record under that name; choosing it binds its own id.
+  await expect(panel.locator(`input[type=radio][value="${impostor}"]`)).toHaveCount(1);
+  await panel.locator(`input[type=radio][value="${impostor}"]`).check();
+  await panel.getByRole("button", { name: `Confirm ${target.name}` }).click();
+  await expect(panel.getByText(`Customer confirmed: ${target.name}.`)).toBeVisible();
+  expect(seed<{ history: { customer_id: string }[] }>("confirmation-history", intakes[0]).history.map((h) => h.customer_id))
+    .toEqual([impostor]);
+});
+
+test("P2-02: two operators confirming from the same view record exactly one confirmation", async ({ page, context }) => {
+  const { intake } = seed<{ intake: number }>("scenario", "weak_other_customer");
+  await login(page);
+  const other = await context.newPage();
+  await login(other); // session storage is per tab: reuse the signed-in session
+  await openWorkItem(page, intake);
+  await openWorkItem(other, intake);
+  const first = page.getByRole("region", { name: "Customer confirmation" });
+  const second = other.getByRole("region", { name: "Customer confirmation" });
+  await second.getByRole("radio", { name: /^Synthetic EI Shipper\b/ }).check();
+
+  await confirmInBrowser(page, intake, "Synthetic EI Consignee");
+  const response = other.waitForResponse((r) => r.url().endsWith(`/work-items/${intake}/confirm-customer`));
+  await second.getByRole("button", { name: "Confirm Synthetic EI Shipper" }).click();
+  expect((await response).status()).toBe(409);
+  await expect(second.getByRole("alert")).toContainText("confirmed by someone else");
+  await expect(second.getByText("Confirmed", { exact: true })).toBeVisible();
+  await expect(second.getByText("Synthetic EI Consignee", { exact: true })).toBeVisible();
+  expect(seed<{ history: unknown[] }>("confirmation-history", String(intake)).history).toHaveLength(1);
+  await expect(first.getByText("Confirmed", { exact: true })).toBeVisible();
+  await other.close();
 });

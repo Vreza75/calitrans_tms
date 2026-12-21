@@ -29,6 +29,7 @@ from tests.integration.operations_inbox.test_ei1a_customer_identity import (  # 
     _draft,
     env,
 )
+from tests.integration.operations_inbox.harness import protected_confirmation
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -195,7 +196,7 @@ def test_nbsp_and_regular_space_labels_conflict_when_both_are_master_customers(e
     load_b = env.load(booking, SPACE_B)
     intake = ingest(env, tmp_path, update_body(booking, "Harbor Logistics", SPACE_B))
     env.blocked(lambda: _update(env, intake, load_b), 409, "conflicting_customer")
-    env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": SPACE_B}), 409, "conflicting_customer")
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, SPACE_B)), 409, "conflicting_customer")
 
 
 def test_nbsp_and_regular_space_labels_agree_when_they_resolve_to_one_master_customer(env, tmp_path):

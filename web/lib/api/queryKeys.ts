@@ -51,6 +51,9 @@ export const inboxKeys = {
     [...inboxKeys.all, "counts", filters] as const,
   conversation: (id: number | string) => [...inboxKeys.all, "conversation", String(id)] as const,
   attachments: (id: number | string) => [...inboxKeys.all, "attachments", String(id)] as const,
+  customerConfirmations: (id: number | string) => [...inboxKeys.all, "customer-confirmation", String(id)] as const,
+  customerConfirmation: (id: number | string, search = "") =>
+    [...inboxKeys.customerConfirmations(id), search] as const,
 };
 
 export const meKeys = {

@@ -29,6 +29,7 @@ from tests.integration.operations_inbox.harness import (
     reset_scratch_schema,
     scratch_database,
 )
+from tests.integration.operations_inbox.harness import protected_confirmation_kwargs
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -92,7 +93,7 @@ class Booking:
             """), {"b": self.booking, "i": self.intake, "q": quantity, "c": draft_customer})
 
     def confirm(self, customer=DRAFT_CUSTOMER, actor=DISPATCHER):
-        return confirm_work_item_customer(self.intake, customer, actor=actor)
+        return confirm_work_item_customer(self.intake, customer, actor=actor, **protected_confirmation_kwargs(self.intake, customer))
 
     def approve(self):
         return approve_container_movements(actor=DISPATCHER, intake_id=self.intake,
@@ -308,14 +309,22 @@ def test_invalid_confirmed_customer_values_are_rejected_without_writes(engine, v
     from application.exceptions import ValidationError
 
     b = Booking(engine)
+    # A complete selection for the real record, with only the name invalid.
+    kwargs = protected_confirmation_kwargs(b.intake, DRAFT_CUSTOMER)
     before = snapshot(engine)
     with pytest.raises(ValidationError):
-        b.confirm(value)
+        confirm_work_item_customer(b.intake, value, actor=DISPATCHER, **kwargs)
     assert snapshot(engine) == before
 
 
-def test_confirmed_customer_whitespace_is_normalized_before_binding(engine):
+def test_a_whitespace_variant_is_refused_and_the_presented_name_binds(engine):
+    # EI-1A-WEB-01-FINAL-CLOSURE: the name must be exactly the record's.
     b = Booking(engine)
-    confirmation = b.confirm(f"  {DRAFT_CUSTOMER.replace(' ', '   ')}\n")
+    variant = f"  {DRAFT_CUSTOMER.replace(' ', '   ')}\n"
+    record_id = protected_confirmation_kwargs(b.intake, DRAFT_CUSTOMER)["customer_id"]
+    with pytest.raises(ConflictError, match="customer_identity_changed"):
+        confirm_work_item_customer(b.intake, variant, actor=DISPATCHER,
+                                   **protected_confirmation_kwargs(b.intake, variant, customer_id=record_id))
+    confirmation = b.confirm(DRAFT_CUSTOMER)
     assert confirmation.customer == DRAFT_CUSTOMER
     assert len(b.approve().created_load_ids) == 4

@@ -31,6 +31,7 @@ from tests.integration.operations_inbox.harness import (
     reset_scratch_schema,
     scratch_database,
 )
+from tests.integration.operations_inbox.harness import protected_confirmation, protected_confirmation_kwargs
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -162,7 +163,9 @@ def test_contradictory_customer_labels_block_every_mutation_in_either_order(env,
     for route, payload in (
         ("update-load", {"load_id": load, "approved_fields": {"Customer": first, "Warehouse": "X"}}),
         ("link-load", {"load_id": load}),
-        ("confirm-customer", {"customer": first}),
+        # The labels name no customer-master record; conflicting evidence is
+        # refused before any customer lookup, so the id is explicitly none.
+        ("confirm-customer", protected_confirmation(intake, first, customer_id=9223372036854775807)),
     ):
         _blocked(engine, lambda: _post(client, h["dispatcher"], intake, route, payload), "conflicting_customer")
 
@@ -222,7 +225,7 @@ def test_weak_customer_child_approval_requires_server_confirmation(env):
         approve()
     assert snapshot(engine) == before
 
-    confirm_work_item_customer(intake, "Example", actor=DISPATCHER)
+    confirm_work_item_customer(intake, "Example", actor=DISPATCHER, **protected_confirmation_kwargs(intake, "Example"))
     assert len(approve().created_load_ids) == 2
 
 
@@ -233,7 +236,7 @@ def test_valid_confirmation_authorizes_create_update_and_link(env):
     booking = _booking()
     create_intake, parsed = _intake(engine, f"New booking please.\nBooking Number: {booking}\n",
                                     subject=f"New Booking {booking}", request_type="New Booking")
-    confirmed = _post(client, h["dispatcher"], create_intake, "confirm-customer", {"customer": LOAD_CUSTOMER})
+    confirmed = _post(client, h["dispatcher"], create_intake, "confirm-customer", protected_confirmation(create_intake, LOAD_CUSTOMER))
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["evidence_status"] == "weak"
     created = _post(client, h["dispatcher"], create_intake, "create-load",
@@ -243,7 +246,7 @@ def test_valid_confirmation_authorizes_create_update_and_link(env):
     existing_booking = _booking()
     load = _load(engine, existing_booking, "MSCU1234567", LOAD_CUSTOMER)
     update_intake, _ = _intake(engine, _update_body(existing_booking))
-    assert _post(client, h["dispatcher"], update_intake, "confirm-customer", {"customer": LOAD_CUSTOMER}).status_code == 200
+    assert _post(client, h["dispatcher"], update_intake, "confirm-customer", protected_confirmation(update_intake, LOAD_CUSTOMER)).status_code == 200
     updated = _post(client, h["dispatcher"], update_intake, "update-load",
                     {"load_id": load, "approved_fields": {"Warehouse": "Confirmed Dock"}})
     assert updated.status_code == 200, updated.text
@@ -262,7 +265,7 @@ def test_confirmation_cannot_cross_into_another_customers_load_or_contradict_a_l
     booking = _booking()
     load = _load(engine, booking, "MSCU1234567", "Another Shipper LLC")
     intake, _ = _intake(engine, _update_body(booking))
-    assert _post(client, h["dispatcher"], intake, "confirm-customer", {"customer": LOAD_CUSTOMER}).status_code == 200
+    assert _post(client, h["dispatcher"], intake, "confirm-customer", protected_confirmation(intake, LOAD_CUSTOMER)).status_code == 200
     _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "update-load",
                                    {"load_id": load, "approved_fields": {"Warehouse": "X"}}), "customer_mismatch")
     _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "update-load",
@@ -270,7 +273,7 @@ def test_confirmation_cannot_cross_into_another_customers_load_or_contradict_a_l
              "customer_mismatch")
 
     labeled, _ = _intake(engine, f"Customer: {LOAD_CUSTOMER}\n" + _update_body(_booking()))
-    _blocked(engine, lambda: _post(client, h["dispatcher"], labeled, "confirm-customer", {"customer": "Another Shipper LLC"}),
+    _blocked(engine, lambda: _post(client, h["dispatcher"], labeled, "confirm-customer", protected_confirmation(labeled, "Another Shipper LLC")),
              "customer_evidence_mismatch")
 
 
@@ -282,10 +285,10 @@ def test_unauthorized_actors_cannot_confirm(env):
     engine, client, h = env
     intake, _ = _intake(engine, _update_body(_booking()))
     before = snapshot(engine)
-    assert _post(client, h["accounting"], intake, "confirm-customer", {"customer": LOAD_CUSTOMER}).status_code == 403
-    assert _post(client, {}, intake, "confirm-customer", {"customer": LOAD_CUSTOMER}).status_code == 401
+    assert _post(client, h["accounting"], intake, "confirm-customer", protected_confirmation(intake, LOAD_CUSTOMER)).status_code == 403
+    assert _post(client, {}, intake, "confirm-customer", protected_confirmation(intake, LOAD_CUSTOMER)).status_code == 401
     with pytest.raises(AuthorizationError):
-        confirm_work_item_customer(intake, LOAD_CUSTOMER, actor=ACCOUNTING)
+        confirm_work_item_customer(intake, LOAD_CUSTOMER, actor=ACCOUNTING, **protected_confirmation_kwargs(intake, LOAD_CUSTOMER))
     assert snapshot(engine) == before
 
 
@@ -296,14 +299,14 @@ def test_confirmation_goes_stale_when_evidence_changes(env):
     booking = _booking()
     load = _load(engine, booking, "MSCU1234567", LOAD_CUSTOMER)
     intake, _ = _intake(engine, _update_body(booking))
-    assert _post(client, h["dispatcher"], intake, "confirm-customer", {"customer": LOAD_CUSTOMER}).status_code == 200
+    assert _post(client, h["dispatcher"], intake, "confirm-customer", protected_confirmation(intake, LOAD_CUSTOMER)).status_code == 200
     with engine.begin() as conn:
         conn.execute(text("update order_intake set raw_text = raw_text || 'Updated: new instructions\n' where id=:i"),
                      {"i": intake})
     _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "update-load",
                                    {"load_id": load, "approved_fields": {"Warehouse": "Stale Dock"}}),
              "customer_confirmation_stale")
-    assert _post(client, h["dispatcher"], intake, "confirm-customer", {"customer": LOAD_CUSTOMER}).status_code == 200
+    assert _post(client, h["dispatcher"], intake, "confirm-customer", protected_confirmation(intake, LOAD_CUSTOMER)).status_code == 200
     assert _post(client, h["dispatcher"], intake, "update-load",
                  {"load_id": load, "approved_fields": {"Warehouse": "Fresh Dock"}}).status_code == 200
 
@@ -315,7 +318,7 @@ def test_lookup_outage_blocks_even_with_a_valid_confirmation(env):
     booking = _booking()
     load = _load(engine, booking, "MSCU1234567", LOAD_CUSTOMER)
     intake, _ = _intake(engine, _update_body(booking))
-    assert _post(client, h["dispatcher"], intake, "confirm-customer", {"customer": LOAD_CUSTOMER}).status_code == 200
+    assert _post(client, h["dispatcher"], intake, "confirm-customer", protected_confirmation(intake, LOAD_CUSTOMER)).status_code == 200
 
     def fail(_conn, _cursor, statement, *_args):
         if RESOLVER_SQL in statement:
@@ -342,7 +345,16 @@ def test_confirmation_requires_one_customer_master_record(env, customer, master_
             conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
                          [{"name": name} for name in master_names])
     intake, _ = _intake(engine, _update_body(_booking()))
-    _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "confirm-customer", {"customer": customer}), reason)
+    if master_names:
+        body = protected_confirmation(intake, customer)
+    else:
+        # No record: name an id that has none (a deleted record's), directly.
+        with engine.begin() as conn:
+            gone = conn.execute(text("insert into customers (company_name) values (:n) returning id"),
+                                {"n": customer}).scalar_one()
+            conn.execute(text("delete from customers where id = :i"), {"i": gone})
+        body = protected_confirmation(intake, customer, customer_id=gone)
+    _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "confirm-customer", body), reason)
 
 
 @pytest.mark.parametrize("include_customer", [False, True])
@@ -350,8 +362,7 @@ def test_first_create_persists_canonical_confirmation(env, include_customer):
     engine, client, h = env
     booking = _booking()
     intake, _ = _intake(engine, f"Booking Number: {booking}\n", request_type="New Booking")
-    confirmed = _post(client, h["dispatcher"], intake, "confirm-customer",
-                      {"customer": f"  {LOAD_CUSTOMER.lower().replace(' ', '  ')}  "})
+    confirmed = _post(client, h["dispatcher"], intake, "confirm-customer", protected_confirmation(intake, LOAD_CUSTOMER))
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["customer"] == LOAD_CUSTOMER
     fields = {"Booking Number": booking, "TYPE": "Import"}
@@ -377,7 +388,7 @@ def test_replaced_customer_master_record_invalidates_confirmation(env):
     engine, client, h = env
     booking = _booking()
     intake, _ = _intake(engine, f"Booking Number: {booking}\n", request_type="New Booking")
-    assert _post(client, h["dispatcher"], intake, "confirm-customer", {"customer": LOAD_CUSTOMER}).status_code == 200
+    assert _post(client, h["dispatcher"], intake, "confirm-customer", protected_confirmation(intake, LOAD_CUSTOMER)).status_code == 200
     with engine.begin() as conn:
         conn.execute(text("delete from customers where company_name=:name"), {"name": LOAD_CUSTOMER})
         conn.execute(text("insert into customers (company_name) values (:name)"), {"name": LOAD_CUSTOMER})

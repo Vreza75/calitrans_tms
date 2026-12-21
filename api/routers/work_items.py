@@ -13,6 +13,7 @@ from api.schemas.work_items import (
     CommandResultOut,
     ConfirmCustomerIn,
     ConfirmCustomerOut,
+    CustomerConfirmationStateOut,
     LinkLoadIn,
     QueueCountOut,
     WorkItemDetailOut,
@@ -25,7 +26,10 @@ from application.loads.commands import create_load_from_work_item, update_load_f
 from application.order_drafts.commands import update_order_draft
 from application.order_drafts.queries import get_order_draft
 from application.work_items import commands as work_item_commands
-from application.work_items.customer_confirmation import confirm_work_item_customer
+from application.work_items.customer_confirmation import (
+    confirm_work_item_customer,
+    get_customer_confirmation_state,
+)
 from application.work_items.queries import (
     get_work_item_detail,
     get_work_item_queue_counts,
@@ -212,6 +216,19 @@ def link_work_item_to_load(
     return CommandResultOut(**result.__dict__)
 
 
+@router.get("/{work_item_id}/customer-confirmation", response_model=CustomerConfirmationStateOut)
+def get_customer_confirmation(
+    work_item_id: BigIntIdIn,
+    search: str = Query("", max_length=200),
+    actor: AuthenticatedActor = Depends(require_auth),
+) -> CustomerConfirmationStateOut:
+    """Read-only EI-1A customer authority for an email work item: its state,
+    the confirmed or verified customer, and the customer-master records an
+    explicit confirmation may name now (EI-1A-WEB-01)."""
+    state = get_customer_confirmation_state(work_item_id, actor=actor, search=search)
+    return CustomerConfirmationStateOut.from_domain(state)
+
+
 @router.post(
     "/{work_item_id}/confirm-customer",
     response_model=ConfirmCustomerOut,
@@ -225,6 +242,10 @@ def confirm_customer(
     """Record an explicit, server-side customer confirmation for an email
     work item. The only way a sender-derived or absent customer can
     authorize create/update/link (see application.work_items.email_matching)."""
-    result = confirm_work_item_customer(work_item_id, payload.customer, actor=actor)
+    result = confirm_work_item_customer(
+        work_item_id, payload.customer, actor=actor, customer_id=payload.customer_id,
+        expected_revision=payload.expected_revision,
+        expected_evidence_fingerprint=payload.expected_evidence_fingerprint,
+    )
     return ConfirmCustomerOut(**result.__dict__)
 

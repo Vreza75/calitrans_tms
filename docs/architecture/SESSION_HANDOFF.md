@@ -1,5 +1,58 @@
 # Session Handoff
 
+## EI-1A-WEB-01-FINAL-P3-CLOSURE (2026-12-21)
+
+R5-01: the Customer panel is keyed by work item, so a choice and its captured state never carry over. R5-02: a refused confirmation clears the choice, the reason stays visible, and the same customer can be chosen again from refreshed state. R5-03: the test helper no longer sends an implicit id 0; there are direct customer-not-found tests and empty or whitespace-only name tests. There is no contract, authorization or schema change.
+
+## EI-1A-WEB-01-FINAL-CLOSURE (2026-12-21)
+
+The owner decided to make the protected confirmation contract mandatory and to close the three remaining P3s from the P2 review.
+
+- **Mandatory contract.** `POST /work-items/{id}/confirm-customer` requires `customer` (the name exactly as presented), `customer_id`, `expected_revision` and `expected_evidence_fingerprint`. A missing or incomplete request gets 422. `confirm_work_item_customer` requires the same values, and the name-only path is gone.
+  - Callers: the API router is the only production caller (the Web Inbox uses it). There are no Streamlit, service, worker or script callers.
+  - The integration tests now build the request with `harness.protected_confirmation()` / `protected_confirmation_kwargs()`, which reproduce what the Web client sends.
+  - Tests whose point was that a variant spelling (case, whitespace, NFD) confirms the canonical record now assert that it is refused (`customer_identity_changed`) and that the exact presented name binds. Ambiguity is still refused (`customer_ambiguous`).
+- **R-02.** The identical-retry shortcut also requires the latest confirmation's recorded role to still grant confirmation, as `resolve_customer_authority` does; otherwise the request is recorded anew.
+- **R-03.** The panel binds the chosen customer to the revision and fingerprint on screen *when it was chosen*. Confirm sends that snapshot, never a refreshed one. If the item changes afterwards, the panel says so and the server refuses the stale choice.
+- **R-04.** The confirmation-state tests clear the customer master per test (it is not among the harness's reset tables), and the exact-set candidate assertions are restored.
+- **Unchanged:** current-account authorization (read path and command), transactional validation, customer-master locking, idempotency. There is no schema change.
+
+## EI-1A-WEB-01-P2-CLOSURE (2026-12-21)
+
+The independent review of PR #39 at `1d9c33f` returned HOLD with P2-01, P2-02, P2-03 and P3-01. Each was reproduced on that head with its own API, then closed with no schema change:
+
+- **P2-01, stable identity.** `confirm-customer` accepts a *selection*: `customer_id`, `expected_revision` and `expected_evidence_fingerprint`, all three or none. Under the existing locks, the selected record is read by ID. The request is refused with `customer_identity_changed` unless `customer` is still that record's exact name and that name still identifies only that record. A rename, or an old name given to another record, can't redirect the confirmation.
+- **P2-02, concurrency.** The read model returns `confirmation_revision` (the latest confirmation ID, or "0" when none) and `evidence_fingerprint` (the existing `evidence_fingerprint`). Both are checked inside the confirm transaction, after the work-item row lock, which serializes confirmations. A mismatch is refused with `customer_confirmation_conflict` or `customer_evidence_changed`, and the current confirmation is kept.
+- **P2-03, current account.** The read path share-locks and re-reads the account with `lock_current_account`. A disabled or unknown account gets 403. An account whose current role can't confirm gets no candidates and `can_confirm: false`.
+- **P3-01, idempotent retries.** A request with the same customer ID, evidence fingerprint and actor as the latest confirmation returns it (`recorded: false`) instead of adding history. A different customer, changed evidence or a different actor is still recorded.
+- **Contract:** a `customer`-only request keeps the original typed-name contract. `test_ei1a_customer_identity.py::test_client_supplied_customer_id_and_role_are_ignored` asserted that a stray `customer_id` was ignored. It now asserts that one can't steer the confirmation (422 alone, 409 when mismatched), and it was renamed.
+- **Web:** the panel sends the full selection from the state on screen and has wording for the three new reasons. A refusal now stays visible after the refreshed state closes the picker. This was found by the two-operator browser test.
+
+## EI-1A-WEB-01 Web customer confirmation (2026-12-20)
+
+Branch `feat/ei-1a-web-01` from master `7859e56` (PR #38 merge). Follows [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md).
+
+- **Backend (read-only, additive):** `GET /api/v1/work-items/{id}/customer-confirmation` returns:
+  - the item's customer-authority state: `verified`, `confirmed`, `needs_confirmation`, `stale`, `blocked` or `not_applicable`, with the canonical reason;
+  - the authorized customer and the latest recorded confirmation;
+  - the customer-master records a confirmation may name now.
+
+  Every decision reuses `resolve_customer_authority`, `resolve_label_identity` and `confirmation_ineligibility`. A lookup failure reads as `blocked / lookup_unavailable`. All IDs are decimal strings. The existing `confirm-customer` command is unchanged and re-decides everything under lock. There is no schema change and no migration.
+- **Web:** a Customer panel in the Inbox work item, with:
+  - the state and the reason in plain words;
+  - suggested and eligible customers as radio rows, with ambiguous names disabled;
+  - an explicit Confirm action, gated on `can_confirm`;
+  - refresh of the detail, the confirmation state and the lists after a confirmation;
+  - a re-read on refusal.
+- **Finding fixed in the web client:** Create and Update sent `parsed_data` as `approved_fields`. Its sender-derived `Customer` contradicts a confirmed different customer and was refused as `customer_mismatch`. They now send the server's authorized customer.
+- **Phones:** the Inbox grid used `1fr` below 960 px, which widened the page to its widest child (about 740 px on a phone). It is now `minmax(0, 1fr)`, CSS only.
+- **Tests:**
+  - `tests/integration/operations_inbox/test_ei1a_web_confirmation_state.py`
+  - `web/tests/customer-confirmation-panel.test.tsx`
+  - `web/e2e/inbox-customer-confirmation.spec.ts`
+  - `web/e2e/ei1a-integration-live.spec.ts`: the weak-customer test now confirms through the panel, and four live tests were added. The spec signs in once and reuses the session because of the API's 5-per-minute login limit.
+- **Next:** independent review, then owner decision on merge. PostgreSQL 17 certification still cannot run here (no Docker).
+
 ## DOC-ACCESS-01 web preview and download of load documents (2026-12-19)
 
 Branch `feat/doc-access-01` from master `9576012` (PR #37 merge). The owner accepted TMS-ARCH-03 in the same instruction; it is recorded with the reconciled roadmap in [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md).

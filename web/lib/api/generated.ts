@@ -232,6 +232,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/work-items/{work_item_id}/customer-confirmation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Customer Confirmation
+         * @description Read-only EI-1A customer authority for an email work item: its state,
+         *     the confirmed or verified customer, and the customer-master records an
+         *     explicit confirmation may name now (EI-1A-WEB-01).
+         */
+        get: operations["get_customer_confirmation_api_v1_work_items__work_item_id__customer_confirmation_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/work-items/{work_item_id}/confirm-customer": {
         parameters: {
             query?: never;
@@ -835,10 +857,32 @@ export interface components {
             /** Last Message At */
             last_message_at: string | null;
         };
-        /** ConfirmCustomerIn */
+        /**
+         * ConfirmCustomerIn
+         * @description A protected selection from the customer-confirmation read model, all
+         *     fields required (EI-1A-WEB-01-FINAL-CLOSURE; there is no name-only
+         *     confirmation): the record's exact id, its name exactly as presented,
+         *     and the confirmation revision and evidence fingerprint the operator
+         *     saw. The command confirms only that record, only if `customer` is still
+         *     its exact name, and only if nothing changed since it was read.
+         */
         ConfirmCustomerIn: {
             /** Customer */
             customer: string;
+            /**
+             * Customer Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            customer_id: string;
+            /**
+             * Expected Revision
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            expected_revision: string;
+            /** Expected Evidence Fingerprint */
+            expected_evidence_fingerprint: string;
         };
         /** ConfirmCustomerOut */
         ConfirmCustomerOut: {
@@ -860,6 +904,28 @@ export interface components {
              * @example 9007199254740993
              */
             confirmation_id: string;
+            /** Customer Id */
+            customer_id?: string | null;
+            /**
+             * Recorded
+             * @default true
+             */
+            recorded: boolean;
+        };
+        /** ConfirmationCandidateOut */
+        ConfirmationCandidateOut: {
+            /**
+             * Customer Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            customer_id: string;
+            /** Company Name */
+            company_name: string;
+            /** Suggested */
+            suggested: boolean;
+            /** Selectable */
+            selectable: boolean;
         };
         /** ConversationMessageOut */
         ConversationMessageOut: {
@@ -909,6 +975,49 @@ export interface components {
              * @default
              */
             review_status: string;
+        };
+        /**
+         * CustomerConfirmationStateOut
+         * @description EI-1A-WEB-01 read model. state: verified, confirmed,
+         *     needs_confirmation, stale, blocked or not_applicable; reason is the
+         *     canonical authority basis. Hints only: confirm-customer re-decides.
+         */
+        CustomerConfirmationStateOut: {
+            /**
+             * Work Item Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            work_item_id: string;
+            /** Applicable */
+            applicable: boolean;
+            /** State */
+            state: string;
+            /** Reason */
+            reason: string;
+            /** Evidence Status */
+            evidence_status: string;
+            /** Evidence Customer */
+            evidence_customer: string;
+            /** Authorized Customer Id */
+            authorized_customer_id: string | null;
+            /** Authorized Customer */
+            authorized_customer: string | null;
+            latest_confirmation: components["schemas"]["RecordedConfirmationOut"] | null;
+            /** Candidates */
+            candidates: components["schemas"]["ConfirmationCandidateOut"][];
+            /** Candidates Truncated */
+            candidates_truncated: boolean;
+            /** Can Confirm */
+            can_confirm: boolean;
+            /**
+             * Confirmation Revision
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            confirmation_revision: string;
+            /** Evidence Fingerprint */
+            evidence_fingerprint: string;
         };
         /**
          * DocumentUploadOut
@@ -1404,6 +1513,25 @@ export interface components {
             queue: string;
             /** Count */
             count: number;
+        };
+        /** RecordedConfirmationOut */
+        RecordedConfirmationOut: {
+            /**
+             * Confirmation Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            confirmation_id: string;
+            /** Customer Id */
+            customer_id: string | null;
+            /** Customer */
+            customer: string;
+            /** Actor */
+            actor: string;
+            /** Confirmed At */
+            confirmed_at: string | null;
+            /** Current */
+            current: boolean;
         };
         /** SaveLoadNoteIn */
         SaveLoadNoteIn: {
@@ -2145,6 +2273,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommandResultOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_customer_confirmation_api_v1_work_items__work_item_id__customer_confirmation_get: {
+        parameters: {
+            query?: {
+                search?: string;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                work_item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerConfirmationStateOut"];
                 };
             };
             /** @description Validation Error */

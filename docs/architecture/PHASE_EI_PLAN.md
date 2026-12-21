@@ -1025,10 +1025,21 @@ client consumes the route yet (the Web confirmation UI is EI-1A-WEB-01).
 **Remaining EI-1A remediation and findings (unchanged by this merge).**
 - *EI-1A-WEB-01:* the Web customer-confirmation UI. It must use the
   decimal-string IDs (`EntityId`) for work items and confirmations.
+  **Implemented 2026-12-20 (draft PR, see SESSION_HANDOFF.md):** a
+  read-only `GET /work-items/{id}/customer-confirmation` built from
+  `resolve_customer_authority`, `resolve_label_identity` and
+  `confirmation_ineligibility`, plus the Inbox Customer panel. The live
+  browser spec now confirms through the panel. P2 closure (2026-12-21):
+  selections bind the customer ID, the observed confirmation revision and
+  the evidence fingerprint; the read path rechecks the current account;
+  identical retries are idempotent. Final closure (2026-12-21): the
+  selection is mandatory - there is no name-only confirmation.
 - *Certification:* the canonical PostgreSQL 17 wrapper cannot run here (no
   Docker daemon). These runs used disposable PostgreSQL 16.
 - *P3 (separate):* a later email resets an approved draft's state.
 - *UX (P3):* the Web Inbox shows every 409 as a generic conflict message.
+  Since EI-1A-WEB-01, customer-authority refusals say what to do next;
+  other 409s still use the generic message.
 - *Carried from PR #30 (separate):*
   - the pre-existing `1e309` HTTP 500 in the shared 422 envelope;
   - numeric IDs in the Loads, Dispatch and realtime APIs;
