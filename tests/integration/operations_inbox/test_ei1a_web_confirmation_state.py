@@ -198,7 +198,8 @@ def test_unknown_customer_is_refused_without_writes(env):
     engine, client, headers = env
     item = intake(engine, "Booking Number: EIW-103\n")
     before = snapshot(engine)
-    refused = confirm(client, headers["dispatcher"], item, "Not A Customer Inc")
+    refused = client.post(f"/api/v1/work-items/{item}/confirm-customer", headers=headers["dispatcher"],
+                          json=protected_confirmation(item, "Not A Customer Inc", customer_id=9223372036854775807))
     assert refused.status_code == 409 and "customer_not_found" in refused.json()["error"]["message"]
     assert snapshot(engine) == before
 

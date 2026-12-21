@@ -631,8 +631,8 @@ def protected_confirmation(intake_id, customer: str, *, customer_id=None) -> dic
     `customer` is sent as given. Unless `customer_id` is supplied, the id is
     the record whose company_name equals it exactly, else the one record it
     denotes by identity key (so a variant spelling is sent against its
-    record and refused as customer_identity_changed), else 0 (no record:
-    customer_not_found)."""
+    record and refused as customer_identity_changed). If neither exists the
+    helper raises: a test of a missing customer must name the id it sends."""
     from sqlalchemy import text
 
     from application.work_items.email_matching import evidence_fingerprint
@@ -651,7 +651,9 @@ def protected_confirmation(intake_id, customer: str, *, customer_id=None) -> dic
                 customer_id = exact[0]
             else:
                 matches = customer_confirmation_repo.find_customer_matches(conn, customer)
-                customer_id = matches[0]["id"] if len(matches) == 1 else 0
+                if len(matches) != 1:
+                    raise LookupError(f"No single customer record for {customer!r}; pass customer_id explicitly.")
+                customer_id = matches[0]["id"]
         latest = customer_confirmation_repo.latest_confirmation(conn, int(intake_id))
         evidence = email_customer_evidence(dict(row["parsed_data"] or {}), row["source_subject"] or "",
                                            row["raw_text"] or "")

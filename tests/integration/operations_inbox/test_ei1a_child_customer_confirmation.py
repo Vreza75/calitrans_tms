@@ -309,9 +309,11 @@ def test_invalid_confirmed_customer_values_are_rejected_without_writes(engine, v
     from application.exceptions import ValidationError
 
     b = Booking(engine)
+    # A complete selection for the real record, with only the name invalid.
+    kwargs = protected_confirmation_kwargs(b.intake, DRAFT_CUSTOMER)
     before = snapshot(engine)
     with pytest.raises(ValidationError):
-        b.confirm(value)
+        confirm_work_item_customer(b.intake, value, actor=DISPATCHER, **kwargs)
     assert snapshot(engine) == before
 
 

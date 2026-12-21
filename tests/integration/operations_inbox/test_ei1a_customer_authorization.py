@@ -163,7 +163,9 @@ def test_contradictory_customer_labels_block_every_mutation_in_either_order(env,
     for route, payload in (
         ("update-load", {"load_id": load, "approved_fields": {"Customer": first, "Warehouse": "X"}}),
         ("link-load", {"load_id": load}),
-        ("confirm-customer", protected_confirmation(intake, first)),
+        # The labels name no customer-master record; conflicting evidence is
+        # refused before any customer lookup, so the id is explicitly none.
+        ("confirm-customer", protected_confirmation(intake, first, customer_id=9223372036854775807)),
     ):
         _blocked(engine, lambda: _post(client, h["dispatcher"], intake, route, payload), "conflicting_customer")
 
@@ -343,7 +345,16 @@ def test_confirmation_requires_one_customer_master_record(env, customer, master_
             conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
                          [{"name": name} for name in master_names])
     intake, _ = _intake(engine, _update_body(_booking()))
-    _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "confirm-customer", protected_confirmation(intake, customer)), reason)
+    if master_names:
+        body = protected_confirmation(intake, customer)
+    else:
+        # No record: name an id that has none (a deleted record's), directly.
+        with engine.begin() as conn:
+            gone = conn.execute(text("insert into customers (company_name) values (:n) returning id"),
+                                {"n": customer}).scalar_one()
+            conn.execute(text("delete from customers where id = :i"), {"i": gone})
+        body = protected_confirmation(intake, customer, customer_id=gone)
+    _blocked(engine, lambda: _post(client, h["dispatcher"], intake, "confirm-customer", body), reason)
 
 
 @pytest.mark.parametrize("include_customer", [False, True])

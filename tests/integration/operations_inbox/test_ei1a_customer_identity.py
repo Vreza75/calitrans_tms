@@ -183,16 +183,69 @@ def test_only_the_presented_unicode_form_confirms_and_compatibility_forms_do_not
     response = env.post(intake, "confirm-customer", protected_confirmation(intake, composed))
     assert response.status_code == 200, response.text
     assert env.confirmations()[0]["customer_id"] == record
-    # A compatibility ligature is a different identity, not a silent match.
-    env.customer("ﬁne Freight")
-    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, "fine Freight")), 409, "customer_not_found")
+    # A compatibility ligature is a different identity, not a silent match:
+    # the name does not denote the record at all, and naming it against
+    # that record is refused.
+    ligature = env.customer("ﬁne Freight")
+    assert _identity_matches(env, "fine Freight") == []
+    env.blocked(lambda: env.post(intake, "confirm-customer",
+                                 protected_confirmation(intake, "fine Freight", customer_id=ligature)),
+                409, "customer_identity_changed")
 
 
 def test_non_ascii_case_variant_is_not_silently_bound(env):
-    env.customer("Ölwerk Transport")
+    record = env.customer("Ölwerk Transport")
     intake = env.intake(_weak_update(_booking()))
-    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, "ölwerk transport")), 409,
-                "customer_not_found")
+    assert _identity_matches(env, "ölwerk transport") == []
+    env.blocked(lambda: env.post(intake, "confirm-customer",
+                                 protected_confirmation(intake, "ölwerk transport", customer_id=record)),
+                409, "customer_identity_changed")
+
+
+def _identity_matches(env, name):
+    from repositories import customer_confirmation_repo
+
+    with env.engine.connect() as conn:
+        return [int(m["id"]) for m in customer_confirmation_repo.find_customer_matches(conn, name)]
+
+
+def test_customer_not_found_is_decided_by_the_submitted_id(env):
+    """Direct: an id with no customer-master record is customer_not_found,
+    whatever name accompanies it - a deleted record's former name included."""
+    gone = env.customer("Departed Shipper LLC")
+    with env.engine.begin() as conn:
+        conn.execute(text("delete from customers where id = :i"), {"i": gone})
+    intake = env.intake(_weak_update(_booking()))
+    for customer_id, name in ((gone, "Departed Shipper LLC"), (9223372036854775807, "Departed Shipper LLC")):
+        env.blocked(lambda: env.post(intake, "confirm-customer",
+                                     protected_confirmation(intake, name, customer_id=customer_id)),
+                    409, "customer_not_found")
+    assert env.confirmations() == []
+
+
+@pytest.mark.parametrize("name", ["", "   ", "\t\n", "\u00a0"])
+def test_empty_or_whitespace_only_customer_name_is_refused(env, name):
+    env.customer("Gulf Coast Retail Distribution")
+    intake = env.intake(_weak_update(_booking()))
+    body = {**protected_confirmation(intake, "Gulf Coast Retail Distribution"), "customer": name}
+    env.blocked(lambda: env.post(intake, "confirm-customer", body), 422)
+    assert env.confirmations() == []
+
+
+def test_command_refuses_a_blank_customer_name(env):
+    from application.auth.models import AuthenticatedActor, Role
+    from application.exceptions import ValidationError
+    from application.work_items.customer_confirmation import confirm_work_item_customer
+
+    env.customer("Gulf Coast Retail Distribution")
+    intake = env.intake(_weak_update(_booking()))
+    kwargs = protected_confirmation_kwargs(intake, "Gulf Coast Retail Distribution")
+    actor = AuthenticatedActor("dispatcher@example.invalid", Role.DISPATCHER)
+    before = env.snapshot()
+    for name in ("", "   ", "\t\n", "\u00a0"):
+        with pytest.raises(ValidationError, match="customer is required"):
+            confirm_work_item_customer(intake, name, actor=actor, **kwargs)
+    assert env.snapshot() == before
 
 
 @pytest.mark.parametrize("names, typed", [
