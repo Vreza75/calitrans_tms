@@ -196,11 +196,21 @@ def test_ambiguous_customer_identities_are_rejected(env, names, typed):
     env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": typed}), 409, "customer_ambiguous")
 
 
-def test_client_supplied_customer_id_and_role_are_ignored(env):
+def test_client_supplied_customer_id_cannot_steer_and_role_is_ignored(env):
     eszett, ss = env.customer(STRASSE_ESZETT), env.customer(STRASSE_SS)
     intake = env.intake(_weak_update(_booking()))
-    response = env.post(intake, "confirm-customer",
-                        {"customer": STRASSE_ESZETT, "customer_id": ss, "role": "admin", "confirmed": True})
+    # EI-1A-WEB-01-P2-CLOSURE: customer_id is now a selection field. Alone it
+    # is an incomplete selection (422); with the rest of a selection, an id
+    # that is not the named record's is refused. Neither writes anything.
+    lone = env.post(intake, "confirm-customer", {"customer": STRASSE_ESZETT, "customer_id": ss})
+    assert lone.status_code == 422, lone.text
+    steered = env.post(intake, "confirm-customer", {
+        "customer": STRASSE_ESZETT, "customer_id": ss, "expected_revision": "0",
+        "expected_evidence_fingerprint": "0" * 64})
+    assert steered.status_code == 409 and "(customer_identity_changed)" in steered.text, steered.text
+    assert env.confirmations() == []
+    # Role and confirmation flags remain ignored.
+    response = env.post(intake, "confirm-customer", {"customer": STRASSE_ESZETT, "role": "admin", "confirmed": True})
     assert response.status_code == 200, response.text
     assert env.confirmations()[0]["customer_id"] == eszett
 

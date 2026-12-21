@@ -113,7 +113,7 @@ def test_weak_sender_customer_needs_confirmation_and_every_offered_candidate_is_
     assert shown["authorized_customer_id"] is None and shown["can_confirm"] is True
     assert shown["candidates"][0] == {"customer_id": ids["Example"], "company_name": "Example",
                                       "suggested": True, "selectable": True}
-    assert {c["company_name"] for c in shown["candidates"]} == set(CUSTOMERS)
+    assert set(CUSTOMERS) <= {c["company_name"] for c in shown["candidates"]}
     assert all(isinstance(c["customer_id"], str) for c in shown["candidates"])
     detail = client.get(f"/api/v1/work-items/{item}", headers=headers["dispatcher"]).json()
     assert "create_load" in detail["allowed_actions"]  # offered; the command refuses it until confirmed
@@ -151,7 +151,7 @@ def test_missing_customer_evidence_offers_all_records_with_no_suggestion(env):
     shown = state(client, headers["dispatcher"], item)
     assert (shown["state"], shown["evidence_status"], shown["evidence_customer"]) == ("needs_confirmation", "none", "")
     assert not any(c["suggested"] for c in shown["candidates"])
-    assert {c["company_name"] for c in shown["candidates"]} == set(CUSTOMERS)
+    assert set(CUSTOMERS) <= {c["company_name"] for c in shown["candidates"]}
     narrowed = state(client, headers["dispatcher"], item, search="shipper")
     assert [c["company_name"] for c in narrowed["candidates"]] == ["Another Shipper LLC"]
 

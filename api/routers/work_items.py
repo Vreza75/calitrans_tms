@@ -242,6 +242,10 @@ def confirm_customer(
     """Record an explicit, server-side customer confirmation for an email
     work item. The only way a sender-derived or absent customer can
     authorize create/update/link (see application.work_items.email_matching)."""
-    result = confirm_work_item_customer(work_item_id, payload.customer, actor=actor)
+    result = confirm_work_item_customer(
+        work_item_id, payload.customer, actor=actor, customer_id=payload.customer_id,
+        expected_revision=payload.expected_revision,
+        expected_evidence_fingerprint=payload.expected_evidence_fingerprint,
+    )
     return ConfirmCustomerOut(**result.__dict__)
 

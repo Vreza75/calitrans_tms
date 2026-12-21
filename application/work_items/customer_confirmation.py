@@ -54,12 +54,35 @@ class CustomerConfirmation:
     customer: str
     evidence_status: str
     confirmation_id: int
+    customer_id: int | None = None
+    recorded: bool = True  # False: an identical retry returned the existing confirmation
+
+
+def _same_actor(a, b) -> bool:
+    return safe_str(a).strip().lower() == safe_str(b).strip().lower()
+
+
+def _as_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def confirm_work_item_customer(
     work_item_id: int, customer: str, *, actor: AuthenticatedActor,
+    customer_id: int | None = None, expected_revision: int | None = None,
+    expected_evidence_fingerprint: str | None = None,
 ) -> CustomerConfirmation:
+    """Confirm by typed name, or - when customer_id, expected_revision and
+    expected_evidence_fingerprint are given together - confirm the exact
+    record an operator selected from the read model, only if nothing has
+    changed since it was read (EI-1A-WEB-01-P2-CLOSURE)."""
     require_permission(actor, Permission.WORK_ITEM_MANAGE)
+    selection = (customer_id, expected_revision, expected_evidence_fingerprint)
+    if any(v is not None for v in selection) and not all(v is not None for v in selection):
+        raise ValidationError("customer_id, expected_revision and expected_evidence_fingerprint go together.")
+    selected = customer_id is not None
     typed = safe_str(customer)  # passed raw to PostgreSQL, which alone decides identity
     if not typed.strip():
         raise ValidationError("A customer is required to confirm.")
@@ -102,22 +125,59 @@ def confirm_work_item_customer(
         # P2-01: customer-master identity is decided in PostgreSQL only; the
         # stable ID is the authority and its canonical name is persisted.
         matches = customer_confirmation_repo.find_customer_matches(conn, typed)
-        if len(matches) != 1:
+        if selected:
+            # A selection names one record by id. It must still carry the
+            # exact name the operator saw, and that name must still identify
+            # only that record - a rename, or an old name given to another
+            # record, never redirects the confirmation.
+            record = customer_confirmation_repo.get_customer(conn, int(customer_id))
+            if record is None:
+                raise ConflictError(review_reason("customer_not_found"))
+            if record["company_name"] != typed:
+                raise ConflictError(review_reason("customer_identity_changed"))
+            if len(matches) > 1:
+                raise ConflictError(review_reason("customer_ambiguous"))
+            if [int(m["id"]) for m in matches] != [int(customer_id)]:
+                raise ConflictError(review_reason("customer_identity_changed"))
+        elif len(matches) != 1:
             raise ConflictError(review_reason("customer_not_found" if not matches else "customer_ambiguous"))
-        record = matches[0]
+        else:
+            record = matches[0]
         ineligible = confirmation_ineligibility(label, int(record["id"]))
         if ineligible:
             raise ConflictError(review_reason(ineligible))
         customer = record["company_name"]
         normalized = customer_key(customer)
+        fingerprint = evidence_fingerprint(row, evidence)
+
+        # Confirmations of this work item are serialized by the intake row
+        # lock above, so `latest` cannot change before this commits.
+        latest = customer_confirmation_repo.latest_confirmation(conn, int(work_item_id))
+
+        # P3-01: an identical retry - same customer, same evidence, same
+        # actor (whose current authority was just rechecked) - returns the
+        # recorded confirmation instead of adding history.
+        if (latest is not None and _as_int(latest.get("customer_id")) == int(record["id"])
+                and latest.get("evidence_fingerprint") == fingerprint and _same_actor(latest.get("actor"), actor.actor)
+                and (not selected or expected_evidence_fingerprint == fingerprint)):
+            return CustomerConfirmation(True, int(work_item_id), customer, evidence.status, int(latest["id"]),
+                                        int(record["id"]), recorded=False)
+
+        # P2-02: a selection was made against one revision and one body of
+        # evidence; anything newer means the operator did not see it.
+        if selected:
+            if (int(latest["id"]) if latest else 0) != int(expected_revision):
+                raise ConflictError(review_reason("customer_confirmation_conflict"))
+            if fingerprint != expected_evidence_fingerprint:
+                raise ConflictError(review_reason("customer_evidence_changed"))
 
         confirmation_id = customer_confirmation_repo.insert_confirmation(
             conn, intake_id=int(work_item_id), actor=actor.actor, role=str(account["role"]),
             customer=customer, normalized_customer=normalized, customer_id=record["id"],
-            evidence_fingerprint=evidence_fingerprint(row, evidence),
+            evidence_fingerprint=fingerprint,
             evidence_status=evidence.status, claims=list(evidence.claims),
         )
-    return CustomerConfirmation(True, int(work_item_id), customer, evidence.status, confirmation_id)
+    return CustomerConfirmation(True, int(work_item_id), customer, evidence.status, confirmation_id, int(record["id"]))
 
 
 # --- Read path (EI-1A-WEB-01): what the Inbox shows before a confirmation ---
@@ -168,6 +228,8 @@ class CustomerConfirmationState:
     candidates: tuple[ConfirmationCandidate, ...]
     candidates_truncated: bool
     can_confirm: bool
+    confirmation_revision: int = 0  # latest confirmation id; 0 when none
+    evidence_fingerprint: str = ""  # what a selection must be confirmed against
 
 
 def get_customer_confirmation_state(
@@ -183,8 +245,16 @@ def get_customer_confirmation_state(
     this only tells the operator what the command will accept now."""
     intake = table("order_intake", column("id"), column("source"), column("source_subject"),
                    column("raw_text"), column("parsed_data"))
-    can_manage = _role_can_confirm(getattr(actor.role, "value", actor.role))  # session role; the command rechecks the account
     with transaction() as conn:
+        # P2-03: a session's role is historical. Read the account's current
+        # status and role (share-locked, as the command does) before any
+        # customer-directory data is returned: disabled or unknown accounts
+        # get nothing; an account that can no longer confirm gets no
+        # candidates and can_confirm=False.
+        account = user_repo.lock_current_account(conn, actor.actor)
+        if not account or not account["is_active"]:
+            raise AuthorizationError("Your account is not currently authorized to view customer confirmation.")
+        can_manage = _role_can_confirm(account["role"])
         row = conn.execute(
             select(intake.c.id, intake.c.source, intake.c.source_subject, intake.c.raw_text, intake.c.parsed_data)
             .where(intake.c.id == int(work_item_id))
@@ -224,7 +294,7 @@ def _confirmation_state(conn, row: dict, *, can_manage: bool, search: str) -> Cu
 
     candidates: tuple[ConfirmationCandidate, ...] = ()
     truncated = False
-    if state in _CONFIRMABLE_STATES:
+    if can_manage and state in _CONFIRMABLE_STATES:
         label = resolve_label_identity(conn, evidence)
         pool = list(label.candidate_ids) if label.status == "unverifiable" else None if label.status == "none" else []
         suggested_ids: set[int] = set(label.candidate_ids) if label.status == "unverifiable" else set()
@@ -253,4 +323,6 @@ def _confirmation_state(conn, row: dict, *, can_manage: bool, search: str) -> Cu
         authorized_customer_id=authority.customer_id, authorized_customer=authority.customer,
         latest_confirmation=recorded, candidates=candidates, candidates_truncated=truncated,
         can_confirm=can_manage and state in _CONFIRMABLE_STATES,
+        confirmation_revision=int(latest["id"]) if latest is not None else 0,
+        evidence_fingerprint=evidence_fingerprint(row, evidence),
     )
