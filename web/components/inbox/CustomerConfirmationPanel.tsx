@@ -16,6 +16,16 @@ import { useConfirmCustomer, useCustomerConfirmation } from "@/lib/api/useInbox"
 
 const SEARCH_DELAY_MS = 300;
 
+// What the operator chose, bound to the state that was on screen when they
+// chose it. Confirm sends exactly this - never a later refreshed revision or
+// fingerprint - so the server refuses the choice if anything changed since.
+type Selection = {
+  customerId: EntityId;
+  customer: string;
+  revision: string;
+  fingerprint: string;
+};
+
 function confirmErrorMessage(error: unknown): string {
   const reason = customerReasonMessage(reasonFromError(error));
   if (reason) return reason;
@@ -44,7 +54,7 @@ function formatWhen(value: string | null | undefined): string {
 export function CustomerConfirmationPanel({ workItemId }: { workItemId: EntityId }) {
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
-  const [selectedId, setSelectedId] = useState<EntityId | null>(null);
+  const [selection, setSelection] = useState<Selection | null>(null);
   const [changing, setChanging] = useState(false);
   const [confirmedId, setConfirmedId] = useState<EntityId | null>(null);
 
@@ -67,27 +77,40 @@ export function CustomerConfirmationPanel({ workItemId }: { workItemId: EntityId
     );
   if (!state.applicable) return null;
 
-  const selected: ConfirmationCandidate | undefined = state.candidates.find((c) => c.customer_id === selectedId);
+  const selectedId = selection?.customerId ?? null;
+  const selectionOutdated =
+    selection !== null &&
+    (selection.revision !== state.confirmation_revision || selection.fingerprint !== state.evidence_fingerprint);
+
+  function choose(candidate: ConfirmationCandidate) {
+    if (!state) return;
+    setSelection({
+      customerId: candidate.customer_id,
+      customer: candidate.company_name,
+      revision: state.confirmation_revision,
+      fingerprint: state.evidence_fingerprint,
+    });
+  }
   const showPicker = state.can_confirm && (state.state !== "confirmed" || changing);
   const confirmedOther =
     confirmedId !== null && state.state === "confirmed" && state.authorized_customer_id !== confirmedId;
 
   function handleConfirm() {
-    if (!selected || !state) return;
-    const target = selected.customer_id;
-    // The exact record and the exact state the operator is looking at: the
-    // server refuses the confirmation if either changed since (P2-01, P2-02).
+    if (!selection) return;
+    const target = selection.customerId;
+    // The exact record and the exact state presented when it was chosen: the
+    // server refuses the confirmation if either changed since.
     confirm.mutate(
       {
-        customer: selected.company_name,
-        customer_id: selected.customer_id,
-        expected_revision: state.confirmation_revision,
-        expected_evidence_fingerprint: state.evidence_fingerprint,
+        customer: selection.customer,
+        customer_id: selection.customerId,
+        expected_revision: selection.revision,
+        expected_evidence_fingerprint: selection.fingerprint,
       },
       {
         onSuccess: () => {
           setConfirmedId(target);
-          setSelectedId(null);
+          setSelection(null);
           setChanging(false);
           setSearchInput("");
           setSearch("");
@@ -203,7 +226,7 @@ export function CustomerConfirmationPanel({ workItemId }: { workItemId: EntityId
                     value={candidate.customer_id}
                     checked={selectedId === candidate.customer_id}
                     disabled={!candidate.selectable || confirm.isPending}
-                    onChange={() => setSelectedId(candidate.customer_id)}
+                    onChange={() => choose(candidate)}
                   />
                   <span className="inbox-customer__candidate-name">{candidate.company_name}</span>
                   {candidate.suggested && <span className="status-badge">Suggested</span>}
@@ -218,12 +241,18 @@ export function CustomerConfirmationPanel({ workItemId }: { workItemId: EntityId
           {state.candidates_truncated && (
             <p className="inline-status">Showing the first {state.candidates.length} customers. Type to narrow the list.</p>
           )}
+          {selectionOutdated && (
+            <p role="status" className="inline-status">
+              This item changed after you chose {selection?.customer}. Confirming that choice will be refused; review
+              the customer above and choose again.
+            </p>
+          )}
           <div className="inbox-customer__buttons">
-            <button type="button" disabled={!selected || confirm.isPending} onClick={handleConfirm}>
-              {confirm.isPending ? "Confirming..." : selected ? `Confirm ${selected.company_name}` : "Confirm customer"}
+            <button type="button" disabled={!selection || confirm.isPending} onClick={handleConfirm}>
+              {confirm.isPending ? "Confirming..." : selection ? `Confirm ${selection.customer}` : "Confirm customer"}
             </button>
             {changing && (
-              <button type="button" className="button-secondary" onClick={() => { setChanging(false); setSelectedId(null); }}>
+              <button type="button" className="button-secondary" onClick={() => { setChanging(false); setSelection(null); }}>
                 Cancel
               </button>
             )}

@@ -859,22 +859,30 @@ export interface components {
         };
         /**
          * ConfirmCustomerIn
-         * @description `customer` alone confirms by typed name (the original contract).
-         *     A selection from the customer-confirmation read model also sends the
-         *     record's exact id and the revision and evidence fingerprint the operator
-         *     saw - all three or none. With them the command confirms only that
-         *     record, only if `customer` is still its exact name, and only if nothing
-         *     changed since it was read (EI-1A-WEB-01-P2-CLOSURE).
+         * @description A protected selection from the customer-confirmation read model, all
+         *     fields required (EI-1A-WEB-01-FINAL-CLOSURE; there is no name-only
+         *     confirmation): the record's exact id, its name exactly as presented,
+         *     and the confirmation revision and evidence fingerprint the operator
+         *     saw. The command confirms only that record, only if `customer` is still
+         *     its exact name, and only if nothing changed since it was read.
          */
         ConfirmCustomerIn: {
             /** Customer */
             customer: string;
-            /** Customer Id */
-            customer_id?: string | null;
-            /** Expected Revision */
-            expected_revision?: string | null;
+            /**
+             * Customer Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            customer_id: string;
+            /**
+             * Expected Revision
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            expected_revision: string;
             /** Expected Evidence Fingerprint */
-            expected_evidence_fingerprint?: string | null;
+            expected_evidence_fingerprint: string;
         };
         /** ConfirmCustomerOut */
         ConfirmCustomerOut: {

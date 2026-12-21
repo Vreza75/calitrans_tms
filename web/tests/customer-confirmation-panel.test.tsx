@@ -195,6 +195,30 @@ describe("CustomerConfirmationPanel", () => {
     );
   });
 
+  it("sends the revision and evidence presented when the customer was chosen, not a refreshed one", async () => {
+    const { ApiError } = await vi.importActual<typeof import("@/lib/api/client")>("@/lib/api/client");
+    postMock.mockRejectedValue(new ApiError(409, "Email load action requires review (customer_confirmation_conflict)."));
+    renderWith(<CustomerConfirmationPanel workItemId={ITEM} />);
+    fireEvent.click(await screen.findByRole("radio", { name: /Adjacent Beta/ }));
+
+    // The state refreshes after the choice (here via a search), with a newer
+    // revision and different evidence.
+    currentState = baseState({ confirmation_revision: "9007199254741005", evidence_fingerprint: "b".repeat(64) });
+    fireEvent.change(screen.getByLabelText("Find a customer"), { target: { value: "Adjacent" } });
+    expect(await screen.findByText(/This item changed after you chose Adjacent Beta/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Adjacent Beta" }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(`/api/v1/work-items/${ITEM}/confirm-customer`, {
+        customer: "Adjacent Beta",
+        customer_id: BETA,
+        expected_revision: "0",
+        expected_evidence_fingerprint: FINGERPRINT,
+      }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("confirmed by someone else");
+  });
+
   it("lets a confirmed customer be changed only on request", async () => {
     currentState = CONFIRMED_BETA;
     renderWith(<CustomerConfirmationPanel workItemId={ITEM} />);
