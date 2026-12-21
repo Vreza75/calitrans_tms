@@ -288,3 +288,27 @@ def test_reinstated_account_sees_the_directory_again(env):
     restored = state(client, headers["dispatcher"], item)
     assert restored["can_confirm"] is True and restored["candidates"]
 
+
+def test_a_retry_is_not_idempotent_when_the_recorded_role_no_longer_authorizes(env):
+    """FINAL-CLOSURE (R-02): the identical-retry shortcut also requires the
+    latest confirmation's recorded role to still grant confirmation, as
+    resolve_customer_authority does; otherwise the retry is recorded anew."""
+    engine, client, headers = env
+    item = intake(engine, "Booking Number: EIP-213\n")
+    first = post_confirm(client, headers["dispatcher"], item, selection(state(client, headers["dispatcher"], item), GULF))
+    assert first.status_code == 200
+    # The recorded role stops granting confirmation (e.g. a permission change).
+    with engine.begin() as conn:
+        conn.execute(text("""
+            update dispatcher_actions set metadata = jsonb_set(metadata, '{role}', '"accounting"')
+            where id = :id
+        """), {"id": int(first.json()["confirmation_id"])})
+    unauthorized = state(client, headers["dispatcher"], item)
+    assert unauthorized["state"] == "needs_confirmation"  # the row no longer authorizes
+    assert unauthorized["confirmation_revision"] == first.json()["confirmation_id"]
+
+    retry = post_confirm(client, headers["dispatcher"], item, selection(unauthorized, GULF))
+    assert retry.status_code == 200 and retry.json()["recorded"] is True
+    assert retry.json()["confirmation_id"] != first.json()["confirmation_id"]
+    assert len(history(engine, item)) == 2
+    assert state(client, headers["dispatcher"], item)["state"] == "confirmed"

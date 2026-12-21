@@ -150,12 +150,13 @@ def confirm_work_item_customer(
         latest = customer_confirmation_repo.latest_confirmation(conn, int(work_item_id))
 
         # P3-01: an identical retry - same customer, same evidence, same
-        # actor (whose current authority was just rechecked) - returns the
-        # recorded confirmation instead of adding history. Anything else
-        # falls through to the revision check.
+        # actor (whose current authority was just rechecked), and a recorded
+        # role that still grants confirmation (as resolve_customer_authority
+        # requires) - returns the recorded confirmation instead of adding
+        # history. Anything else falls through to the revision check.
         if (latest is not None and _as_int(latest.get("customer_id")) == int(record["id"])
                 and latest.get("evidence_fingerprint") == fingerprint == expected_evidence_fingerprint
-                and _same_actor(latest.get("actor"), actor.actor)):
+                and _same_actor(latest.get("actor"), actor.actor) and _role_can_confirm(latest.get("role"))):
             return CustomerConfirmation(True, int(work_item_id), customer, evidence.status, int(latest["id"]),
                                         int(record["id"]), recorded=False)
 
