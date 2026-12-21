@@ -1,5 +1,9 @@
 # Session Handoff
 
+## EI-1A-WEB-01-FINAL-P3-CLOSURE (2026-12-21)
+
+R5-01: the Customer panel is keyed by work item, so a choice and its captured state never carry over. R5-02: a refused confirmation clears the choice, the reason stays visible, and the same customer can be chosen again from refreshed state. R5-03: the test helper no longer sends an implicit id 0; there are direct customer-not-found tests and empty or whitespace-only name tests. There is no contract, authorization or schema change.
+
 ## EI-1A-WEB-01-FINAL-CLOSURE (2026-12-21)
 
 The owner decided to make the protected confirmation contract mandatory and to close the three remaining P3s from the P2 review.
