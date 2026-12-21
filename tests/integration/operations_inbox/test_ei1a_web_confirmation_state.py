@@ -20,6 +20,7 @@ from application.auth.password import hash_password
 from db_client import get_engine
 from repositories.user_repo import create_user
 from tests.integration.operations_inbox.harness import (
+    protected_confirmation,
     require_scratch_database_url,
     reset_scratch_data,
     reset_scratch_schema,
@@ -94,7 +95,8 @@ def state(client, headers, item, **params):
 
 
 def confirm(client, headers, item, customer):
-    return client.post(f"/api/v1/work-items/{item}/confirm-customer", headers=headers, json={"customer": customer})
+    return client.post(f"/api/v1/work-items/{item}/confirm-customer", headers=headers,
+                       json=protected_confirmation(item, customer))
 
 
 def customer_ids(engine):

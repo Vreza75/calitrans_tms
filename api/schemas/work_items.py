@@ -205,28 +205,23 @@ class LinkLoadIn(BaseModel):
 
 
 class ConfirmCustomerIn(BaseModel):
-    """`customer` alone confirms by typed name (the original contract).
-    A selection from the customer-confirmation read model also sends the
-    record's exact id and the revision and evidence fingerprint the operator
-    saw - all three or none. With them the command confirms only that
-    record, only if `customer` is still its exact name, and only if nothing
-    changed since it was read (EI-1A-WEB-01-P2-CLOSURE)."""
+    """A protected selection from the customer-confirmation read model, all
+    fields required (EI-1A-WEB-01-FINAL-CLOSURE; there is no name-only
+    confirmation): the record's exact id, its name exactly as presented,
+    and the confirmation revision and evidence fingerprint the operator
+    saw. The command confirms only that record, only if `customer` is still
+    its exact name, and only if nothing changed since it was read."""
 
-    customer: str
-    customer_id: BigIntIdIn | None = None
-    expected_revision: BigIntIdIn | None = None
-    expected_evidence_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    customer: str = Field(min_length=1)
+    customer_id: BigIntIdIn
+    expected_revision: BigIntIdIn
+    expected_evidence_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
-    def _selection_is_complete(self) -> "ConfirmCustomerIn":
-        given = [self.customer_id is not None, self.expected_revision is not None,
-                 self.expected_evidence_fingerprint is not None]
+    def _revision_not_negative(self) -> "ConfirmCustomerIn":
         # PydanticCustomError carries no exception object in its context, so
         # the 422 envelope can serialize it.
-        if any(given) and not all(given):
-            raise PydanticCustomError("selection_incomplete",
-                                      "customer_id, expected_revision and expected_evidence_fingerprint go together.")
-        if self.expected_revision is not None and self.expected_revision < 0:
+        if self.expected_revision < 0:
             raise PydanticCustomError("revision_negative", "expected_revision must not be negative.")
         return self
 

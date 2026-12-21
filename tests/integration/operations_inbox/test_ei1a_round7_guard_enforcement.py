@@ -26,6 +26,7 @@ from tests.integration.operations_inbox.legacy_ingest import ROUND_1_HEAD, inges
 from tests.integration.operations_inbox.mime_ingest import ingest_mime
 from tests.integration.operations_inbox.test_ei1a_customer_identity import _booking, env  # noqa: F401
 from tests.integration.operations_inbox.test_ei1a_provenance_attachments_routing import _email, _refused, _update
+from tests.integration.operations_inbox.harness import protected_confirmation
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -87,7 +88,7 @@ def _legacy_confirmed(env):
     booking = _booking()
     load_b = env.load(booking, PLAIN_B)
     intake = ingest_mime_at(ROUND_1_HEAD, env.engine, require_scratch_database_url(), _email(booking, ZWSP_A))
-    assert env.post(intake, "confirm-customer", {"customer": PLAIN_B}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, PLAIN_B)).status_code == 200
     return intake, b_id, load_b
 
 
@@ -106,7 +107,7 @@ def test_guard_drift_refuses_every_customer_authorized_mutation(env, admin, drif
     for call in (
         lambda: _update(env, intake, load_b),
         lambda: env.post(intake, "link-load", {"load_id": load_b}),
-        lambda: env.post(intake, "confirm-customer", {"customer": PLAIN_B}),
+        lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, PLAIN_B)),
         lambda: env.post(create_intake, "create-load", {"approved_fields": {
             "Booking Number": booking, "Customer": PLAIN_B, "TYPE": "Import"}}),
     ):

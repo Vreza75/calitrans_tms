@@ -32,6 +32,7 @@ from tests.integration.operations_inbox.harness import (
     reset_scratch_schema,
     scratch_database,
 )
+from tests.integration.operations_inbox.harness import protected_confirmation, protected_confirmation_kwargs
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -143,7 +144,7 @@ def _weak_update(booking):
 def test_strasse_variants_are_distinct_master_customers(env, selected, other):
     selected_id, other_id = env.customer(selected), env.customer(other)
     intake = env.intake(_weak_update(_booking()))
-    response = env.post(intake, "confirm-customer", {"customer": selected})
+    response = env.post(intake, "confirm-customer", protected_confirmation(intake, selected))
     assert response.status_code == 200, response.text
     assert response.json()["customer"] == selected
     [row] = env.confirmations()
@@ -155,62 +156,74 @@ def test_strasse_variants_are_distinct_master_customers(env, selected, other):
     "  gulf   coast retail DISTRIBUTION ",          # ASCII case and whitespace
     "Gulf Coast\tRetail\nDistribution",            # mixed whitespace
 ])
-def test_case_and_whitespace_still_match_the_canonical_record(env, typed):
+def test_case_and_whitespace_variants_of_a_selected_record_are_refused(env, typed):
+    # EI-1A-WEB-01-FINAL-CLOSURE: a confirmation selects a record by id and
+    # carries its name exactly as presented; a variant spelling is not the
+    # presented identity, even if it denotes the same record.
     record = env.customer("Gulf Coast Retail Distribution")
     intake = env.intake(_weak_update(_booking()))
-    response = env.post(intake, "confirm-customer", {"customer": typed})
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, typed, customer_id=record)),
+                409, "customer_identity_changed")
+    response = env.post(intake, "confirm-customer", protected_confirmation(intake, "Gulf Coast Retail Distribution"))
     assert response.status_code == 200, response.text
     assert response.json()["customer"] == "Gulf Coast Retail Distribution"
     assert env.confirmations()[0]["customer_id"] == record
 
 
-def test_canonically_equivalent_unicode_forms_match_but_compatibility_forms_do_not(env):
+def test_only_the_presented_unicode_form_confirms_and_compatibility_forms_do_not_match(env):
     composed = unicodedata.normalize("NFC", "Café Société")
     record = env.customer(composed)
     intake = env.intake(_weak_update(_booking()))
     decomposed = unicodedata.normalize("NFD", composed)
     assert decomposed != composed
-    response = env.post(intake, "confirm-customer", {"customer": decomposed})
+    # Canonically equivalent, but not the name as presented: refused.
+    env.blocked(lambda: env.post(intake, "confirm-customer",
+                                 protected_confirmation(intake, decomposed, customer_id=record)),
+                409, "customer_identity_changed")
+    response = env.post(intake, "confirm-customer", protected_confirmation(intake, composed))
     assert response.status_code == 200, response.text
     assert env.confirmations()[0]["customer_id"] == record
     # A compatibility ligature is a different identity, not a silent match.
     env.customer("ﬁne Freight")
-    env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": "fine Freight"}), 409, "customer_not_found")
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, "fine Freight")), 409, "customer_not_found")
 
 
 def test_non_ascii_case_variant_is_not_silently_bound(env):
     env.customer("Ölwerk Transport")
     intake = env.intake(_weak_update(_booking()))
-    env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": "ölwerk transport"}), 409,
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, "ölwerk transport")), 409,
                 "customer_not_found")
 
 
 @pytest.mark.parametrize("names, typed", [
-    (["ACME Freight", "Acme   Freight"], "acme freight"),
+    (["ACME Freight", "Acme   Freight"], "ACME Freight"),
     (["Café Société", unicodedata.normalize("NFD", "Café Société")], "Café Société"),
 ])
 def test_ambiguous_customer_identities_are_rejected(env, names, typed):
+    # Selecting either record by its exact name is refused while another
+    # record shares its identity key.
     for name in names:
         env.customer(name)
     intake = env.intake(_weak_update(_booking()))
-    env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": typed}), 409, "customer_ambiguous")
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, typed)), 409, "customer_ambiguous")
 
 
 def test_client_supplied_customer_id_cannot_steer_and_role_is_ignored(env):
     eszett, ss = env.customer(STRASSE_ESZETT), env.customer(STRASSE_SS)
     intake = env.intake(_weak_update(_booking()))
-    # EI-1A-WEB-01-P2-CLOSURE: customer_id is now a selection field. Alone it
-    # is an incomplete selection (422); with the rest of a selection, an id
-    # that is not the named record's is refused. Neither writes anything.
-    lone = env.post(intake, "confirm-customer", {"customer": STRASSE_ESZETT, "customer_id": ss})
-    assert lone.status_code == 422, lone.text
-    steered = env.post(intake, "confirm-customer", {
-        "customer": STRASSE_ESZETT, "customer_id": ss, "expected_revision": "0",
-        "expected_evidence_fingerprint": "0" * 64})
+    # EI-1A-WEB-01-FINAL-CLOSURE: every field of the protected selection is
+    # required; a name-only or incomplete request is refused (422), and an id
+    # that is not the named record's is refused (409). Neither writes.
+    full = protected_confirmation(intake, STRASSE_ESZETT)
+    for missing in ("customer", "customer_id", "expected_revision", "expected_evidence_fingerprint"):
+        partial = {k: v for k, v in full.items() if k != missing}
+        assert env.post(intake, "confirm-customer", partial).status_code == 422, missing
+    assert env.post(intake, "confirm-customer", {"customer": STRASSE_ESZETT}).status_code == 422
+    steered = env.post(intake, "confirm-customer", {**full, "customer_id": str(ss)})
     assert steered.status_code == 409 and "(customer_identity_changed)" in steered.text, steered.text
     assert env.confirmations() == []
     # Role and confirmation flags remain ignored.
-    response = env.post(intake, "confirm-customer", {"customer": STRASSE_ESZETT, "role": "admin", "confirmed": True})
+    response = env.post(intake, "confirm-customer", {**full, "role": "admin", "confirmed": True})
     assert response.status_code == 200, response.text
     assert env.confirmations()[0]["customer_id"] == eszett
 
@@ -221,7 +234,7 @@ def test_confirmed_eszett_customer_cannot_reach_the_ss_customers_load(env):
     booking = _booking()
     load = env.load(booking, STRASSE_SS)
     intake = env.intake(_weak_update(booking))
-    assert env.post(intake, "confirm-customer", {"customer": STRASSE_ESZETT}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, STRASSE_ESZETT)).status_code == 200
     env.blocked(lambda: env.post(intake, "update-load", {"load_id": load, "approved_fields": {"Warehouse": "X"}}),
                 409, "customer_mismatch")
     env.blocked(lambda: env.post(intake, "update-load",
@@ -233,7 +246,7 @@ def test_contradictory_eszett_and_ss_labels_are_conflicting(env):
     body = f"Customer: {STRASSE_ESZETT}\nCustomer: {STRASSE_SS}\nBooking Number: {_booking()}\n"
     intake = env.intake(body)
     env.customer(STRASSE_ESZETT)
-    env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": STRASSE_ESZETT}), 409,
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, STRASSE_ESZETT)), 409,
                 "conflicting_customer")
 
 
@@ -242,7 +255,10 @@ def test_single_load_persists_the_confirmed_canonical_customer(env):
     eszett = env.customer(STRASSE_ESZETT)
     booking = _booking()
     intake = env.intake(f"New booking.\nBooking Number: {booking}\n", request_type="New Booking")
-    assert env.post(intake, "confirm-customer", {"customer": "  straße   LOGISTICS "}).status_code == 200
+    env.blocked(lambda: env.post(intake, "confirm-customer",
+                                 protected_confirmation(intake, "  straße   LOGISTICS ", customer_id=eszett)),
+                409, "customer_identity_changed")
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, STRASSE_ESZETT)).status_code == 200
     created = env.post(intake, "create-load", {"approved_fields": {"Booking Number": booking, "TYPE": "Import"}})
     assert created.status_code == 200, created.text
     with env.engine.connect() as conn:
@@ -273,7 +289,7 @@ def test_child_loads_persist_the_confirmed_canonical_customer_and_reject_the_ss_
     booking = _booking()
     intake = env.intake(f"New booking.\nBooking Number: {booking}\n", request_type="New Booking", booking=booking)
     _draft(env, intake, booking, STRASSE_SS)
-    confirm_work_item_customer(intake, STRASSE_ESZETT, actor=actor)
+    confirm_work_item_customer(intake, STRASSE_ESZETT, actor=actor, **protected_confirmation_kwargs(intake, STRASSE_ESZETT))
     before = env.snapshot()
     with pytest.raises(ConflictError, match="ownership evidence differs"):
         approve_container_movements(actor=actor, intake_id=intake, conversation_key=booking, expected_quantity=2)
@@ -282,7 +298,7 @@ def test_child_loads_persist_the_confirmed_canonical_customer_and_reject_the_ss_
     booking = _booking()
     intake = env.intake(f"New booking.\nBooking Number: {booking}\n", request_type="New Booking", booking=booking)
     _draft(env, intake, booking, STRASSE_ESZETT)
-    confirm_work_item_customer(intake, STRASSE_ESZETT, actor=actor)
+    confirm_work_item_customer(intake, STRASSE_ESZETT, actor=actor, **protected_confirmation_kwargs(intake, STRASSE_ESZETT))
     approve_container_movements(actor=actor, intake_id=intake, conversation_key=booking, expected_quantity=2)
     with env.engine.connect() as conn:
         customers = conn.execute(text("select customer from loads where source_intake_id=:i order by id"),
@@ -305,17 +321,17 @@ def test_disabled_or_demoted_dispatcher_with_unexpired_session_cannot_confirm(en
     env.customer("Gulf Coast Retail Distribution")
     intake = env.intake(_weak_update(_booking()))
     _set_user(env, env.actors["dispatcher"].actor, **change)
-    env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": "Gulf Coast Retail Distribution"}), 403)
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, "Gulf Coast Retail Distribution")), 403)
 
 
 def test_active_dispatcher_confirms_and_accounting_and_anonymous_are_denied(env):
     env.customer("Gulf Coast Retail Distribution")
     intake = env.intake(_weak_update(_booking()))
-    env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": "Gulf Coast Retail Distribution"},
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, "Gulf Coast Retail Distribution"),
                                  role="accounting"), 403)
-    env.blocked(lambda: env.post(intake, "confirm-customer", {"customer": "Gulf Coast Retail Distribution"},
+    env.blocked(lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, "Gulf Coast Retail Distribution"),
                                  role="anonymous"), 401)
-    assert env.post(intake, "confirm-customer", {"customer": "Gulf Coast Retail Distribution"}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, "Gulf Coast Retail Distribution")).status_code == 200
 
 
 def test_existing_valid_historical_confirmation_survives_later_account_change(env):
@@ -325,7 +341,7 @@ def test_existing_valid_historical_confirmation_survives_later_account_change(en
     booking = _booking()
     load = env.load(booking, "Gulf Coast Retail Distribution")
     intake = env.intake(_weak_update(booking))
-    assert env.post(intake, "confirm-customer", {"customer": "Gulf Coast Retail Distribution"}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, "Gulf Coast Retail Distribution")).status_code == 200
     _set_user(env, env.actors["dispatcher"].actor, active=False)
     other = env.user("dispatcher")
     assert other
@@ -342,7 +358,7 @@ def test_concurrent_confirmation_and_creation_never_persist_an_unconfirmed_custo
 
     def confirm():
         barrier.wait()
-        return env.post(intake, "confirm-customer", {"customer": STRASSE_ESZETT}).status_code
+        return env.post(intake, "confirm-customer", protected_confirmation(intake, STRASSE_ESZETT)).status_code
 
     def create():
         barrier.wait()

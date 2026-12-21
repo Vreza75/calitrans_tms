@@ -22,6 +22,7 @@ from sqlalchemy import text
 
 from tests.integration.operations_inbox.mime_ingest import ingest_mime
 from tests.integration.operations_inbox.test_ei1a_customer_identity import _booking, env  # noqa: F401
+from tests.integration.operations_inbox.harness import protected_confirmation
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -151,10 +152,10 @@ def test_f1_ambiguous_historical_record_requires_renewed_confirmation(env):
     _, _, _, actions = _state(env, intake)
     assert "update_existing_load" not in actions
     _refused(env, lambda: _update(env, intake, load_b), "customer_provenance_unverified")
-    _refused(env, lambda: env.post(intake, "confirm-customer", {"customer": "Globex Freight"}),
+    _refused(env, lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, "Globex Freight")),
              "customer_evidence_mismatch")
 
-    confirmed = env.post(intake, "confirm-customer", {"customer": B})
+    confirmed = env.post(intake, "confirm-customer", protected_confirmation(intake, B))
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["work_item_id"] == str(intake) and int(confirmed.json()["confirmation_id"]) > 0
     _, _, _, actions = _state(env, intake)
@@ -175,7 +176,7 @@ def test_f1_historical_record_with_one_possible_customer_needs_confirmation(env)
     _, _, _, actions = _state(env, intake)
     assert "update_existing_load" not in actions
     _refused(env, lambda: _update(env, intake, load_b), "customer_provenance_unverified")
-    assert env.post(intake, "confirm-customer", {"customer": B}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, B)).status_code == 200
     _, _, _, actions = _state(env, intake)
     assert "update_existing_load" in actions
     assert _update(env, intake, load_b).status_code == 200
@@ -242,7 +243,7 @@ def test_f4_unconfirmed_customer_offers_no_update_until_a_dispatcher_confirms(en
     assert "update_existing_load" not in actions
     _refused(env, lambda: _update(env, intake, load_b), "customer_unconfirmed")
 
-    assert env.post(intake, "confirm-customer", {"customer": B}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, B)).status_code == 200
     _, _, _, actions = _state(env, intake)
     assert "update_existing_load" in actions
     assert _update(env, intake, load_b).status_code == 200

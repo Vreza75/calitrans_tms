@@ -619,3 +619,54 @@ def ensure_app_user(engine, email: str, role: str, *, active: bool = True) -> No
             values (:email, :email, 'not-a-login-hash', :role, :active)
             on conflict ((lower(email))) do update set role = excluded.role, is_active = excluded.is_active
         """), {"email": email, "role": role, "active": active})
+
+
+def protected_confirmation(intake_id, customer: str, *, customer_id=None) -> dict[str, Any]:
+    """A confirm-customer body under the protected contract
+    (EI-1A-WEB-01-FINAL-CLOSURE), built as the Web client builds it from
+    the read model: the record's exact id (decimal string), its name exactly
+    as presented, the latest confirmation revision and the current evidence
+    fingerprint - read from the scratch database bound by scratch_database().
+
+    `customer` is sent as given. Unless `customer_id` is supplied, the id is
+    the record whose company_name equals it exactly, else the one record it
+    denotes by identity key (so a variant spelling is sent against its
+    record and refused as customer_identity_changed), else 0 (no record:
+    customer_not_found)."""
+    from sqlalchemy import text
+
+    from application.work_items.email_matching import evidence_fingerprint
+    from db_client import transaction
+    from repositories import customer_confirmation_repo
+    from services.load_matching_service import email_customer_evidence
+
+    with transaction() as conn:
+        row = conn.execute(text(
+            "select id, source_subject, raw_text, parsed_data from order_intake where id = :i"
+        ), {"i": int(intake_id)}).mappings().one()
+        if customer_id is None:
+            exact = conn.execute(text("select id from customers where company_name = :n"),
+                                 {"n": customer}).scalars().all()
+            if exact:
+                customer_id = exact[0]
+            else:
+                matches = customer_confirmation_repo.find_customer_matches(conn, customer)
+                customer_id = matches[0]["id"] if len(matches) == 1 else 0
+        latest = customer_confirmation_repo.latest_confirmation(conn, int(intake_id))
+        evidence = email_customer_evidence(dict(row["parsed_data"] or {}), row["source_subject"] or "",
+                                           row["raw_text"] or "")
+        fingerprint = evidence_fingerprint(dict(row), evidence)
+    return {
+        "customer": customer,
+        "customer_id": str(customer_id),
+        "expected_revision": str(latest["id"]) if latest else "0",
+        "expected_evidence_fingerprint": fingerprint,
+    }
+
+
+def protected_confirmation_kwargs(intake_id, customer: str, **kwargs) -> dict[str, Any]:
+    """protected_confirmation() as keyword arguments for
+    application.work_items.customer_confirmation.confirm_work_item_customer."""
+    body = protected_confirmation(intake_id, customer, **kwargs)
+    return {"customer_id": int(body["customer_id"]), "expected_revision": int(body["expected_revision"]),
+            "expected_evidence_fingerprint": body["expected_evidence_fingerprint"]}

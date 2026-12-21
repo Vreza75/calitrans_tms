@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from tests.integration.operations_inbox.harness import protected_confirmation
 from tests.integration.operations_inbox.test_ei1a_web_confirmation_state import (  # noqa: F401 (fixture)
     env,
     intake,
@@ -270,9 +271,10 @@ def test_disabled_or_demoted_session_gets_no_candidate_directory(env, change):
         assert response.status_code == 200
         body = response.json()
         assert (body["candidates"], body["can_confirm"], body["candidates_truncated"]) == ([], False, False)
-    # The command refuses the same session too (existing behaviour).
+    # The command refuses the same session too, with a complete protected
+    # selection (so the refusal is authorization, not validation).
     assert client.post(f"/api/v1/work-items/{item}/confirm-customer", headers=headers["dispatcher"],
-                       json={"customer": "Example"}).status_code == 403
+                       json=protected_confirmation(item, "Example")).status_code == 403
     assert history(engine, item) == []
 
 
@@ -285,3 +287,4 @@ def test_reinstated_account_sees_the_directory_again(env):
     _set_account(engine, email, role="dispatcher")
     restored = state(client, headers["dispatcher"], item)
     assert restored["can_confirm"] is True and restored["candidates"]
+

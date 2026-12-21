@@ -71,19 +71,19 @@ def _as_int(value) -> int | None:
 
 def confirm_work_item_customer(
     work_item_id: int, customer: str, *, actor: AuthenticatedActor,
-    customer_id: int | None = None, expected_revision: int | None = None,
-    expected_evidence_fingerprint: str | None = None,
+    customer_id: int, expected_revision: int, expected_evidence_fingerprint: str,
 ) -> CustomerConfirmation:
-    """Confirm by typed name, or - when customer_id, expected_revision and
-    expected_evidence_fingerprint are given together - confirm the exact
-    record an operator selected from the read model, only if nothing has
-    changed since it was read (EI-1A-WEB-01-P2-CLOSURE)."""
+    """Confirm the exact customer-master record an operator selected, as it
+    was presented: `customer_id` with its name `customer` exactly as shown,
+    against the confirmation revision and evidence fingerprint the operator
+    saw. Refused if any of them changed since (EI-1A-WEB-01-FINAL-CLOSURE:
+    there is no name-only confirmation)."""
     require_permission(actor, Permission.WORK_ITEM_MANAGE)
-    selection = (customer_id, expected_revision, expected_evidence_fingerprint)
-    if any(v is not None for v in selection) and not all(v is not None for v in selection):
-        raise ValidationError("customer_id, expected_revision and expected_evidence_fingerprint go together.")
-    selected = customer_id is not None
-    typed = safe_str(customer)  # passed raw to PostgreSQL, which alone decides identity
+    if customer_id is None or expected_revision is None or not expected_evidence_fingerprint:
+        raise ValidationError("customer_id, customer, expected_revision and expected_evidence_fingerprint are required.")
+    if int(expected_revision) < 0:
+        raise ValidationError("expected_revision must not be negative.")
+    typed = safe_str(customer)  # the name as presented; compared exactly with the record
     if not typed.strip():
         raise ValidationError("A customer is required to confirm.")
     if len(" ".join(typed.split())) > MAX_CUSTOMER_LENGTH:
@@ -124,25 +124,20 @@ def confirm_work_item_customer(
 
         # P2-01: customer-master identity is decided in PostgreSQL only; the
         # stable ID is the authority and its canonical name is persisted.
+        # The selection names one record by id. It must still carry the exact
+        # name the operator saw, and that name must still identify only that
+        # record - a rename, or an old name given to another record, never
+        # redirects the confirmation.
+        record = customer_confirmation_repo.get_customer(conn, int(customer_id))
+        if record is None:
+            raise ConflictError(review_reason("customer_not_found"))
+        if record["company_name"] != typed:
+            raise ConflictError(review_reason("customer_identity_changed"))
         matches = customer_confirmation_repo.find_customer_matches(conn, typed)
-        if selected:
-            # A selection names one record by id. It must still carry the
-            # exact name the operator saw, and that name must still identify
-            # only that record - a rename, or an old name given to another
-            # record, never redirects the confirmation.
-            record = customer_confirmation_repo.get_customer(conn, int(customer_id))
-            if record is None:
-                raise ConflictError(review_reason("customer_not_found"))
-            if record["company_name"] != typed:
-                raise ConflictError(review_reason("customer_identity_changed"))
-            if len(matches) > 1:
-                raise ConflictError(review_reason("customer_ambiguous"))
-            if [int(m["id"]) for m in matches] != [int(customer_id)]:
-                raise ConflictError(review_reason("customer_identity_changed"))
-        elif len(matches) != 1:
-            raise ConflictError(review_reason("customer_not_found" if not matches else "customer_ambiguous"))
-        else:
-            record = matches[0]
+        if len(matches) > 1:
+            raise ConflictError(review_reason("customer_ambiguous"))
+        if [int(m["id"]) for m in matches] != [int(customer_id)]:
+            raise ConflictError(review_reason("customer_identity_changed"))
         ineligible = confirmation_ineligibility(label, int(record["id"]))
         if ineligible:
             raise ConflictError(review_reason(ineligible))
@@ -156,20 +151,20 @@ def confirm_work_item_customer(
 
         # P3-01: an identical retry - same customer, same evidence, same
         # actor (whose current authority was just rechecked) - returns the
-        # recorded confirmation instead of adding history.
+        # recorded confirmation instead of adding history. Anything else
+        # falls through to the revision check.
         if (latest is not None and _as_int(latest.get("customer_id")) == int(record["id"])
-                and latest.get("evidence_fingerprint") == fingerprint and _same_actor(latest.get("actor"), actor.actor)
-                and (not selected or expected_evidence_fingerprint == fingerprint)):
+                and latest.get("evidence_fingerprint") == fingerprint == expected_evidence_fingerprint
+                and _same_actor(latest.get("actor"), actor.actor)):
             return CustomerConfirmation(True, int(work_item_id), customer, evidence.status, int(latest["id"]),
                                         int(record["id"]), recorded=False)
 
-        # P2-02: a selection was made against one revision and one body of
+        # P2-02: the selection was made against one revision and one body of
         # evidence; anything newer means the operator did not see it.
-        if selected:
-            if (int(latest["id"]) if latest else 0) != int(expected_revision):
-                raise ConflictError(review_reason("customer_confirmation_conflict"))
-            if fingerprint != expected_evidence_fingerprint:
-                raise ConflictError(review_reason("customer_evidence_changed"))
+        if (int(latest["id"]) if latest else 0) != int(expected_revision):
+            raise ConflictError(review_reason("customer_confirmation_conflict"))
+        if fingerprint != expected_evidence_fingerprint:
+            raise ConflictError(review_reason("customer_evidence_changed"))
 
         confirmation_id = customer_confirmation_repo.insert_confirmation(
             conn, intake_id=int(work_item_id), actor=actor.actor, role=str(account["role"]),

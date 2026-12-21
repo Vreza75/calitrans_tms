@@ -29,6 +29,7 @@ from tests.integration.operations_inbox.legacy_ingest import ROUND_1_HEAD, inges
 from tests.integration.operations_inbox.mime_ingest import ingest_mime
 from tests.integration.operations_inbox.test_ei1a_customer_identity import _booking, env  # noqa: F401
 from tests.integration.operations_inbox.test_ei1a_provenance_attachments_routing import _email, _refused, _update
+from tests.integration.operations_inbox.harness import protected_confirmation
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -124,7 +125,7 @@ def _legacy_confirmed(env):
     booking = _booking()
     load_b = env.load(booking, PLAIN_B)
     intake = ingest_mime_at(ROUND_1_HEAD, env.engine, require_scratch_database_url(), _email(booking, ZWSP_A))
-    assert env.post(intake, "confirm-customer", {"customer": PLAIN_B}).status_code == 200
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, PLAIN_B)).status_code == 200
     return intake, b_id, load_b
 
 
@@ -180,7 +181,7 @@ def test_identity_writes_during_a_validated_confirmation(env, second, monkeypatc
     intake = ingest_mime_at(ROUND_1_HEAD, env.engine, require_scratch_database_url(), _email(booking, ZWSP_A))
 
     with Paused(monkeypatch, customer_confirmation, "confirmation_ineligibility",
-                lambda: env.post(intake, "confirm-customer", {"customer": PLAIN_B})) as paused:
+                lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, PLAIN_B))) as paused:
         for name, statements in {
             "rename out of the group": [(RENAME, {"n": "Bravo Freight", "i": b_id})],
             "rename into the group": [(RENAME, {"n": ZWSP2_C, "i": g_id})],

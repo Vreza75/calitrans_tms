@@ -23,6 +23,7 @@ from tests.integration.operations_inbox.legacy_ingest import ROUND_1_HEAD, inges
 from tests.integration.operations_inbox.mime_ingest import ingest_mime
 from tests.integration.operations_inbox.test_ei1a_customer_identity import _booking, env  # noqa: F401
 from tests.integration.operations_inbox.test_ei1a_provenance_attachments_routing import _email, _refused, _state, _update
+from tests.integration.operations_inbox.harness import protected_confirmation
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
@@ -109,7 +110,7 @@ def test_label_cut_at_the_preview_boundary_cannot_establish_authority(env, revis
     assert _preview(env, intake).endswith(f"Customer: {cut_name}")
     assert not _offered(env, intake)
     _refused(env, lambda: _update(env, intake, load_cut), "requires review")
-    _refused(env, lambda: env.post(intake, "confirm-customer", {"customer": cut_name}), "customer_evidence_mismatch")
+    _refused(env, lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, cut_name)), "customer_evidence_mismatch")
 
 
 @HISTORICAL
@@ -123,8 +124,8 @@ def test_partial_preview_requires_confirmation_limited_to_the_claim(env, revisio
     document = _beyond_preview(f"DELIVERY ORDER\nCustomer: {NBSP_A}\nBooking Number: {booking}\n", "End.\n")
     intake = _legacy(revision, env, _email(booking), document)
     _refused(env, lambda: _update(env, intake, load_a), "customer_provenance_unverified")
-    _refused(env, lambda: env.post(intake, "confirm-customer", {"customer": GLOBEX}), "customer_evidence_mismatch")
-    assert env.post(intake, "confirm-customer", {"customer": NBSP_A}).status_code == 200
+    _refused(env, lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, GLOBEX)), "customer_evidence_mismatch")
+    assert env.post(intake, "confirm-customer", protected_confirmation(intake, NBSP_A)).status_code == 200
     assert _update(env, intake, load_a).status_code == 200
 
 
@@ -137,7 +138,7 @@ def test_complete_historical_preview_keeps_its_workflow(env, revision):
     intake = _legacy(revision, env, _email(booking),
                      f"DELIVERY ORDER\nCustomer: {NBSP_A}\nBooking Number: {booking}\n")
     assert len(_preview(env, intake)) < PREVIEW
-    _refused(env, lambda: env.post(intake, "confirm-customer", {"customer": SPACE_B}), "customer_evidence_mismatch")
+    _refused(env, lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, SPACE_B)), "customer_evidence_mismatch")
     _refused(env, lambda: _update(env, intake, load_b), "customer_mismatch")
     assert _update(env, intake, load_a).status_code == 200
 
@@ -153,7 +154,7 @@ def test_current_long_attachment_is_parsed_in_full(env):
     assert _update(env, same, load_a).status_code == 200
     assert not _offered(env, conflicting)
     for call in (lambda: _update(env, conflicting, load_a),
-                 lambda: env.post(conflicting, "confirm-customer", {"customer": NBSP_A})):
+                 lambda: env.post(conflicting, "confirm-customer", protected_confirmation(conflicting, NBSP_A))):
         _refused(env, call, "conflicting_customer")
 
 
@@ -184,8 +185,8 @@ def test_full_length_preview_ending_in_whitespace_is_still_partial(env, revision
         assert len(preview) == PREVIEW and preview.endswith(last)
         assert not _offered(env, intake)
         _refused(env, lambda: _update(env, intake, load_a), "customer_provenance_unverified")
-        _refused(env, lambda: env.post(intake, "confirm-customer", {"customer": GLOBEX}), "customer_evidence_mismatch")
-    assert env.post(single, "confirm-customer", {"customer": NBSP_A}).status_code == 200
+        _refused(env, lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, GLOBEX)), "customer_evidence_mismatch")
+    assert env.post(single, "confirm-customer", protected_confirmation(single, NBSP_A)).status_code == 200
     assert _update(env, single, load_a).status_code == 200
 
 
@@ -200,5 +201,5 @@ def test_preview_one_character_short_is_complete(env, revision):
     document = head + _filler(PREVIEW - 1 - len(head))[:-1] + "."
     intake = _legacy(revision, env, _email(booking), document)
     assert len(_preview(env, intake)) == PREVIEW - 1
-    _refused(env, lambda: env.post(intake, "confirm-customer", {"customer": SPACE_B}), "customer_evidence_mismatch")
+    _refused(env, lambda: env.post(intake, "confirm-customer", protected_confirmation(intake, SPACE_B)), "customer_evidence_mismatch")
     assert _update(env, intake, load_a).status_code == 200
