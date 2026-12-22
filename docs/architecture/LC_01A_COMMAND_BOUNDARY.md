@@ -48,7 +48,7 @@ LC-01B.1 delivers the shared current-account authorization and the human/service
 | 12 | `dispatch.save_dispatch_progress` | DISPATCH_TRANSITION | new tx: check, then `_update_load_extra_fields(conn=...)` |
 | 13 | `dispatch.mark_load_ready_for_billing` | DISPATCH_TRANSITION | new tx: check, then `update_row_fields(conn=...)` |
 | 14 | `dispatch.log_dispatch_communication` | DISPATCH_COMMUNICATION_LOG | new tx: check, then `_insert_dispatch_message(conn=...)` |
-| 15 | `documents.attach_load_document` | DOCUMENT_ATTACH | pre-check before any storage access (no owner marker, root or staged file for a refused request), and first in the write tx; if that tx body fails, this request's staged file is removed (P2-02 closure) |
+| 15 | `documents.attach_load_document` | DOCUMENT_ATTACH | pre-check before any storage access (no owner marker, root or staged file for a refused request), and first in the write tx; if the write tx fails before its commit is attempted (cannot open, check, insert or outbox failure), this request's staged file is removed; an ambiguous commit failure keeps it for recovery (P2-02 closure) |
 | 16 | `admin.upsert_customer` | MASTER_DATA_EDIT | first in tx, before the customer-master lock |
 | 17 | `admin.upsert_warehouse` | MASTER_DATA_EDIT | new tx: check, then the existing SQL |
 | 18 | `admin.upsert_carrier` | MASTER_DATA_EDIT | same |
@@ -65,17 +65,23 @@ LC-01B.1 delivers the shared current-account authorization and the human/service
 
 Tests:
 
-- `tests/test_lc01b1_command_coverage.py` pins the matrix at 27 by static analysis. After P3-01 it only counts a check that always runs first: `authorize_current` as the first statement of the `with transaction()` block (imports aside, also inside a leading `try`), an unconditional `authorize=authorizer(...)` argument, or an unconditional call to a module helper that does one of these. A check inside if/else, a loop, an except handler, a short-circuit or a conditional expression, or after the first statement, fails. The four services that receive the callback must run `if authorize is not None: authorize(conn)` first in their transaction. Verified with synthetic cases and four mutations of the real code. It also unit-tests the helper and account-id binding. The behavioural PostgreSQL tests remain the primary evidence.
+- `tests/test_lc01b1_command_coverage.py` pins the matrix at 27 by static analysis. After P3-01 it only counts a check that always runs before the command's first transaction. Walking the straight-line code in order, it must reach one of these before any `return` or `raise`, and before any other `with transaction()` block (including one nested in a branch, loop or handler of an earlier statement):
+  - `authorize_current` as the first statement of a `with transaction()` block (imports aside, also inside a leading `try`);
+  - an unconditional `authorize=authorizer(...)` argument;
+  - an unconditional call to a module helper that satisfies the same rule.
+
+  A check inside if/else, a loop, an except handler, a short-circuit or a conditional expression, after the first statement, after a `return` or `raise`, or after another transaction, fails. The four services that receive the callback must run `if authorize is not None: authorize(conn)` first in their first transaction. Verified with 22 synthetic cases and six mutations of the real code (each fails the guard). It also unit-tests the helper and account-id binding. The behavioural PostgreSQL tests remain the primary evidence.
 - `tests/integration/operations_inbox/test_lc01b1_p2_closure.py` (disposable PostgreSQL, isolated local storage) covers:
   - a deleted account replaced by the same email at an equal or higher role: the old API and Streamlit sessions stay refused, and the replacement works with its own session;
   - demotion, disablement and restore of the original account, and a concurrent role change on it;
   - a legacy token without an account id, which is rejected;
   - the largest 32-bit account id, round-tripped exactly;
-  - document attach: an account disabled before upload (no row, outbox event, owner marker or staged file), revocation between pre-check and the final transaction, and an insert or outbox failure (no row, event or staged file);
+  - document attach: an account disabled before upload (no row, outbox event, owner marker or staged file); revocation between pre-check and the final transaction; an insert or outbox failure, or a write transaction that cannot open (no row, event or staged file);
+  - an ambiguous commit failure, which keeps the staged file for recovery;
   - cleanup that removes only this request's file;
   - a successful upload that still finalizes.
 
-  10 of its 14 tests fail at the reviewed head `17b5a14`, reproducing both P2 defects; all pass after the fix.
+  11 of its 16 tests fail at the reviewed head `17b5a14`, reproducing both P2 defects; all pass after the fix. Test accounts use deterministic synthetic ids; the harness keeps the id sequence above them, so suites sharing one database are unaffected (measured: the whole `operations_inbox` directory and the related files in one database, 994 passed, 0 failed).
 - `tests/integration/operations_inbox/test_lc01b1_current_account_authorization.py` runs on disposable PostgreSQL. For each of the 27 commands it checks five refusals:
   - a session issued while the account was an active admin, after the account was disabled;
   - the same session after the account was deleted;
@@ -109,6 +115,7 @@ These write without passing through a human command. LC-01B.1 does not change or
 - **B1 (unresolved, pre-merge):** production `API_AUTH_TOKENS` usage is unknown and was not inspected. From LC-01B.1 on, every static-token identity is refused by every human command. The owner must confirm which configured entries exist (actor name and role only, never the token) and that none performs human operational writes before merge.
 - **Every existing session ends at deployment (P2-01).** API session tokens and Streamlit session cookies issued before this change carry no account id and are rejected, not upgraded; in-memory Streamlit principals without an id are dropped. Every user signs in once more. Tokens issued after deployment carry the id.
 - **Email changes:** a session whose account's email no longer matches the session's actor is refused (fail closed). The repository has no email-change path today; if one is added, affected users sign in again.
+- **Read paths are not account-bound:** read routes and `/me` still accept a valid session token for a deleted or disabled account until it expires (12 hours), with the token's historical role, and `/me` looks up the display name by email (after email reuse it shows the new account's name). No write is possible: every human command refuses such a session. Unchanged from the reviewed head; outside the command-authorization scope.
 - **Local development and QA** need a synthetic account (`scripts/create_admin_user.py`). Any environment that relied on `API_AUTH_DEV_MODE` or `STREAMLIT_AUTH_DEV_MODE` now gets a login screen or 401.
 - **Promotion needs a fresh session:** the session role is still checked first, so a promoted account must sign in again to use its new permission. Demotion and disablement take effect on the next command.
 - **No account cache:** each human command adds one indexed, share-locked `app_users` read inside its existing or new transaction.
