@@ -23,7 +23,6 @@ import random
 
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
 
 from api.schemas.identifiers import BIGINT_MAX, BIGINT_MIN, parse_identifier
 from api.schemas.work_items import CommandResultOut
@@ -134,16 +133,15 @@ def test_boundary_rejects_invalid_and_oversized_input_in_a_controlled_way():
         assert BIGINT_MIN <= parsed <= BIGINT_MAX
 
 
-def test_boundary_rejection_is_http_422_never_500(monkeypatch):
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
-    from api.main import app
+def test_boundary_rejection_is_http_422_never_500(monkeypatch, accounts):
     from api.routers import work_items as router_module
+    from tests.auth_support import session_client
 
     def never(*args, **kwargs):
         raise AssertionError("must not run for an invalid identifier")
 
     monkeypatch.setattr(router_module, "get_work_item_detail", never)
-    client = TestClient(app, raise_server_exceptions=False)
+    client = session_client(accounts, raise_server_exceptions=False)
     for raw in ["-0", "-00", "+7", "007", "9" * 20, "9" * 4301, str(BIGINT_MAX + 1), "1e3", "%20", "x"]:
         response = client.get(f"/api/v1/work-items/{raw}")
         assert response.status_code == 422, (raw, response.status_code)

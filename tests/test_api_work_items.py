@@ -3,7 +3,6 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from api.main import app
 from application.exceptions import NotFoundError, ValidationError
 from application.work_items.models import (
     AttachmentMeta,
@@ -16,16 +15,13 @@ from application.work_items.models import (
     WorkItemPage,
     WorkItemSummary,
 )
+from tests.auth_support import session_client
 
 
 @pytest.fixture
-def client(monkeypatch) -> TestClient:
-    # These tests exercise business logic (pagination shape, error
-    # mapping, sanitization) - not auth enforcement, which has its own
-    # dedicated tests in tests/test_api_auth.py. Dev mode is the explicit,
-    # documented opt-in for that (api/auth.py::_dev_mode_enabled).
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
-    return TestClient(app)
+def client(accounts) -> TestClient:
+    # LC-01B.1: a signed session for a synthetic admin account (no dev bypass).
+    return session_client(accounts)
 
 
 def _sample_summary(**overrides) -> WorkItemSummary:
@@ -224,20 +220,19 @@ def test_create_load_returns_422_on_validation_error(client: TestClient, monkeyp
     assert r.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
-def test_unhandled_exception_does_not_leak_internal_detail(monkeypatch) -> None:
+def test_unhandled_exception_does_not_leak_internal_detail(monkeypatch, accounts) -> None:
     from api.routers import work_items as router_module
 
     def _boom(work_item_id):
         raise RuntimeError("connection to postgresql://user:hunter2@db.internal:5432/prod failed")
 
     monkeypatch.setattr(router_module, "get_work_item_detail", _boom)
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
 
     # raise_server_exceptions=False: let the registered Exception handler
     # produce its real HTTP response instead of TestClient re-raising the
     # exception for debugging (its default behavior) - this is what an
     # actual client over the network would receive.
-    client = TestClient(app, raise_server_exceptions=False)
+    client = session_client(accounts, raise_server_exceptions=False)
     r = client.get("/api/v1/work-items/1")
 
     assert r.status_code == 500

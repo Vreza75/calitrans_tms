@@ -21,12 +21,11 @@ JS entirely (see docs/architecture/WEB_CLIENT.md)."""
 from __future__ import annotations
 
 import json
-import os
 
 import streamlit as st
 import streamlit.components.v1 as components
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import AuthenticatedActor
 from application.auth.queries import authenticate_user
 from application.auth.session_tokens import issue_session_token, verify_session_token
 
@@ -34,9 +33,6 @@ _SESSION_KEY = "calitrans_authenticated_actor"
 _COOKIE_NAME = "calitrans_session"
 _COOKIE_SET_FLAG = "calitrans_session_cookie_set"
 _COOKIE_MAX_AGE_SECONDS = 12 * 60 * 60  # matches session_tokens' default TTL
-
-DEV_MODE_ACTOR = AuthenticatedActor(actor="dev-mode", role=Role.ADMIN)
-
 
 def _set_session_cookie(token: str) -> None:
     cookie_value = f"{_COOKIE_NAME}={token}; path=/; max-age={_COOKIE_MAX_AGE_SECONDS}; SameSite=Lax"
@@ -53,13 +49,6 @@ def _restore_from_cookie() -> AuthenticatedActor | None:
     if not token:
         return None
     return verify_session_token(token)
-
-
-def _dev_mode_enabled() -> bool:
-    """Same contract as api/auth.py's API_AUTH_DEV_MODE: must be exactly
-    'true' (case-insensitive). Unset, empty, or any other value always
-    requires a real login - there is no implicit bypass."""
-    return os.environ.get("STREAMLIT_AUTH_DEV_MODE", "").strip().lower() == "true"
 
 
 def get_current_principal() -> AuthenticatedActor | None:
@@ -85,10 +74,7 @@ def _render_login_form() -> None:
 
 
 def render_logout_control() -> None:
-    """Call from the sidebar once a principal is known. No-op (and no
-    sign-out control shown) under dev mode - there is no session to end."""
-    if _dev_mode_enabled():
-        return
+    """Call from the sidebar once a principal is known."""
     principal = get_current_principal()
     if principal is None:
         return
@@ -107,10 +93,8 @@ def require_login() -> AuthenticatedActor:
     success. On failure, renders a login form and calls st.stop() - no
     page content, no sidebar navigation, nothing else on the page executes
     for this run."""
-    if _dev_mode_enabled():
-        st.session_state.setdefault(_SESSION_KEY, DEV_MODE_ACTOR)
-        return DEV_MODE_ACTOR
-
+    # LC-01B.1: no development-mode bypass - STREAMLIT_AUTH_DEV_MODE is
+    # ignored; sign in with a synthetic account locally.
     principal = get_current_principal()
     if principal is None:
         # A real browser refresh does not reliably preserve

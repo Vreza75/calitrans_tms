@@ -149,12 +149,20 @@ def test_dispatcher_role_can_read_work_items(configured_client: TestClient, monk
     assert r.status_code == 200
 
 
-def test_dev_mode_bypasses_token_check_only_when_explicitly_enabled(monkeypatch) -> None:
-    from api.auth import DEV_MODE_ACTOR, require_auth
+def test_dev_mode_env_var_grants_nothing(monkeypatch) -> None:
+    """LC-01B.1: there is no development-mode bypass. API_AUTH_DEV_MODE is
+    ignored, so a request with no token fails closed even when it is set."""
+    import api.auth
+    from fastapi import HTTPException
 
+    from api.auth import require_auth
+
+    assert not hasattr(api.auth, "DEV_MODE_ACTOR")
     monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
     monkeypatch.delenv("API_AUTH_TOKENS", raising=False)
-    assert require_auth(None) == DEV_MODE_ACTOR
+    with pytest.raises(HTTPException) as exc_info:
+        require_auth(None)
+    assert exc_info.value.status_code == 401
 
 
 def test_accounting_role_cannot_create_load(configured_client: TestClient) -> None:
@@ -328,20 +336,18 @@ def test_dispatcher_role_can_transition_load(configured_client: TestClient, monk
     assert r.json()["status"] == "Delivered"
 
 
-def test_dev_mode_value_must_be_exactly_true(monkeypatch) -> None:
+def test_no_dev_mode_value_enables_a_bypass(monkeypatch) -> None:
     from fastapi import HTTPException
 
-    from api.auth import DEV_MODE_ACTOR, require_auth
+    from api.auth import require_auth
 
-    for value in ("1", "yes", "TRUE ", "enabled"):
+    for value in ("true", "TRUE", "1", "yes", "TRUE ", "enabled"):
         monkeypatch.setenv("API_AUTH_DEV_MODE", value)
         monkeypatch.delenv("API_AUTH_TOKENS", raising=False)
-        if value.strip().lower() == "true":
-            assert require_auth(None) == DEV_MODE_ACTOR
-        else:
+        for header in (None, "", "Bearer ", "Bearer dev-mode"):
             with pytest.raises(HTTPException) as exc_info:
-                require_auth(None)
-            assert exc_info.value.status_code == 401, f"value={value!r} should not enable dev mode"
+                require_auth(header)
+            assert exc_info.value.status_code == 401, f"value={value!r} header={header!r} must not authenticate"
 
 
 def test_malformed_tokens_json_fails_closed_not_open(monkeypatch) -> None:

@@ -31,7 +31,7 @@ import json
 import os
 import time
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import ORIGIN_HUMAN_SESSION, AuthenticatedActor, Role
 
 _DEFAULT_TTL_SECONDS = 12 * 60 * 60  # 12 hours - short-lived, matches "smallest secure bridge".
 
@@ -99,4 +99,4 @@ def verify_session_token(token: str) -> AuthenticatedActor | None:
     if not actor or role_value not in {r.value for r in Role}:
         return None
 
-    return AuthenticatedActor(actor=actor, role=Role(role_value))
+    return AuthenticatedActor(actor=actor, role=Role(role_value), origin=ORIGIN_HUMAN_SESSION)

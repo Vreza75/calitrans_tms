@@ -3,7 +3,7 @@ from __future__ import annotations
 from streamlit.testing.v1 import AppTest
 
 import ui_components.auth_gate as auth_gate
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import ORIGIN_HUMAN_SESSION, AuthenticatedActor, Role
 
 _APP_SCRIPT = """
 import streamlit as st
@@ -25,27 +25,17 @@ def test_unauthenticated_run_shows_login_form_not_page_content(monkeypatch) -> N
     assert not any("WELCOME:" in element.value for element in at.text)
 
 
-def test_dev_mode_bypasses_login_form_entirely(monkeypatch) -> None:
-    monkeypatch.setenv("STREAMLIT_AUTH_DEV_MODE", "true")
-
-    at = AppTest.from_string(_APP_SCRIPT)
-    at.run(timeout=15)
-
-    assert not at.exception
-    assert len(at.text_input) == 0
-    assert any("WELCOME:dev-mode:admin" in element.value for element in at.text)
-
-
-def test_dev_mode_value_must_be_exactly_true(monkeypatch) -> None:
-    for value in ("1", "yes", "TRUE ", "enabled", ""):
+def test_dev_mode_env_var_no_longer_bypasses_login(monkeypatch) -> None:
+    """LC-01B.1: STREAMLIT_AUTH_DEV_MODE is ignored; every value still shows
+    the login form and never renders page content."""
+    assert not hasattr(auth_gate, "DEV_MODE_ACTOR")
+    for value in ("true", "TRUE", "1", "yes", "TRUE ", "enabled", ""):
         monkeypatch.setenv("STREAMLIT_AUTH_DEV_MODE", value)
         at = AppTest.from_string(_APP_SCRIPT)
         at.run(timeout=15)
         assert not at.exception
-        if value.strip().lower() == "true":
-            assert len(at.text_input) == 0, f"value={value!r} should enable dev mode"
-        else:
-            assert len(at.text_input) == 2, f"value={value!r} should NOT enable dev mode"
+        assert len(at.text_input) == 2, f"value={value!r} must not bypass login"
+        assert not any("WELCOME:" in element.value for element in at.text)
 
 
 def test_get_current_principal_returns_none_before_login(monkeypatch) -> None:
@@ -56,7 +46,7 @@ def test_get_current_principal_returns_none_before_login(monkeypatch) -> None:
 
 
 def test_get_current_principal_returns_stored_actor_after_login(monkeypatch) -> None:
-    actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+    actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER, origin=ORIGIN_HUMAN_SESSION)
     fake_session_state = {auth_gate._SESSION_KEY: actor}
     monkeypatch.setattr(auth_gate.st, "session_state", fake_session_state)
 
@@ -86,7 +76,7 @@ def test_restore_from_cookie_returns_actor_for_valid_signed_token(monkeypatch) -
     monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
     from application.auth.session_tokens import issue_session_token
 
-    actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+    actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER, origin=ORIGIN_HUMAN_SESSION)
     token = issue_session_token(actor)
     monkeypatch.setattr(auth_gate.st, "context", _FakeContext({auth_gate._COOKIE_NAME: token}))
 
@@ -110,7 +100,7 @@ def test_require_login_restores_session_from_cookie_without_showing_login_form(m
     monkeypatch.setenv("SESSION_SECRET_KEY", "test-secret")
     from application.auth.session_tokens import issue_session_token
 
-    actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+    actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER, origin=ORIGIN_HUMAN_SESSION)
     token = issue_session_token(actor)
 
     fake_session_state: dict = {}
@@ -158,7 +148,7 @@ def test_sign_out_clears_session_and_cookie_flag(monkeypatch) -> None:
     silently log the user back in on the next refresh)."""
     monkeypatch.delenv("STREAMLIT_AUTH_DEV_MODE", raising=False)
 
-    actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+    actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER, origin=ORIGIN_HUMAN_SESSION)
     at = AppTest.from_string(_LOGOUT_SCRIPT)
     # Seed session_state once, from the test (not re-seeded by the script
     # itself on every rerun) - the script under test only owns the sign-out

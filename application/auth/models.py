@@ -19,12 +19,27 @@ class Role(str, Enum):
     ADMIN = "admin"
 
 
+# LC-01B.1: how an actor was authenticated. Only a human session - a
+# password login against app_users, carried by a signed session token or the
+# Streamlit session - can run human operational commands. A static API token
+# is never a human session, even if its configured actor name matches an
+# active account; an actor built without an explicit origin fails closed.
+ORIGIN_HUMAN_SESSION = "human_session"
+ORIGIN_STATIC_TOKEN = "static_token"
+ORIGIN_UNSPECIFIED = "unspecified"
+
+
 @dataclass(frozen=True)
 class AuthenticatedActor:
-    """A resolved identity: who they are (actor - email or dev-mode label)
-    and what they're allowed to do (role). Same shape regardless of
-    whether resolution happened via API bearer token or Streamlit
-    session login."""
+    """A resolved identity: who they are (actor - an email for human
+    sessions), what role they claimed when authenticated (role), and how
+    they were authenticated (origin). Human commands re-read the current
+    account (application.auth.current); the role here is historical."""
 
     actor: str
     role: Role
+    origin: str = ORIGIN_UNSPECIFIED
+
+    @property
+    def is_human_session(self) -> bool:
+        return self.origin == ORIGIN_HUMAN_SESSION
