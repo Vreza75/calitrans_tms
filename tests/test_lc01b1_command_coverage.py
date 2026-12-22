@@ -161,13 +161,21 @@ def _authorizes(fn: ast.FunctionDef, functions: dict, seen=frozenset()) -> bool:
     transaction: walking straight-line code in order, an authorizing point
     is reached before any unauthorized `with transaction()` - including one
     nested in a branch, loop or handler of an earlier statement - and before
-    any `return` or `raise`."""
+    any `return` or `raise`. When that point is an authorized transaction,
+    every later transaction must start with the check too (a pre-check does
+    not cover a later write transaction)."""
     if fn.name in seen:
         return False
     seen = seen | {fn.name}
-    for stmt in _straight_line(fn.body):
+    statements = list(_straight_line(fn.body))
+    for index, stmt in enumerate(statements):
         if _is_transaction(stmt):
-            return _tx_starts_with(stmt, _starts_with_authorize_current)
+            if not _tx_starts_with(stmt, _starts_with_authorize_current):
+                return False
+            return all(
+                (_tx_starts_with(later, _starts_with_authorize_current) if _is_transaction(later)
+                 else not _transactions_outside_straight_line(later))
+                for later in statements[index + 1:])
         if isinstance(stmt, ast.FunctionDef):
             if _authorizes(stmt, functions, seen):
                 return True  # a nested executor (admin._authorized_executor)
@@ -398,6 +406,22 @@ def cmd(*, actor):
         if not committing:
             discard()
         raise
+"""),
+    "precheck_then_unauthorized_write": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+    stage()
+    with transaction() as conn:
+        write(conn)
+"""),
+    "precheck_then_write_in_a_later_branch": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+    if flag:
+        with transaction() as conn:
+            write(conn)
 """),
     "helper_called_conditionally": (False, """
 def _helper(actor):
