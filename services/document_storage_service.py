@@ -135,6 +135,22 @@ def _remove_staged(staging_relative_path: str) -> None:
     (staging / name).unlink(missing_ok=True)
 
 
+def discard_staged_upload(staging_relative_path: str) -> None:
+    """LC-01B.1-P2-02: remove one request's staged file after its write
+    transaction failed, so nothing can ever finalize it. Same path rules as
+    _remove_staged (only a plain "<.staging>/<name>.staging" reference, never
+    through a symlinked staging folder); committed objects and other
+    requests' staged files are never touched. Never raises, so it cannot
+    hide the failure that triggered it - a file it could not remove is left
+    for reclaim_orphaned_staging_files."""
+    try:
+        _remove_staged(staging_relative_path)
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        import logging
+
+        logging.getLogger(__name__).warning("could not discard staged upload (%s)", type(exc).__name__)
+
+
 def _sanitize_original_filename(raw_name: str) -> str:
     """Metadata only - never used to build a filesystem path on its own
     (see stage_upload's final_storage_key, which always prefixes a

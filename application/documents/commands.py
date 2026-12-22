@@ -56,7 +56,14 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
     from repositories.document_repo import insert_pending_document
     from repositories.outbox_repo import enqueue_outbox_event
     from application.exceptions import CommandFailedError
-    from services.document_storage_service import stage_upload, storage_owner_id
+    from services.document_storage_service import discard_staged_upload, stage_upload, storage_owner_id
+
+    # LC-01B.1 / P2-02: refuse a non-current account before touching storage
+    # at all - storage_owner_id() can create the persistent storage-owner
+    # marker and the storage root. The authoritative check repeats inside
+    # the write transaction below.
+    with transaction() as conn:
+        authorize_current(conn, actor, Permission.DOCUMENT_ATTACH)
 
     # Fail closed before any write: an event with no valid owner could
     # never be finalized by anyone (DOC-FINALIZE-01-P2).
@@ -72,46 +79,51 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
     except StorageError:
         raise CommandFailedError("Document storage is not configured on this server; the upload was not saved.") from None
 
-    # LC-01B.1: refuse a non-current account before staging any bytes; the
-    # authoritative check repeats inside the write transaction below.
-    with transaction() as conn:
-        authorize_current(conn, actor, Permission.DOCUMENT_ATTACH)
-
     staging_path, final_storage_key, original_filename, checksum = stage_upload(uploaded_file, load_id=load_id)
 
     with transaction() as conn:
-        authorize_current(conn, actor, Permission.DOCUMENT_ATTACH)
-        document_id = insert_pending_document(
-            conn,
-            load_id=load_id,
-            document_type="load_pdf",
-            filename=original_filename,
-            file_path=final_storage_key,
-            source=source,
-            checksum=checksum,
-        )
+        # P2-02: if anything in this block fails (the authoritative account
+        # check, the document insert, the outbox enqueue), the transaction
+        # rolls back and nothing can ever finalize this request's staged
+        # file, so it is removed - only this request's own, uniquely named
+        # file. A failure in the commit itself is ambiguous (it may have
+        # committed) and keeps the file for finalization/recovery, as before.
+        try:
+            authorize_current(conn, actor, Permission.DOCUMENT_ATTACH)
+            document_id = insert_pending_document(
+                conn,
+                load_id=load_id,
+                document_type="load_pdf",
+                filename=original_filename,
+                file_path=final_storage_key,
+                source=source,
+                checksum=checksum,
+            )
 
-        # One finalize attempt per document row, keyed on the row's own
-        # id - unlike the SMS event's content+time-window key, a document
-        # row is inherently a single, unique logical event (a fresh
-        # attach always gets a fresh row via a fresh command call), so
-        # there's no equivalent "legitimate resend of the same content"
-        # ambiguity to guard against.
-        enqueue_outbox_event(
-            conn=conn,
-            event_type="document.file.finalize",
-            aggregate_type="document",
-            aggregate_id=str(document_id),
-            payload={
-                "document_id": document_id,
-                "staging_path": staging_path,
-                "final_storage_key": final_storage_key,
-                "checksum": checksum,
-                "storage_owner": storage_owner,
-            },
-            idempotency_key=f"document_finalize:{document_id}",
-            actor=actor.actor,
-        )
+            # One finalize attempt per document row, keyed on the row's own
+            # id - unlike the SMS event's content+time-window key, a document
+            # row is inherently a single, unique logical event (a fresh
+            # attach always gets a fresh row via a fresh command call), so
+            # there's no equivalent "legitimate resend of the same content"
+            # ambiguity to guard against.
+            enqueue_outbox_event(
+                conn=conn,
+                event_type="document.file.finalize",
+                aggregate_type="document",
+                aggregate_id=str(document_id),
+                payload={
+                    "document_id": document_id,
+                    "staging_path": staging_path,
+                    "final_storage_key": final_storage_key,
+                    "checksum": checksum,
+                    "storage_owner": storage_owner,
+                },
+                idempotency_key=f"document_finalize:{document_id}",
+                actor=actor.actor,
+            )
+        except BaseException:
+            discard_staged_upload(staging_path)
+            raise
 
     _finalize_on_this_host(document_id)
     return document_id
