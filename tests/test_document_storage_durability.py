@@ -478,12 +478,10 @@ class TestDurableDocumentsOnPostgres:
         from repositories import user_repo
 
         monkeypatch.setattr(user_repo, "lock_current_account", _REAL_LOCK_CURRENT_ACCOUNT)
-        db_client.execute("delete from app_users where lower(email) = lower(:e)", {"e": DISPATCHER.actor})
-        db_client.execute(
-            "insert into app_users (id, email, display_name, password_hash, role) "
-            "values (:i, :e, :e, 'not-a-login-hash', 'dispatcher')",
-            {"i": DISPATCHER.account_id, "e": DISPATCHER.actor},
-        )
+        from tests.auth_support import provision_synthetic_account
+
+        with db_client.transaction() as conn:
+            assert provision_synthetic_account(conn, DISPATCHER.actor, "dispatcher") == DISPATCHER.account_id
         for load_id in (SYNTHETIC_LOAD_ID, OTHER_LOAD_ID):
             db_client.execute(
                 "insert into loads (id, status, booking_number) values (:id, 'New', 'SYNTHETIC-CALITRANS-QA::DUR-01')",

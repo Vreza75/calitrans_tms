@@ -35,6 +35,33 @@ def synthetic_account_id(email: str) -> int:
     return 1_000_000 + zlib.crc32(email.strip().lower().encode("utf-8")) % 1_000_000_000
 
 
+def provision_synthetic_account(conn, email: str, role: str, *, active: bool = True) -> int:
+    """Create or reset the real app_users row for a synthetic test actor on a
+    disposable database, with the id human_actor() gives that actor. The
+    single place tests insert explicit account ids: it also raises the id
+    sequence to at least that id (never lowering it), so accounts created
+    later (create_user, login fixtures) still get the highest ids - tests
+    that look up "the account just created" by id keep working in any order
+    when suites share a database - and can never collide with a synthetic
+    id. Any other row holding this email is removed first."""
+    from sqlalchemy import text
+
+    account_id = synthetic_account_id(email)
+    conn.execute(text("delete from app_users where lower(email) = lower(:email) and id <> :id"),
+                 {"email": email, "id": account_id})
+    conn.execute(text("""
+        insert into app_users (id, email, display_name, password_hash, role, is_active)
+        values (:id, :email, :email, 'not-a-login-hash', :role, :active)
+        on conflict (id) do update set email = excluded.email, role = excluded.role,
+            is_active = excluded.is_active
+    """), {"id": account_id, "email": email, "role": role, "active": active})
+    conn.execute(text("""
+        select setval(pg_get_serial_sequence('app_users', 'id'),
+                      greatest((select last_value from app_users_id_seq), :id))
+    """), {"id": account_id})
+    return account_id
+
+
 def human_actor(actor: str, role: Role, account_id: int | None = None) -> AuthenticatedActor:
     return AuthenticatedActor(actor=actor, role=role, origin=ORIGIN_HUMAN_SESSION,
                               account_id=synthetic_account_id(actor) if account_id is None else account_id)

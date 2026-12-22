@@ -30,7 +30,7 @@ import os
 import pytest
 from sqlalchemy import text
 
-from tests.auth_support import synthetic_account_id
+from tests.auth_support import provision_synthetic_account
 
 MIGRATION_TEST_DATABASE_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL")
 
@@ -71,11 +71,7 @@ def scratch_db(monkeypatch):
     with db_client.get_engine(url).begin() as conn:
         conn.execute(text("truncate table status_events, loads restart identity cascade"))
         # LC-01B.1: the dispatcher's current account (human commands re-read it).
-        conn.execute(text("delete from app_users where lower(email) = 'dispatcher@calitranscorp.com'"))
-        conn.execute(text(
-            "insert into app_users (id, email, display_name, password_hash, role) "
-            "values (:i, 'dispatcher@calitranscorp.com', 'Dispatcher', 'not-a-login-hash', 'dispatcher')"
-        ), {"i": synthetic_account_id("dispatcher@calitranscorp.com")})
+        provision_synthetic_account(conn, "dispatcher@calitranscorp.com", "dispatcher")
         conn.execute(
             text(
                 """
