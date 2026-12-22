@@ -215,13 +215,19 @@ def test_largest_account_id_round_trips_exactly(env):
         conn.execute(text("insert into app_users (id, email, display_name, password_hash, role) "
                           "values (:i, :e, 'largest', :h, 'dispatcher')"),
                      {"i": largest, "e": address, "h": hash_password("largest-id-password-1")})
-    token = login(client, address, "largest-id-password-1")
-    assert verify_session_token(token).account_id == largest
-    assert put_note(client, token, "largest id").status_code == 200
-    with engine.begin() as conn:
-        conn.execute(text("update app_users set is_active = false where id = :i"), {"i": largest})
-    assert put_note(client, token, "largest disabled").status_code == 403
-    assert notes(engine) == "largest id"
+    try:
+        token = login(client, address, "largest-id-password-1")
+        assert verify_session_token(token).account_id == largest
+        assert put_note(client, token, "largest id").status_code == 200
+        with engine.begin() as conn:
+            conn.execute(text("update app_users set is_active = false where id = :i"), {"i": largest})
+        assert put_note(client, token, "largest disabled").status_code == 403
+        assert notes(engine) == "largest id"
+    finally:
+        # app_users is not reset between tests; leave no top-id account for
+        # suites sharing this database.
+        with engine.begin() as conn:
+            conn.execute(text("delete from app_users where id = :i"), {"i": largest})
 
 
 def test_service_identities_remain_separate(env):

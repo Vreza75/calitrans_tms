@@ -627,6 +627,14 @@ def ensure_app_user(engine, email: str, role: str, *, active: bool = True) -> No
             on conflict (id) do update set email = excluded.email, role = excluded.role,
                 is_active = excluded.is_active
         """), {"id": account_id, "email": email, "role": role, "active": active})
+        # Keep the serial ahead of this synthetic id (never lowering it):
+        # accounts created later (create_user, login fixtures) still get the
+        # highest ids, as tests that look up "the account just created" by
+        # id expect, and can never collide with a synthetic id.
+        conn.execute(_text("""
+            select setval(pg_get_serial_sequence('app_users', 'id'),
+                          greatest((select last_value from app_users_id_seq), :id))
+        """), {"id": account_id})
 
 
 def protected_confirmation(intake_id, customer: str, *, customer_id=None) -> dict[str, Any]:
