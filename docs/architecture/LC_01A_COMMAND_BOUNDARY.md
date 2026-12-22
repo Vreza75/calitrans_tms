@@ -70,7 +70,7 @@ Tests:
   - an unconditional `authorize=authorizer(...)` argument;
   - an unconditional call to a module helper that satisfies the same rule.
 
-  A check inside if/else, a loop, an except handler, a short-circuit or a conditional expression, after the first statement, after a `return` or `raise`, or after another transaction, fails. The four services that receive the callback must run `if authorize is not None: authorize(conn)` first in their first transaction. Verified with 22 synthetic cases and six mutations of the real code (each fails the guard). It also unit-tests the helper and account-id binding. The behavioural PostgreSQL tests remain the primary evidence.
+  When that point is an authorized transaction, every later transaction must also start with the check, so a pre-check never covers a later write. A check inside if/else, a loop, an except handler, a short-circuit or a conditional expression, after the first statement, after a `return` or `raise`, or after another transaction, fails. The four services that receive the callback must run `if authorize is not None: authorize(conn)` first in their first transaction. Verified with 24 synthetic cases and seven mutations of the real code (each fails the guard), including removal of attach's final-transaction check. It also unit-tests the helper and account-id binding. The behavioural PostgreSQL tests remain the primary evidence.
 - `tests/integration/operations_inbox/test_lc01b1_p2_closure.py` (disposable PostgreSQL, isolated local storage) covers:
   - a deleted account replaced by the same email at an equal or higher role: the old API and Streamlit sessions stay refused, and the replacement works with its own session;
   - demotion, disablement and restore of the original account, and a concurrent role change on it;
@@ -81,7 +81,7 @@ Tests:
   - cleanup that removes only this request's file;
   - a successful upload that still finalizes.
 
-  11 of its 16 tests fail at the reviewed head `17b5a14`, reproducing both P2 defects; all pass after the fix. Test accounts use deterministic synthetic ids; the harness keeps the id sequence above them, so suites sharing one database are unaffected (measured: the whole `operations_inbox` directory and the related files in one database, 994 passed, 0 failed).
+  11 of its 16 tests fail at the reviewed head `17b5a14`, reproducing both P2 defects; all pass after the fix. Test accounts use deterministic synthetic ids, inserted only through `tests/auth_support.py::provision_synthetic_account`, which keeps the `app_users` id sequence above them. Suites sharing one database are unaffected in either order. Measured in one database: the whole `operations_inbox` directory plus the related root-level files passes with the directory first and with the root-level files first, and so do the pairs that failed in review.
 - `tests/integration/operations_inbox/test_lc01b1_current_account_authorization.py` runs on disposable PostgreSQL. For each of the 27 commands it checks five refusals:
   - a session issued while the account was an active admin, after the account was disabled;
   - the same session after the account was deleted;
