@@ -2,9 +2,14 @@
 human sessions qualify.
 
 Static guard: each public function taking an `actor` in the application
-command modules must call authorize_current / authorizer (or, for the one
-read projection, current_account). A new human command that skips the
-shared helper fails this test. The matrix is pinned at 27 commands, so the
+command modules must reach the shared helper where it always runs (P3-01):
+authorize_current as the first statement of a `with transaction()` block,
+an unconditional `authorize=authorizer(...)` argument, or an unconditional
+call to a module helper that does one of these. A check inside an if/else,
+loop, except handler, short-circuit or conditional expression, or after the
+first statement, does not count. The services that receive the callback
+must call it first in their own transaction. The behavioural tests (here
+and on PostgreSQL) remain the primary evidence; this guard catches drift. The matrix is pinned at 27 commands, so the
 canonical architecture document stays accurate.
 
 Unit checks of application.auth.current use synthetic accounts (no DB).
@@ -36,40 +41,136 @@ COMMAND_MODULES = [
     "application/work_items/customer_confirmation.py",
 ]
 READ_PROJECTIONS = {("application/work_items/customer_confirmation.py", "get_customer_confirmation_state")}
-AUTHORIZING_CALLS = {"authorize_current", "authorizer", "_authorized_executor"}
+# Services that own their transaction and receive an authorize callback.
+AUTHORIZE_CALLBACK_SERVICES = [
+    ("services/dispatch_transition_service.py", "apply_transition"),
+    ("services/operations_inbox_service.py", "create_load_from_inbox_item"),
+    ("services/operations_inbox_service.py", "update_load_from_inbox_item"),
+    ("repositories/work_item_repo.py", "update_order_draft_fields"),
+]
+
+# P3-01: an authorizing call only counts where it always runs. The guard walks
+# a function's statements, descending only into `with` blocks and `try`
+# bodies - never into if/elif/else, loops, except handlers, lambdas or
+# conditional expressions. Inside a `with transaction()` block the check must
+# be the first statement (imports aside, also inside a leading `try`), so it
+# runs before anything else the transaction does.
 
 
-def _calls(node: ast.AST) -> set[str]:
-    names = set()
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Call):
-            func = sub.func
-            names.add(func.id if isinstance(func, ast.Name) else getattr(func, "attr", ""))
-    return names
+def _name(func: ast.AST) -> str:
+    return func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
 
 
-def _helper_authorizes(tree: ast.Module, name: str) -> bool:
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return bool(_calls(node) & AUTHORIZING_CALLS)
+def _unconditional_calls(node: ast.AST):
+    """Calls evaluated whenever the statement runs (not in a lambda, a
+    conditional expression's branches, a short-circuited operand or a
+    comprehension)."""
+    if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ListComp, ast.SetComp,
+                         ast.DictComp, ast.GeneratorExp)):
+        return
+    if isinstance(node, ast.IfExp):
+        yield from _unconditional_calls(node.test)
+        return
+    if isinstance(node, ast.BoolOp):
+        yield from _unconditional_calls(node.values[0])
+        return
+    if isinstance(node, ast.Call):
+        yield node
+    for child in ast.iter_child_nodes(node):
+        yield from _unconditional_calls(child)
+
+
+def _straight_line(body):
+    """Statements that run whenever `body` runs, with `with` and `try` bodies
+    flattened in; conditional and looping constructs are not entered."""
+    for stmt in body:
+        yield stmt
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _straight_line(stmt.body)
+        elif isinstance(stmt, ast.Try):
+            yield from _straight_line(stmt.body)
+
+
+def _is_transaction(stmt: ast.AST) -> bool:
+    return isinstance(stmt, ast.With) and any(
+        isinstance(item.context_expr, ast.Call) and _name(item.context_expr.func) == "transaction"
+        for item in stmt.items)
+
+
+def _first_effective(body):
+    for stmt in body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(stmt, ast.Try):
+            return _first_effective(stmt.body)
+        return stmt
+    return None
+
+
+def _statement_calls(stmt) -> list[ast.Call]:
+    if isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return)) and stmt.value is not None:
+        return list(_unconditional_calls(stmt.value))
+    return []
+
+
+def _tx_starts_with(tx: ast.With, accept) -> bool:
+    first = _first_effective(tx.body)
+    return first is not None and accept(first)
+
+
+def _starts_with_authorize_current(stmt) -> bool:
+    return any(_name(c.func) == "authorize_current" for c in _statement_calls(stmt))
+
+
+def _starts_with_authorize_callback(stmt) -> bool:
+    """`if authorize is not None: authorize(conn)` - the callback form."""
+    return (isinstance(stmt, ast.If) and not stmt.orelse and isinstance(stmt.test, ast.Compare)
+            and isinstance(stmt.test.left, ast.Name) and stmt.test.left.id == "authorize"
+            and isinstance(stmt.test.ops[0], ast.IsNot) and len(stmt.body) == 1
+            and any(_name(c.func) == "authorize" for c in _statement_calls(stmt.body[0])))
+
+
+def _functions(tree: ast.Module) -> dict[str, ast.FunctionDef]:
+    return {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+
+def _authorizes(fn: ast.FunctionDef, functions: dict, seen=frozenset()) -> bool:
+    if fn.name in seen:
+        return False
+    seen = seen | {fn.name}
+    for stmt in _straight_line(fn.body):
+        if _is_transaction(stmt) and _tx_starts_with(stmt, _starts_with_authorize_current):
+            return True
+        if isinstance(stmt, ast.FunctionDef) and _authorizes(stmt, functions, seen):
+            return True  # a nested executor (admin._authorized_executor)
+        for call in _statement_calls(stmt) + [c for w in ([stmt] if isinstance(stmt, ast.With) else [])
+                                               for item in w.items for c in _unconditional_calls(item.context_expr)]:
+            if any(k.arg == "authorize" and isinstance(k.value, ast.Call) and _name(k.value.func) == "authorizer"
+                   for k in call.keywords):
+                return True
+            helper = functions.get(_name(call.func))
+            if helper is not None and _name(call.func).startswith("_") and _authorizes(helper, functions, seen):
+                return True
     return False
+
+
+def _callback_service_authorizes_first(fn: ast.FunctionDef) -> bool:
+    return any(_is_transaction(stmt) and _tx_starts_with(stmt, _starts_with_authorize_callback)
+               for stmt in _straight_line(fn.body))
 
 
 def human_commands():
     found = []
     for rel in COMMAND_MODULES:
         tree = ast.parse((ROOT / rel).read_text())
+        functions = _functions(tree)
         for node in tree.body:
             if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
                 continue
             params = {a.arg for a in node.args.args + node.args.kwonlyargs}
             if "actor" not in params or (rel, node.name) in READ_PROJECTIONS:
                 continue
-            calls = _calls(node)
-            # A command may delegate to a private helper in its module that
-            # authorizes (e.g. _update_load_fields_with_event).
-            delegated = any(_helper_authorizes(tree, c) for c in calls if c.startswith("_"))
-            found.append((rel, node.name, bool(calls & AUTHORIZING_CALLS) or delegated))
+            found.append((rel, node.name, _authorizes(node, functions)))
     return found
 
 
@@ -85,8 +186,145 @@ def test_every_human_command_authorizes_the_current_account(rel, name, authorize
 def test_read_projection_uses_the_shared_current_account_helper():
     tree = ast.parse((ROOT / "application/work_items/customer_confirmation.py").read_text())
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "get_customer_confirmation_state")
-    assert "current_account" in _calls(fn)
-    assert "lock_current_account" not in _calls(fn)  # no private copy of the check
+    assert any(_is_transaction(stmt) and _tx_starts_with(
+        stmt, lambda first: any(_name(c.func) == "current_account" for c in _statement_calls(first)))
+        for stmt in _straight_line(fn.body))
+    assert "lock_current_account" not in ast.unparse(fn)  # no private copy of the check
+
+
+@pytest.mark.parametrize("rel, name", AUTHORIZE_CALLBACK_SERVICES)
+def test_callback_services_run_the_check_first_in_their_transaction(rel, name):
+    fn = _functions(ast.parse((ROOT / rel).read_text()))[name]
+    assert _callback_service_authorizes_first(fn), f"{rel}::{name} must call authorize(conn) first in its transaction"
+
+
+# P3-01: the guard itself refuses checks that do not always run first.
+_GUARD_CASES = {
+    "first_in_transaction": (True, """
+def cmd(*, actor):
+    with transaction() as conn:
+        from x import y
+        authorize_current(conn, actor, P)
+        write(conn)
+"""),
+    "first_inside_leading_try": (True, """
+def cmd(*, actor):
+    with transaction() as conn:
+        try:
+            authorize_current(conn, actor, P)
+            write(conn)
+        except BaseException:
+            cleanup()
+            raise
+"""),
+    "callback_keyword": (True, """
+def cmd(*, actor):
+    try:
+        return service(1, authorize=authorizer(actor, P))
+    except ConflictError:
+        raise
+"""),
+    "delegated_helper": (True, """
+def _helper(actor):
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+def cmd(*, actor):
+    _helper(actor)
+"""),
+    "unreachable_if_false": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        if False:
+            authorize_current(conn, actor, P)
+        write(conn)
+"""),
+    "conditional_branch": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        if actor.role == "admin":
+            authorize_current(conn, actor, P)
+        write(conn)
+"""),
+    "else_branch": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        if flag:
+            pass
+        else:
+            authorize_current(conn, actor, P)
+        write(conn)
+"""),
+    "after_the_write": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        write(conn)
+        authorize_current(conn, actor, P)
+"""),
+    "outside_any_transaction": (False, """
+def cmd(*, actor):
+    authorize_current(None, actor, P)
+    with transaction() as conn:
+        write(conn)
+"""),
+    "in_a_loop": (False, """
+def cmd(*, actor):
+    for _ in []:
+        with transaction() as conn:
+            authorize_current(conn, actor, P)
+"""),
+    "in_an_except_handler": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        try:
+            write(conn)
+        except Exception:
+            authorize_current(conn, actor, P)
+"""),
+    "short_circuited": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        flag and authorize_current(conn, actor, P)
+        write(conn)
+"""),
+    "conditional_expression": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        authorize_current(conn, actor, P) if flag else None
+        write(conn)
+"""),
+    "callback_keyword_in_if": (False, """
+def cmd(*, actor):
+    if flag:
+        return service(1, authorize=authorizer(actor, P))
+    return service(1)
+"""),
+    "helper_called_conditionally": (False, """
+def _helper(actor):
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+def cmd(*, actor):
+    if flag:
+        _helper(actor)
+"""),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_GUARD_CASES))
+def test_guard_accepts_only_checks_that_always_run_first(case):
+    expected, source = _GUARD_CASES[case]
+    functions = _functions(ast.parse(source))
+    assert _authorizes(functions["cmd"], functions) is expected
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("if authorize is not None:\n        authorize(conn)\n    write(conn)", True),
+    ("write(conn)\n    if authorize is not None:\n        authorize(conn)", False),
+    ("if False:\n        authorize(conn)\n    write(conn)", False),
+    ("if authorize is not None:\n        pass\n    else:\n        authorize(conn)", False),
+])
+def test_callback_guard_accepts_only_the_first_statement_form(case, expected):
+    source = f"def svc(authorize=None):\n  with transaction() as conn:\n    {case}\n"
+    assert _callback_service_authorizes_first(_functions(ast.parse(source))["svc"]) is expected
 
 
 def test_no_command_module_reads_the_account_table_itself():
