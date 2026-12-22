@@ -1,5 +1,16 @@
 # Session Handoff
 
+## LC-01B.1 Shared current-account authorization (2026-12-21)
+
+Branch `feat/lc-01b-1-authorization` from master `d31679f` (PR #39 merge). Design and coverage matrix: [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md), section 0.
+
+- `application/auth/current.py::authorize_current` runs first inside the write transaction of all 27 human commands. It checks the session role, then the human-session origin, then the share-locked current account and its current role.
+- `AuthenticatedActor.origin` separates signed human sessions from static `API_AUTH_TOKENS` identities. Every static token is refused by human commands, even one whose actor matches an active account. Service entry points are unchanged and take no human actor.
+- Development mode is removed in the API and Streamlit, for reads and writes. Tests use synthetic accounts (`tests/auth_support.py`, real `app_users` rows on disposable PostgreSQL).
+- Customer confirmation uses the shared helper; PR #39 safeguards are unchanged.
+- The new PostgreSQL matrix found that `create_load_from_work_item` and `update_load_from_work_item` turned refusals into `CommandFailedError`; fixed.
+- No migration. **Open gate B1:** production static-token usage is unknown and must be confirmed by the owner before merge.
+
 ## EI-1A-WEB-01-FINAL-P3-CLOSURE (2026-12-21)
 
 R5-01: the Customer panel is keyed by work item, so a choice and its captured state never carry over. R5-02: a refused confirmation clears the choice, the reason stays visible, and the same customer can be chosen again from refreshed state. R5-03: the test helper no longer sends an implicit id 0; there are direct customer-not-found tests and empty or whitespace-only name tests. There is no contract, authorization or schema change.
