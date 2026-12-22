@@ -81,14 +81,16 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
 
     staging_path, final_storage_key, original_filename, checksum = stage_upload(uploaded_file, load_id=load_id)
 
-    with transaction() as conn:
-        # P2-02: if anything in this block fails (the authoritative account
-        # check, the document insert, the outbox enqueue), the transaction
-        # rolls back and nothing can ever finalize this request's staged
-        # file, so it is removed - only this request's own, uniquely named
-        # file. A failure in the commit itself is ambiguous (it may have
-        # committed) and keeps the file for finalization/recovery, as before.
-        try:
+    # P2-02: if the write transaction fails before its commit is attempted
+    # (it cannot open, or the authoritative account check, the document
+    # insert or the outbox enqueue fails), nothing was committed and nothing
+    # can ever finalize this request's staged file, so it is removed - only
+    # this request's own, uniquely named file. A failure in the commit itself
+    # is ambiguous (it may have committed) and keeps the file for
+    # finalization/recovery, as before.
+    committing = False
+    try:
+        with transaction() as conn:
             authorize_current(conn, actor, Permission.DOCUMENT_ATTACH)
             document_id = insert_pending_document(
                 conn,
@@ -121,9 +123,11 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
                 idempotency_key=f"document_finalize:{document_id}",
                 actor=actor.actor,
             )
-        except BaseException:
+            committing = True  # leaving the block commits
+    except BaseException:
+        if not committing:
             discard_staged_upload(staging_path)
-            raise
+        raise
 
     _finalize_on_this_host(document_id)
     return document_id

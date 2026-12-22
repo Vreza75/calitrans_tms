@@ -376,3 +376,51 @@ def test_successful_upload_still_finalizes(env, storage_root):
     assert status == "available" and checksum
     assert staged_files(storage_root) == []
     assert (storage_root / ".storage_owner").exists()
+
+
+def _transaction_failing(*, at: str):
+    """db_client.transaction whose second use (the final write transaction;
+    the first is the account pre-check) fails on open, or fails after the
+    real commit (an ambiguous commit error)."""
+    import contextlib
+
+    import db_client
+
+    real = db_client.transaction
+    calls = {"n": 0}
+
+    @contextlib.contextmanager
+    def wrapped(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2 and at == "open":
+            raise ConnectionError("synthetic: could not open the write transaction")
+        with real(*args, **kwargs) as conn:
+            yield conn
+        if calls["n"] == 2 and at == "commit":
+            raise ConnectionError("synthetic: commit outcome unknown")
+
+    return mock.patch.object(db_client, "transaction", wrapped)
+
+
+def test_write_transaction_that_cannot_open_removes_the_staged_file(env, storage_root):
+    from application.documents.commands import attach_load_document
+
+    engine, client = env
+    _account_id, actor = human(client)
+    with _transaction_failing(at="open"), pytest.raises(ConnectionError):
+        attach_load_document(actor=actor, load_id=LOAD_ID, uploaded_file=upload())
+    assert rows(engine) == (0, 0)
+    assert staged_files(storage_root) == []
+
+
+def test_ambiguous_commit_failure_keeps_the_staged_file_for_recovery(env, storage_root):
+    """The commit happened but its outcome looked unknown: the staged file
+    must stay, so the committed row's finalize event can still complete."""
+    from application.documents.commands import attach_load_document
+
+    engine, client = env
+    _account_id, actor = human(client)
+    with _transaction_failing(at="commit"), pytest.raises(ConnectionError):
+        attach_load_document(actor=actor, load_id=LOAD_ID, uploaded_file=upload())
+    assert rows(engine) == (1, 1)
+    assert len(staged_files(storage_root)) == 1
