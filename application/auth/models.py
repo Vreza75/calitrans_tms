@@ -32,13 +32,17 @@ ORIGIN_UNSPECIFIED = "unspecified"
 @dataclass(frozen=True)
 class AuthenticatedActor:
     """A resolved identity: who they are (actor - an email for human
-    sessions), what role they claimed when authenticated (role), and how
-    they were authenticated (origin). Human commands re-read the current
-    account (application.auth.current); the role here is historical."""
+    sessions), what role they claimed when authenticated (role), how they
+    were authenticated (origin) and, for a human session, the immutable
+    app_users.id of the account that signed in (account_id). Human commands
+    re-read that exact account (application.auth.current); the role here is
+    historical, and the email is never used to find the account, so a
+    deleted account's session cannot be revived by reusing its email."""
 
     actor: str
     role: Role
     origin: str = ORIGIN_UNSPECIFIED
+    account_id: int | None = None
 
     @property
     def is_human_session(self) -> bool:

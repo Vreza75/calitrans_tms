@@ -51,9 +51,25 @@ def _restore_from_cookie() -> AuthenticatedActor | None:
     return verify_session_token(token)
 
 
+def _bound_to_account(principal: AuthenticatedActor) -> bool:
+    """LC-01B.1-P2-01: a Streamlit session, like an API session, names the
+    exact app_users.id that signed in. A principal without one (held in
+    memory from before this change) is not upgraded by email: it is
+    dropped and the user signs in again."""
+    account_id = principal.account_id
+    return principal.is_human_session and isinstance(account_id, int) and not isinstance(account_id, bool) \
+        and account_id > 0
+
+
 def get_current_principal() -> AuthenticatedActor | None:
     principal = st.session_state.get(_SESSION_KEY)
-    return principal if isinstance(principal, AuthenticatedActor) else None
+    if not isinstance(principal, AuthenticatedActor):
+        return None
+    if not _bound_to_account(principal):
+        st.session_state.pop(_SESSION_KEY, None)
+        st.session_state.pop(_COOKIE_SET_FLAG, None)
+        return None
+    return principal
 
 
 def _render_login_form() -> None:
@@ -100,7 +116,7 @@ def require_login() -> AuthenticatedActor:
         # A real browser refresh does not reliably preserve
         # st.session_state - try to restore identity from the signed
         # session cookie before falling back to the login form.
-        restored = _restore_from_cookie()
+        restored = _restore_from_cookie()  # None for a legacy cookie without an account id
         if restored is not None:
             st.session_state[_SESSION_KEY] = restored
             principal = restored

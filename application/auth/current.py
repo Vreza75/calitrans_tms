@@ -6,7 +6,8 @@ caller's account inside its own transaction, before its first operational
 write, and fails closed when the actor is not a human session, the account
 is missing or disabled, or its CURRENT role lacks the permission.
 
-The account row is share-locked (repositories.user_repo.lock_current_account)
+The account row - found by the session's immutable account id, never by
+email (LC-01B.1-P2-01) - is share-locked (repositories.user_repo.lock_current_account)
 so a concurrent disable or role change waits for the command to commit, and a
 command that starts after the change sees it.
 
@@ -23,6 +24,7 @@ from application.auth.permissions import ROLE_PERMISSIONS, Permission, require_p
 from application.exceptions import AuthorizationError
 
 NOT_HUMAN_SESSION = "This operation requires a signed-in user session."
+SESSION_NOT_BOUND = "Your session is no longer valid. Sign in again."
 ACCOUNT_NOT_AUTHORIZED = "Your account is not currently authorized for this operation."
 
 
@@ -44,8 +46,19 @@ def current_account(conn, actor: AuthenticatedActor) -> dict[str, Any]:
 
     if not isinstance(actor, AuthenticatedActor) or not actor.is_human_session:
         raise AuthorizationError(NOT_HUMAN_SESSION)
-    account = user_repo.lock_current_account(conn, actor.actor)
+    # LC-01B.1-P2-01: the session names the exact account that signed in.
+    # It is found by that immutable id, never by email, so deleting an
+    # account and reusing its email cannot revive the old session. A human
+    # session without an id (issued before this change) is not upgraded.
+    account_id = actor.account_id
+    if isinstance(account_id, bool) or not isinstance(account_id, int) or account_id <= 0:
+        raise AuthorizationError(SESSION_NOT_BOUND)
+    account = user_repo.lock_current_account(conn, account_id)
     if not account or not account.get("is_active"):
+        raise AuthorizationError(ACCOUNT_NOT_AUTHORIZED)
+    if str(account.get("email") or "").strip().lower() != actor.actor.strip().lower():
+        # Same id, different email: fail closed rather than act under a
+        # name the session was not issued for.
         raise AuthorizationError(ACCOUNT_NOT_AUTHORIZED)
     return account
 

@@ -25,35 +25,51 @@ from application.auth.models import ORIGIN_HUMAN_SESSION, AuthenticatedActor, Ro
 TEST_SESSION_SECRET = "lc01b1-synthetic-test-secret-not-a-credential"
 
 
-def human_actor(actor: str, role: Role) -> AuthenticatedActor:
-    return AuthenticatedActor(actor=actor, role=role, origin=ORIGIN_HUMAN_SESSION)
+def synthetic_account_id(email: str) -> int:
+    """A stable app_users.id for a synthetic test account, derived from its
+    email (LC-01B.1-P2-01: sessions are bound to an account id). Kept well
+    above the ids a fresh serial sequence hands out, so it never collides
+    with accounts tests create through create_user()."""
+    import zlib
+
+    return 1_000_000 + zlib.crc32(email.strip().lower().encode("utf-8")) % 1_000_000_000
+
+
+def human_actor(actor: str, role: Role, account_id: int | None = None) -> AuthenticatedActor:
+    return AuthenticatedActor(actor=actor, role=role, origin=ORIGIN_HUMAN_SESSION,
+                              account_id=synthetic_account_id(actor) if account_id is None else account_id)
 
 
 class AccountDirectory:
-    """Synthetic app_users rows for mocked-database unit tests."""
+    """Synthetic app_users rows for mocked-database unit tests, found - like
+    the real repository - by account id, never by email."""
 
     def __init__(self, monkeypatch) -> None:
         self._monkeypatch = monkeypatch
-        self.accounts: dict[str, dict[str, Any]] = {}
-        self.lookups: list[str] = []
+        self.accounts: dict[int, dict[str, Any]] = {}
+        self.lookups: list[int] = []
         from repositories import user_repo
 
         monkeypatch.setattr(user_repo, "lock_current_account", self._lock_current_account)
 
-    def _lock_current_account(self, conn, email: str) -> dict[str, Any] | None:
-        self.lookups.append(email)
-        row = self.accounts.get(str(email).lower())
+    def _lock_current_account(self, conn, account_id: int) -> dict[str, Any] | None:
+        self.lookups.append(account_id)
+        row = self.accounts.get(int(account_id))
         return dict(row) if row else None
 
-    def add(self, email: str, role: Role | str, *, active: bool = True) -> None:
+    def add(self, email: str, role: Role | str, *, active: bool = True, account_id: int | None = None) -> int:
         role_value = getattr(role, "value", role)
-        self.accounts[email.lower()] = {"id": len(self.accounts) + 1, "email": email, "role": role_value,
-                                        "is_active": active}
+        account_id = synthetic_account_id(email) if account_id is None else account_id
+        self.accounts[account_id] = {"id": account_id, "email": email, "role": role_value, "is_active": active}
+        return account_id
+
+    def remove(self, account_id: int) -> None:
+        self.accounts.pop(account_id, None)
 
     def register(self, *actors: AuthenticatedActor) -> None:
         """Give each actor a current account: active, holding its session role."""
         for actor in actors:
-            self.add(actor.actor, actor.role)
+            self.add(actor.actor, actor.role, account_id=actor.account_id)
 
     def human(self, email: str, role: Role, *, active: bool = True,
               current_role: Role | str | None = None) -> AuthenticatedActor:

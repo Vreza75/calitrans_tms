@@ -33,4 +33,6 @@ def authenticate_user(email: str, password: str) -> AuthenticatedActor | None:
     except ValueError:
         return None
 
-    return AuthenticatedActor(actor=str(user["email"]), role=role, origin=ORIGIN_HUMAN_SESSION)
+    # LC-01B.1-P2-01: bind the session to the account's immutable id.
+    return AuthenticatedActor(actor=str(user["email"]), role=role, origin=ORIGIN_HUMAN_SESSION,
+                              account_id=int(user["id"]))

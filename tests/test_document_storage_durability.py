@@ -404,7 +404,9 @@ def test_upload_is_refused_before_any_write_when_supabase_is_misconfigured(setti
     from application.exceptions import CommandFailedError
 
     settings.update(DOCUMENT_STORAGE_BACKEND="supabase", DOCUMENT_STORAGE_BUCKET=BUCKET)  # no URL or key
-    with mock.patch("repositories.document_repo.insert_pending_document") as insert:
+    # LC-01B.1-P2-02: the account pre-check runs before storage is touched.
+    with mock.patch("db_client.transaction"), \
+            mock.patch("repositories.document_repo.insert_pending_document") as insert:
         with pytest.raises(CommandFailedError):
             attach_load_document(actor=DISPATCHER, load_id=1, uploaded_file=_Upload("pod.pdf", PDF))
     insert.assert_not_called()
@@ -476,10 +478,11 @@ class TestDurableDocumentsOnPostgres:
         from repositories import user_repo
 
         monkeypatch.setattr(user_repo, "lock_current_account", _REAL_LOCK_CURRENT_ACCOUNT)
+        db_client.execute("delete from app_users where lower(email) = lower(:e)", {"e": DISPATCHER.actor})
         db_client.execute(
-            "insert into app_users (email, display_name, password_hash, role) values (:e, :e, 'not-a-login-hash', 'dispatcher') "
-            "on conflict ((lower(email))) do update set role = 'dispatcher', is_active = true",
-            {"e": DISPATCHER.actor},
+            "insert into app_users (id, email, display_name, password_hash, role) "
+            "values (:i, :e, :e, 'not-a-login-hash', 'dispatcher')",
+            {"i": DISPATCHER.account_id, "e": DISPATCHER.actor},
         )
         for load_id in (SYNTHETIC_LOAD_ID, OTHER_LOAD_ID):
             db_client.execute(

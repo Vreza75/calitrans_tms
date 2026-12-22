@@ -162,7 +162,7 @@ def test_me_returns_full_permission_set_for_admin_role(client: TestClient, monke
     from application.auth.session_tokens import issue_session_token
 
     monkeypatch.setattr(auth_router, "get_user_by_email", lambda email: None)
-    token = issue_session_token(AuthenticatedActor(actor="admin@calitranscorp.com", role=Role.ADMIN))
+    token = issue_session_token(AuthenticatedActor(actor="admin@calitranscorp.com", role=Role.ADMIN, account_id=1))
 
     r = client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"})
 

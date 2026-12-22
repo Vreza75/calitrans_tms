@@ -179,3 +179,32 @@ def test_work_item_load_commands_keep_authorization_refusals_as_403(accounts, mo
             commands.create_load_from_work_item(1, {"Booking Number": "B"}, actor=actor)
         else:
             commands.update_load_from_work_item(1, 2, {"Customer": "C"}, actor=actor)
+
+
+# --- LC-01B.1-P2-01: the account is found by immutable id, never by email ------
+
+def test_human_session_without_account_id_is_refused(accounts):
+    accounts.add("d@example.test", Role.DISPATCHER)
+    legacy = AuthenticatedActor("d@example.test", Role.DISPATCHER, origin=ORIGIN_HUMAN_SESSION)
+    with pytest.raises(AuthorizationError):
+        authorize_current(object(), legacy, Permission.LOAD_EDIT)
+    assert accounts.lookups == []
+
+
+def test_reused_email_on_a_new_account_does_not_authorize_the_old_session(accounts):
+    old = human_actor("d@example.test", Role.DISPATCHER, account_id=101)
+    accounts.add("d@example.test", Role.DISPATCHER, account_id=101)
+    accounts.remove(101)
+    accounts.add("d@example.test", Role.ADMIN, account_id=202)  # same email, higher role
+    with pytest.raises(AuthorizationError):
+        authorize_current(object(), old, Permission.LOAD_EDIT)
+    assert accounts.lookups == [101]
+    new = human_actor("d@example.test", Role.ADMIN, account_id=202)
+    assert authorize_current(object(), new, Permission.LOAD_EDIT)["id"] == 202
+
+
+def test_account_whose_email_no_longer_matches_the_session_is_refused(accounts):
+    accounts.add("renamed@example.test", Role.DISPATCHER, account_id=303)
+    with pytest.raises(AuthorizationError):
+        authorize_current(object(), human_actor("d@example.test", Role.DISPATCHER, account_id=303),
+                          Permission.LOAD_EDIT)

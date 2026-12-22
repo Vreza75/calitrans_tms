@@ -9,7 +9,7 @@ and reusable independent of api/auth.py's route-level wiring.
 Why not a JWT library or a server-side session store: this repo has no
 Supabase Auth project and no session-store infrastructure (see
 api/auth.py's module docstring). An HMAC-signed, time-limited token
-carrying {actor, role, exp} gives real tamper-evidence and expiry with
+carrying {actor, role, uid, exp} gives real tamper-evidence and expiry with
 zero new infrastructure - stdlib hmac/hashlib only. Swapping this for
 real Supabase JWT verification later means changing this module and
 api/auth.py's _resolve_actor_from_token(); callers of issue/verify do not
@@ -29,11 +29,26 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 
 from application.auth.models import ORIGIN_HUMAN_SESSION, AuthenticatedActor, Role
 
 _DEFAULT_TTL_SECONDS = 12 * 60 * 60  # 12 hours - short-lived, matches "smallest secure bridge".
+
+# LC-01B.1-P2-01: the signed-in account's immutable app_users.id travels as a
+# canonical decimal string ("uid"), never a JSON number, so no JavaScript
+# consumer can round it. A token without one (issued before this change) is
+# invalid - it is not upgraded by looking the email up again.
+_ACCOUNT_ID_TEXT = re.compile(r"[1-9][0-9]{0,18}")
+_MAX_ACCOUNT_ID = 2**63 - 1
+
+
+def _parse_account_id(value) -> int | None:
+    if not isinstance(value, str) or not _ACCOUNT_ID_TEXT.fullmatch(value):
+        return None
+    account_id = int(value)
+    return account_id if account_id <= _MAX_ACCOUNT_ID else None
 
 
 def _secret() -> bytes | None:
@@ -54,8 +69,16 @@ def issue_session_token(actor: AuthenticatedActor, *, ttl_seconds: int = _DEFAUL
     secret = _secret()
     if secret is None:
         raise RuntimeError("SESSION_SECRET_KEY is not configured - cannot issue session tokens.")
+    account_id = actor.account_id
+    if isinstance(account_id, bool) or not isinstance(account_id, int) or not 0 < account_id <= _MAX_ACCOUNT_ID:
+        raise ValueError("A session token can only be issued for a signed-in account (missing account id).")
 
-    payload = {"actor": actor.actor, "role": actor.role.value, "exp": int(time.time()) + max(1, ttl_seconds)}
+    payload = {
+        "actor": actor.actor,
+        "role": actor.role.value,
+        "uid": str(account_id),
+        "exp": int(time.time()) + max(1, ttl_seconds),
+    }
     payload_b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).rstrip(b"=")
     signature = _sign(payload_b64, secret)
     return f"{payload_b64.decode('ascii')}.{signature}"
@@ -98,5 +121,8 @@ def verify_session_token(token: str) -> AuthenticatedActor | None:
     role_value = str(payload.get("role") or "").strip().lower()
     if not actor or role_value not in {r.value for r in Role}:
         return None
+    account_id = _parse_account_id(payload.get("uid"))
+    if account_id is None:
+        return None
 
-    return AuthenticatedActor(actor=actor, role=Role(role_value), origin=ORIGIN_HUMAN_SESSION)
+    return AuthenticatedActor(actor=actor, role=Role(role_value), origin=ORIGIN_HUMAN_SESSION, account_id=account_id)

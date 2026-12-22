@@ -609,16 +609,24 @@ def run_case(case_id: str, *, database_url: str | None = None) -> CaseReport:
 
 def ensure_app_user(engine, email: str, role: str, *, active: bool = True) -> None:
     """Provision (or reset) a current app_users account for a synthetic test
-    actor in the disposable database. Commands that re-check the caller's
-    current account (customer confirmation) refuse actors without one."""
+    actor in the disposable database. Human commands re-read the caller's
+    current account by its immutable id (LC-01B.1-P2-01), so the row gets
+    the same deterministic id tests.auth_support.human_actor gives the
+    actor; any other row holding this email is removed first."""
     from sqlalchemy import text as _text
 
+    from tests.auth_support import synthetic_account_id
+
+    account_id = synthetic_account_id(email)
     with engine.begin() as conn:
+        conn.execute(_text("delete from app_users where lower(email) = lower(:email) and id <> :id"),
+                     {"email": email, "id": account_id})
         conn.execute(_text("""
-            insert into app_users (email, display_name, password_hash, role, is_active)
-            values (:email, :email, 'not-a-login-hash', :role, :active)
-            on conflict ((lower(email))) do update set role = excluded.role, is_active = excluded.is_active
-        """), {"email": email, "role": role, "active": active})
+            insert into app_users (id, email, display_name, password_hash, role, is_active)
+            values (:id, :email, :email, 'not-a-login-hash', :role, :active)
+            on conflict (id) do update set email = excluded.email, role = excluded.role,
+                is_active = excluded.is_active
+        """), {"id": account_id, "email": email, "role": role, "active": active})
 
 
 def protected_confirmation(intake_id, customer: str, *, customer_id=None) -> dict[str, Any]:
