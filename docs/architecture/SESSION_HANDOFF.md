@@ -10,6 +10,11 @@ Branch `feat/lc-01b-1-authorization` from master `d31679f` (PR #39 merge). Desig
 - Customer confirmation uses the shared helper; PR #39 safeguards are unchanged.
 - The new PostgreSQL matrix found that `create_load_from_work_item` and `update_load_from_work_item` turned refusals into `CommandFailedError`; fixed.
 - No migration. **Open gate B1:** production static-token usage is unknown and must be confirmed by the owner before merge.
+- **P2 closure (independent review of 17b5a14):**
+  - P2-01: sessions are bound to the immutable `app_users.id`; email reuse cannot revive them; tokens without an id are invalid, so every user signs in once more after deploy.
+  - P2-02: the attach pre-check runs before any storage access, and a failed final transaction removes that request's staged file.
+  - P3-01: the coverage guard only counts checks that always run first.
+  - Evidence: `tests/integration/operations_inbox/test_lc01b1_p2_closure.py`, where 10 of 14 tests fail at 17b5a14.
 
 ## EI-1A-WEB-01-FINAL-P3-CLOSURE (2026-12-21)
 

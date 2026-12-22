@@ -288,8 +288,14 @@ write. It:
    "human_session"`, which only the Streamlit login, the Streamlit
    session cookie and signed API session tokens (`POST /api/v1/auth/login`)
    produce;
-3. share-locks the account row (`user_repo.lock_current_account`) and
-   refuses a missing (deleted) or disabled account;
+3. requires the session's immutable account id (`AuthenticatedActor.
+   account_id`, carried in a signed token as `uid`, a decimal string) and
+   share-locks **that** account row (`user_repo.lock_current_account(conn,
+   account_id)`); it refuses a missing (deleted) or disabled account, and
+   one whose email no longer matches the session. The account is never
+   found by email, so reusing a deleted account's email, at any role,
+   does not revive its sessions (LC-01B.1-P2-01). Tokens and Streamlit
+   principals without an account id are invalid and are not upgraded;
 4. requires the account's **current** role to hold the permission.
 
 Static `API_AUTH_TOKENS` identities resolve with origin `"static_token"`.
