@@ -21,8 +21,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from api.main import app
-from application.auth.models import AuthenticatedActor, Role
 from application.auth.password import hash_password
+from application.auth.session_tokens import verify_session_token
 from application.exceptions import ConflictError
 from db_client import get_engine
 from repositories.user_repo import create_user
@@ -57,7 +57,8 @@ class Env:
         create_user(email=email, display_name=role, password_hash=hash_password(password), role=role)
         login = self.client.post("/api/v1/auth/login", json={"email": email, "password": password})
         assert login.status_code == 200, login.text
-        self.actors[role] = AuthenticatedActor(email, Role(role))
+        # LC-01B.1: the actor exactly as its signed session resolves (human session).
+        self.actors[role] = verify_session_token(login.json()["token"])
         self.headers[role] = {"Authorization": "Bearer " + login.json()["token"]}
         return email
 

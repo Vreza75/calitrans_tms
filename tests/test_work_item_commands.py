@@ -5,13 +5,23 @@ from tests.unit_database import leave_qa_mode
 from sqlalchemy import text
 
 import db_client
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError, NotFoundError
 from application.work_items import commands as wic
 from repositories import work_item_repo
 
-DISPATCHER = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
-ACCOUNTING = AuthenticatedActor(actor="accountant@calitranscorp.com", role=Role.ACCOUNTING)
+DISPATCHER = human_actor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+ACCOUNTING = human_actor(actor="accountant@calitranscorp.com", role=Role.ACCOUNTING)
+
+
+@pytest.fixture(autouse=True)
+def _current_accounts(accounts):
+    """LC-01B.1: each test actor is a human session whose current account
+    is active and holds the same role."""
+    accounts.register(DISPATCHER, ACCOUNTING)
+    return accounts
+
 
 
 @pytest.fixture

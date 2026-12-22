@@ -17,7 +17,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import event, text
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError, ConflictError
 from application.work_items.customer_confirmation import confirm_work_item_customer
 from application.work_items.movement_commands import approve_container_movements
@@ -36,8 +37,8 @@ pytestmark = pytest.mark.skipif(
     reason="Requires an isolated disposable PostgreSQL target",
 )
 
-DISPATCHER = AuthenticatedActor("ei1a-child-confirm@example.invalid", Role.DISPATCHER)
-ACCOUNTING = AuthenticatedActor("ei1a-child-acct@example.invalid", Role.ACCOUNTING)
+DISPATCHER = human_actor("ei1a-child-confirm@example.invalid", Role.DISPATCHER)
+ACCOUNTING = human_actor("ei1a-child-acct@example.invalid", Role.ACCOUNTING)
 SENDER = "Elena Martinez <elena.martinez@example.com>"  # weak sender-derived customer "Example"
 DRAFT_CUSTOMER = "Gulf Coast Retail Distribution"
 RESOLVER_SQL = "from loads where upper(btrim(booking_number))"
@@ -53,6 +54,7 @@ def engine():
     with scratch_database(url):
         engine = get_engine(url)
         ensure_app_user(engine, DISPATCHER.actor, "dispatcher")
+        ensure_app_user(engine, ACCOUNTING.actor, "accounting")  # LC-01B.1
         with engine.begin() as conn:
             conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
                          [{"name": name} for name in (DRAFT_CUSTOMER, "Another Shipper LLC", "Example")])

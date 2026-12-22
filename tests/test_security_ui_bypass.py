@@ -80,11 +80,12 @@ def test_accounting_actor_bypassing_streamlit_cannot_cancel_a_booking():
     client_cls.return_value.update_row_fields.assert_not_called()
 
 
-def test_dispatcher_actor_bypassing_streamlit_can_still_cancel_a_booking():
+def test_dispatcher_actor_bypassing_streamlit_can_still_cancel_a_booking(accounts):
     """Symmetric check: the command boundary isn't just a blanket denial -
     an actor WITH the permission succeeds via the exact same direct,
     Streamlit-free call path."""
-    dispatcher_actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+    # LC-01B.1: a human session whose current account still holds the role.
+    dispatcher_actor = accounts.human("dispatcher@calitranscorp.com", Role.DISPATCHER)
 
     with mock.patch("db_client.DispatchDatabaseClient") as client_cls, mock.patch("db_client.transaction") as transaction:
         transaction.return_value.__enter__.return_value = mock.MagicMock()

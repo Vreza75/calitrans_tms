@@ -12,12 +12,22 @@ from unittest import mock
 
 import pytest
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError
 
-DISPATCHER = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
-MANAGER = AuthenticatedActor(actor="manager@calitranscorp.com", role=Role.MANAGER)
-ACCOUNTING = AuthenticatedActor(actor="accountant@calitranscorp.com", role=Role.ACCOUNTING)
+DISPATCHER = human_actor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+MANAGER = human_actor(actor="manager@calitranscorp.com", role=Role.MANAGER)
+ACCOUNTING = human_actor(actor="accountant@calitranscorp.com", role=Role.ACCOUNTING)
+
+
+@pytest.fixture(autouse=True)
+def _current_accounts(accounts):
+    """LC-01B.1: each test actor is a human session whose current account
+    is active and holds the same role."""
+    accounts.register(DISPATCHER, MANAGER, ACCOUNTING)
+    return accounts
+
 
 
 def test_unauthorized_actor_enqueues_nothing(monkeypatch):

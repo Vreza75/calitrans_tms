@@ -16,11 +16,21 @@ from unittest import mock
 
 import pytest
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from services import outbox_processor
 
 MIGRATION_TEST_DATABASE_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL")
-DISPATCHER = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+DISPATCHER = human_actor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+
+
+@pytest.fixture(autouse=True)
+def _current_accounts(accounts):
+    """LC-01B.1: each test actor is a human session whose current account
+    is active and holds the same role."""
+    accounts.register(DISPATCHER)
+    return accounts
+
 SYNTHETIC_LOAD_ID = 990001
 PDF_BYTES = b"%PDF-1.4 SYNTHETIC-CALITRANS-QA:: doc-finalize-01\n%%EOF\n"
 
@@ -108,7 +118,9 @@ def test_attach_finalizes_on_this_host_only_after_the_commit():
         "repositories.outbox_repo.enqueue_outbox_event"
     ), mock.patch.object(commands, "_finalize_on_this_host", side_effect=lambda doc_id: order.append(("finalize", doc_id))):
         assert commands.attach_load_document(actor=DISPATCHER, load_id=1, uploaded_file=object()) == 42
-    assert order == ["commit", ("finalize", 42)]
+    # LC-01B.1: the first commit is the account pre-check before staging;
+    # finalisation still runs only after the write transaction commits.
+    assert order == ["commit", "commit", ("finalize", 42)]
 
 
 def test_finalize_failure_never_fails_the_committed_upload(caplog):

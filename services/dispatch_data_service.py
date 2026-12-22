@@ -52,8 +52,18 @@ def _read_documents_for_load(load_id: int) -> pd.DataFrame:
     except Exception:
         return pd.DataFrame()
 
-def _update_load_extra_fields(load_id: int, current_location: str, eta_value, live_load_status: str, live_unload_status: str) -> None:
-    execute(
+def _update_load_extra_fields(
+    load_id: int, current_location: str, eta_value, live_load_status: str, live_unload_status: str, *, conn=None
+) -> None:
+    """`conn` (LC-01B.1): run inside the caller's transaction (the human
+    command's current-account check shares it); without it, its own."""
+    if conn is not None:
+        from sqlalchemy import text as _text
+
+        _run = lambda sql, params: conn.execute(_text(sql), params)  # noqa: E731
+    else:
+        _run = execute
+    _run(
         """
         update loads
         set current_location = :current_location,

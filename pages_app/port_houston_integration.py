@@ -316,7 +316,8 @@ def _apply_port_houston_updates(load_id: int, updates: dict, action_type: str, p
     apply_port_houston_data(actor=principal, load_id=load_id, updates=updates, action_type=action_type)
 
 
-def _update_load_columns_if_present(load_id: int, updates: dict) -> list[str]:
+def _update_load_columns_if_present(load_id: int, updates: dict, *, conn=None) -> list[str]:
+    # conn (LC-01B.1): run the update inside the caller's authorized transaction.
     existing_columns = _existing_load_columns()
     safe_updates = {
         column: value
@@ -328,15 +329,18 @@ def _update_load_columns_if_present(load_id: int, updates: dict) -> list[str]:
     set_clause = ", ".join([f"{column} = :{column}" for column in safe_updates])
     params = dict(safe_updates)
     params["load_id"] = int(load_id)
-    execute(
-        f"""
+    sql = f"""
         update loads
         set {set_clause},
             updated_at = now()
         where id = :load_id
-        """,
-        params,
-    )
+        """
+    if conn is not None:
+        from sqlalchemy import text
+
+        conn.execute(text(sql), params)
+    else:
+        execute(sql, params)
     return list(safe_updates.keys())
 
 

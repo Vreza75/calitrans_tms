@@ -19,6 +19,7 @@ imports streamlit at module load time."""
 from typing import Any
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorize_current
 from application.auth.permissions import Permission, require_permission
 
 
@@ -28,9 +29,11 @@ def apply_port_houston_data(*, actor: AuthenticatedActor, load_id: int, updates:
     if not updates:
         return
 
-    from db_client import DispatchDatabaseClient
+    from db_client import DispatchDatabaseClient, transaction
 
-    DispatchDatabaseClient().update_row_fields(load_id, updates, created_by=actor.actor)
+    with transaction() as conn:
+        authorize_current(conn, actor, Permission.PORT_DATA_APPLY)  # LC-01B.1
+        DispatchDatabaseClient().update_row_fields(load_id, updates, conn=conn, created_by=actor.actor)
 
     from pages_app.port_houston_integration import _log_port_houston_event
 
@@ -58,6 +61,9 @@ def apply_port_houston_extra_columns(*, actor: AuthenticatedActor, load_id: int,
     if not updates:
         return []
 
+    from db_client import transaction
     from pages_app.port_houston_integration import _update_load_columns_if_present
 
-    return _update_load_columns_if_present(load_id, updates)
+    with transaction() as conn:
+        authorize_current(conn, actor, Permission.PORT_DATA_APPLY)  # LC-01B.1
+        return _update_load_columns_if_present(load_id, updates, conn=conn)

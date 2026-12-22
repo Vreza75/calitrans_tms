@@ -18,6 +18,7 @@ implementations onto one)."""
 from typing import Any
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorize_current
 from application.auth.permissions import Permission, require_permission
 from application.dispatch.models import DispatchTransitionResult
 
@@ -41,11 +42,13 @@ def update_dispatch_assignment(
     if not updates:
         return
 
-    from db_client import DispatchDatabaseClient
+    from db_client import DispatchDatabaseClient, transaction
 
-    DispatchDatabaseClient().update_row_fields(
-        load_id, updates, created_by=actor.actor, expected_updated_at=expected_updated_at
-    )
+    with transaction() as conn:
+        authorize_current(conn, actor, Permission.DISPATCH_TRANSITION)  # LC-01B.1
+        DispatchDatabaseClient().update_row_fields(
+            load_id, updates, conn=conn, created_by=actor.actor, expected_updated_at=expected_updated_at
+        )
 
 
 def apply_legacy_status_update(
@@ -68,11 +71,13 @@ def apply_legacy_status_update(
     if not updates:
         return
 
-    from db_client import DispatchDatabaseClient
+    from db_client import DispatchDatabaseClient, transaction
 
-    DispatchDatabaseClient().update_row_fields(
-        load_id, updates, created_by=actor.actor, expected_updated_at=expected_updated_at
-    )
+    with transaction() as conn:
+        authorize_current(conn, actor, Permission.DISPATCH_TRANSITION)  # LC-01B.1
+        DispatchDatabaseClient().update_row_fields(
+            load_id, updates, conn=conn, created_by=actor.actor, expected_updated_at=expected_updated_at
+        )
 
 
 def save_dispatch_progress(
@@ -86,9 +91,12 @@ def save_dispatch_progress(
 ) -> None:
     require_permission(actor, Permission.DISPATCH_TRANSITION)
 
+    from db_client import transaction
     from services.dispatch_data_service import _update_load_extra_fields
 
-    _update_load_extra_fields(load_id, current_location, eta_value, live_load_status, live_unload_status)
+    with transaction() as conn:
+        authorize_current(conn, actor, Permission.DISPATCH_TRANSITION)  # LC-01B.1
+        _update_load_extra_fields(load_id, current_location, eta_value, live_load_status, live_unload_status, conn=conn)
 
 
 def mark_load_ready_for_billing(*, actor: AuthenticatedActor, load_id: int) -> DispatchTransitionResult:
@@ -98,11 +106,13 @@ def mark_load_ready_for_billing(*, actor: AuthenticatedActor, load_id: int) -> D
     billing permission - accounting does not initiate this handoff."""
     require_permission(actor, Permission.DISPATCH_TRANSITION)
 
-    from db_client import DispatchDatabaseClient
+    from db_client import DispatchDatabaseClient, transaction
 
-    DispatchDatabaseClient().update_row_fields(
-        load_id, {"Status": "Ready for ProfitTools"}, created_by=actor.actor
-    )
+    with transaction() as conn:
+        authorize_current(conn, actor, Permission.DISPATCH_TRANSITION)  # LC-01B.1
+        DispatchDatabaseClient().update_row_fields(
+            load_id, {"Status": "Ready for ProfitTools"}, conn=conn, created_by=actor.actor
+        )
     return DispatchTransitionResult(ok=True, reason="", status="Ready for ProfitTools", closeout_stage="")
 
 
@@ -125,8 +135,12 @@ def log_dispatch_communication(
     Twilio) - this is internal logging with no external side effect."""
     require_permission(actor, Permission.DISPATCH_COMMUNICATION_LOG)
 
+    from db_client import transaction
     from services.dispatch_data_service import _insert_dispatch_message
 
-    _insert_dispatch_message(
-        load_id, message_type, direction, recipient, message_body, provider=provider, sent_by=actor.actor
-    )
+    with transaction() as conn:
+        authorize_current(conn, actor, Permission.DISPATCH_COMMUNICATION_LOG)  # LC-01B.1
+        _insert_dispatch_message(
+            load_id, message_type, direction, recipient, message_body, provider=provider, sent_by=actor.actor,
+            conn=conn,
+        )

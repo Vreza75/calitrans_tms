@@ -43,6 +43,7 @@ migrated because it has no live caller to protect."""
 from typing import Any
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorize_current
 from application.auth.permissions import Permission, require_permission
 
 
@@ -71,9 +72,15 @@ def attach_load_document(*, actor: AuthenticatedActor, load_id: int, uploaded_fi
     except StorageError:
         raise CommandFailedError("Document storage is not configured on this server; the upload was not saved.") from None
 
+    # LC-01B.1: refuse a non-current account before staging any bytes; the
+    # authoritative check repeats inside the write transaction below.
+    with transaction() as conn:
+        authorize_current(conn, actor, Permission.DOCUMENT_ATTACH)
+
     staging_path, final_storage_key, original_filename, checksum = stage_upload(uploaded_file, load_id=load_id)
 
     with transaction() as conn:
+        authorize_current(conn, actor, Permission.DOCUMENT_ATTACH)
         document_id = insert_pending_document(
             conn,
             load_id=load_id,

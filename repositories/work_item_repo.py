@@ -312,9 +312,10 @@ DRAFT_EDITABLE_COLUMNS = {
 }
 
 
-def update_order_draft_fields(conversation_key: str, fields: dict[str, Any]) -> bool:
+def update_order_draft_fields(conversation_key: str, fields: dict[str, Any], *, authorize=None) -> bool:
     """Whitelisted, dispatcher-confirmed draft field update. Returns False
-    if no matching draft row exists (caller decides whether that's a 404)."""
+    if no matching draft row exists (caller decides whether that's a 404).
+    `authorize` (LC-01B.1) runs first inside the transaction."""
     updates = {k: v for k, v in fields.items() if k in DRAFT_EDITABLE_COLUMNS}
     if not updates:
         return False
@@ -324,6 +325,8 @@ def update_order_draft_fields(conversation_key: str, fields: dict[str, Any]) -> 
     params["conversation_key"] = conversation_key
 
     with transaction() as conn:
+        if authorize is not None:
+            authorize(conn)
         from sqlalchemy import text
 
         result = conn.execute(

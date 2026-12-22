@@ -15,18 +15,28 @@ from unittest import mock
 import pytest
 
 from application.auth.models import AuthenticatedActor, Role
+from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError, ValidationError
 from application.loads import commands
 
 
 def _actor(role: Role, name: str = "actor") -> AuthenticatedActor:
-    return AuthenticatedActor(actor=f"{name}@calitranscorp.com", role=role)
+    return human_actor(actor=f"{name}@calitranscorp.com", role=role)
 
 
 DISPATCHER = _actor(Role.DISPATCHER, "dispatcher")
 MANAGER = _actor(Role.MANAGER, "manager")
 ADMIN = _actor(Role.ADMIN, "admin")
 ACCOUNTING = _actor(Role.ACCOUNTING, "accountant")
+
+
+@pytest.fixture(autouse=True)
+def _current_accounts(accounts):
+    """LC-01B.1: each test actor is a human session whose current account
+    is active and holds the same role."""
+    accounts.register(DISPATCHER, MANAGER, ADMIN, ACCOUNTING)
+    return accounts
+
 
 AUTHORIZED_ACTORS = [DISPATCHER, MANAGER, ADMIN]
 

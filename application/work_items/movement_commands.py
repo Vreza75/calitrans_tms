@@ -6,6 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorize_current
 from application.auth.permissions import Permission, require_permission
 from application.exceptions import ConflictError, NotFoundError, ValidationError
 from application.work_items.email_matching import (
@@ -94,6 +95,7 @@ def approve_container_movements(
     require_permission(actor, Permission.WORK_ITEM_MANAGE)
     try:
         with transaction() as conn:
+            authorize_current(conn, actor, Permission.WORK_ITEM_MANAGE)  # LC-01B.1
             draft = conn.execute(text("""
                 select * from order_intake_drafts where conversation_key = :group for update
             """), {"group": conversation_key}).mappings().one_or_none()

@@ -13,6 +13,7 @@ which already owns commands that operate on an existing work item
 import time
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorize_current
 from application.auth.permissions import Permission, require_permission
 from application.inbox.models import InboxSyncRequestResult
 
@@ -96,6 +97,7 @@ def request_inbox_sync(*, actor: AuthenticatedActor) -> InboxSyncRequestResult:
     idempotency_key = _inbox_sync_idempotency_key()
 
     with transaction() as conn:
+        authorize_current(conn, actor, Permission.WORK_ITEM_MANAGE)  # LC-01B.1
         job_id = enqueue_job(
             conn=conn,
             job_type="inbox.sync",

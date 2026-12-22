@@ -1773,6 +1773,7 @@ def create_load_from_inbox_item(
     work_item_id: int,
     approved_fields: dict[str, Any],
     *,
+    authorize=None,
     conversation_key: str = "",
     request_type: str = "New Booking",
     subject: str = "",
@@ -1815,6 +1816,8 @@ def create_load_from_inbox_item(
     )
 
     with transaction() as conn:
+        if authorize is not None:  # LC-01B.1: human command's current-account check, same transaction
+            authorize(conn)
         load_id, was_created = create_load_from_intake_with_status(int(work_item_id), approved_fields, conn=conn)
 
         if not was_created:
@@ -1862,6 +1865,7 @@ def update_load_from_inbox_item(
     load_id,
     approved_fields: dict[str, Any],
     *,
+    authorize=None,
     fill_blank_only: bool = True,
     conversation_key: str = "",
     request_type: str = "Booking Update",
@@ -1900,6 +1904,8 @@ def update_load_from_inbox_item(
     )
 
     with transaction() as conn:
+        if authorize is not None:  # LC-01B.1: human command's current-account check, same transaction
+            authorize(conn)
         from application.work_items.email_matching import require_email_load_match
 
         require_email_load_match(conn, int(work_item_id), approved_fields=approved_fields, load_id=resolved_load_id)
