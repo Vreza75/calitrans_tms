@@ -19,7 +19,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import event, text
 
 from api.main import app
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from application.auth.password import hash_password
 from application.exceptions import AuthorizationError, ConflictError
 from db_client import get_engine
@@ -38,8 +39,8 @@ pytestmark = pytest.mark.skipif(
     reason="Requires an isolated disposable PostgreSQL target",
 )
 
-DISPATCHER = AuthenticatedActor("ei1a-authz@example.invalid", Role.DISPATCHER)
-ACCOUNTING = AuthenticatedActor("ei1a-acct@example.invalid", Role.ACCOUNTING)
+DISPATCHER = human_actor("ei1a-authz@example.invalid", Role.DISPATCHER)
+ACCOUNTING = human_actor("ei1a-acct@example.invalid", Role.ACCOUNTING)
 SENDER = "Elena Martinez <elena.martinez@example.com>"  # sender-derived customer: "Example"
 LOAD_CUSTOMER = "Gulf Coast Retail Distribution"
 RESOLVER_SQL = "from loads where upper(btrim(booking_number))"
@@ -57,6 +58,7 @@ def env(monkeypatch):
     with scratch_database(url):
         engine = get_engine(url)
         ensure_app_user(engine, DISPATCHER.actor, "dispatcher")
+        ensure_app_user(engine, ACCOUNTING.actor, "accounting")  # LC-01B.1
         with engine.begin() as conn:
             conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
                          [{"name": name} for name in ("Example", LOAD_CUSTOMER, "Another Shipper LLC")])

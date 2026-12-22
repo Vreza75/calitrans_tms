@@ -14,8 +14,24 @@ commands.py established in Phase 5."""
 from typing import Any
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorize_current
 from application.auth.permissions import Permission, require_permission
 from application.exceptions import ConflictError, ValidationError
+
+
+def _authorized_executor(actor: AuthenticatedActor):
+    """LC-01B.1: an execute(sql, params) that runs in its own transaction,
+    after the caller's current account and role are re-read in it."""
+    def run(sql: str, params: dict[str, Any] | None = None) -> None:
+        from sqlalchemy import text
+
+        from db_client import transaction
+
+        with transaction() as conn:
+            authorize_current(conn, actor, Permission.MASTER_DATA_EDIT)
+            conn.execute(text(sql), params or {})
+
+    return run
 
 
 def upsert_customer(*, actor: AuthenticatedActor, company_name: str, contact_name: str = "", email: str = "", phone: str = "") -> None:
@@ -41,6 +57,7 @@ def upsert_customer(*, actor: AuthenticatedActor, company_name: str, contact_nam
             # Customer-master identity write: take the customer-master lock
             # first (waits, bounded, for in-flight Inbox customer decisions;
             # see database/customer_master_lock_migration.sql).
+            authorize_current(conn, actor, Permission.MASTER_DATA_EDIT)  # LC-01B.1
             customer_confirmation_repo.lock_customer_master_for_write(conn)
             conn.execute(text("""
                 insert into customers (company_name, contact_name, email, phone)
@@ -72,7 +89,7 @@ def upsert_warehouse(
     if not warehouse_name:
         raise ValidationError("Warehouse Name is required.")
 
-    from db_client import execute
+    execute = _authorized_executor(actor)
 
     execute(
         """
@@ -108,7 +125,7 @@ def upsert_carrier(
     if not company_name:
         raise ValidationError("Carrier Company Name is required.")
 
-    from db_client import execute
+    execute = _authorized_executor(actor)
 
     execute(
         """
@@ -146,7 +163,7 @@ def create_driver(
     if not driver_name:
         raise ValidationError("Driver Name is required.")
 
-    from db_client import execute
+    execute = _authorized_executor(actor)
 
     execute(
         """

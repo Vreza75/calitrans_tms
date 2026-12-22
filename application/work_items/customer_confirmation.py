@@ -16,10 +16,9 @@ from datetime import datetime
 from sqlalchemy import column, select, table
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorize_current, current_account, role_has_permission
 from application.auth.permissions import Permission, require_permission
-from application.auth.models import Role
-from application.auth.permissions import ROLE_PERMISSIONS
-from application.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
+from application.exceptions import ConflictError, NotFoundError, ValidationError
 from application.work_items.email_matching import (
     BLOCKING_AUTHORITY_BASES,
     EMAIL_INTAKE_SOURCES,
@@ -32,7 +31,7 @@ from application.work_items.email_matching import (
     review_reason,
 )
 from db_client import transaction
-from repositories import customer_confirmation_repo, user_repo
+from repositories import customer_confirmation_repo
 from services.load_matching_service import email_customer_evidence
 from utils.text_helpers import safe_str
 
@@ -41,10 +40,7 @@ MAX_CUSTOMER_LENGTH = 200
 
 
 def _role_can_confirm(role) -> bool:
-    try:
-        return Permission.WORK_ITEM_MANAGE in ROLE_PERMISSIONS.get(Role(str(role)), frozenset())
-    except ValueError:
-        return False
+    return role_has_permission(role, Permission.WORK_ITEM_MANAGE)
 
 
 @dataclass(frozen=True)
@@ -92,6 +88,11 @@ def confirm_work_item_customer(
     intake = table("order_intake", column("id"), column("source"), column("source_subject"),
                    column("raw_text"), column("parsed_data"))
     with transaction() as conn:
+        # P2-02 / LC-01B.1: the session's role is historical. The shared
+        # helper requires a human session and the account's current status
+        # and permission, share-locked here, before anything is read or
+        # recorded. Account lock first, as in every human command.
+        account = authorize_current(conn, actor, Permission.WORK_ITEM_MANAGE)
         row = conn.execute(
             select(intake.c.id, intake.c.source, intake.c.source_subject, intake.c.raw_text, intake.c.parsed_data)
             .where(intake.c.id == int(work_item_id)).with_for_update()
@@ -101,12 +102,6 @@ def confirm_work_item_customer(
         if row["source"] not in EMAIL_INTAKE_SOURCES:
             raise ValidationError("Customer confirmation applies to email work items only.")
 
-        # P2-02: the session's role is historical. Require the account's
-        # current status and permission, read and share-locked here, before
-        # recording a new authoritative confirmation.
-        account = user_repo.lock_current_account(conn, actor.actor)
-        if not account or not account["is_active"] or not _role_can_confirm(account["role"]):
-            raise AuthorizationError("Your account is not currently authorized to confirm customers.")
 
         # Customer-master identity is frozen from here to commit: the
         # eligibility decided below is still true when the confirmation
@@ -247,9 +242,8 @@ def get_customer_confirmation_state(
         # customer-directory data is returned: disabled or unknown accounts
         # get nothing; an account that can no longer confirm gets no
         # candidates and can_confirm=False.
-        account = user_repo.lock_current_account(conn, actor.actor)
-        if not account or not account["is_active"]:
-            raise AuthorizationError("Your account is not currently authorized to view customer confirmation.")
+        # LC-01B.1: shared helper (human session, current active account).
+        account = current_account(conn, actor)
         can_manage = _role_can_confirm(account["role"])
         row = conn.execute(
             select(intake.c.id, intake.c.source, intake.c.source_subject, intake.c.raw_text, intake.c.parsed_data)

@@ -1,5 +1,5 @@
 """Phase 7 closure (STEP 9): POST /api/v1/inbox/sync tests. Mirrors
-tests/test_api_work_items.py's pattern - dev-mode client for business
+tests/test_api_work_items.py's pattern - synthetic-session client for business
 logic, tests/test_api_auth.py's pattern (separately) covers real auth
 enforcement; this file adds one direct 401/403 check for this specific
 route since it's new.
@@ -11,12 +11,13 @@ from fastapi.testclient import TestClient
 
 from api.main import app
 from application.inbox.models import InboxSyncRequestResult
+from tests.auth_support import session_client
 
 
 @pytest.fixture
-def client(monkeypatch) -> TestClient:
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
-    return TestClient(app)
+def client(accounts) -> TestClient:
+    # LC-01B.1: a signed session for a synthetic admin account (no dev bypass).
+    return session_client(accounts)
 
 
 def test_sync_inbox_returns_202_with_job_id(client: TestClient, monkeypatch) -> None:

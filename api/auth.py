@@ -21,10 +21,16 @@ Configuration:
         Example (illustrative, not a real credential):
             [{"token": "REPLACE_ME", "actor": "dispatcher@calitranscorp.com", "role": "dispatcher"}]
 
-    API_AUTH_DEV_MODE: must be exactly "true" (case-insensitive) to bypass
-        real token verification. Defaults to unset/false. When unset and
-        API_AUTH_TOKENS is empty or missing, every protected route fails
-        closed (401) - there is no universal bypass token.
+        Static-token actors carry origin "static_token": they may use
+        role-gated routes, but they are never a human session, so every
+        human operational command refuses them (application.auth.current),
+        even when the configured actor name matches an active account.
+
+    There is no development-mode bypass (LC-01B.1). API_AUTH_DEV_MODE is
+    ignored. Local development and tests sign in with a synthetic account
+    (scripts/create_admin_user.py, POST /api/v1/auth/login). When
+    API_AUTH_TOKENS is empty or missing and no session token is presented,
+    every protected route fails closed (401).
 """
 
 import json
@@ -32,13 +38,12 @@ import os
 
 from fastapi import Depends, Header, HTTPException
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import ORIGIN_STATIC_TOKEN, AuthenticatedActor, Role
 from application.auth.session_tokens import verify_session_token
 
 __all__ = [
     "Role",
     "AuthenticatedActor",
-    "DEV_MODE_ACTOR",
     "require_auth",
     "require_role",
     "READ_OPERATIONS",
@@ -48,11 +53,6 @@ __all__ = [
     "DOCUMENT_MUTATE",
 ]
 
-DEV_MODE_ACTOR = AuthenticatedActor(actor="dev-mode", role=Role.ADMIN)
-
-
-def _dev_mode_enabled() -> bool:
-    return os.environ.get("API_AUTH_DEV_MODE", "").strip().lower() == "true"
 
 
 def _load_configured_tokens() -> dict[str, AuthenticatedActor]:
@@ -77,17 +77,17 @@ def _load_configured_tokens() -> dict[str, AuthenticatedActor]:
         role_value = str(entry.get("role") or "").strip().lower()
         if not token or not actor or role_value not in {r.value for r in Role}:
             continue
-        tokens[token] = AuthenticatedActor(actor=actor, role=Role(role_value))
+        tokens[token] = AuthenticatedActor(actor=actor, role=Role(role_value), origin=ORIGIN_STATIC_TOKEN)
     return tokens
 
 
 def _resolve_actor_from_token(token: str) -> AuthenticatedActor | None:
     """Static, out-of-band-configured tokens (API_AUTH_TOKENS) first -
-    these are for service/integration callers. Falls back to a signed
-    session token (application/auth/session_tokens.py) issued by
-    POST /api/v1/auth/login - the Phase 10 browser login path. Either
-    resolves to the same AuthenticatedActor shape; routes never need to
-    know which kind of token a given caller presented."""
+    these are for service/integration callers and resolve with origin
+    "static_token". Falls back to a signed session token
+    (application/auth/session_tokens.py) issued by POST /api/v1/auth/login,
+    which resolves with origin "human_session". Routes see the same shape;
+    human commands distinguish the two by origin (application.auth.current)."""
     configured = _load_configured_tokens().get(token)
     if configured is not None:
         return configured
@@ -98,14 +98,9 @@ def require_auth(authorization: str | None = Header(default=None)) -> Authentica
     """FastAPI dependency: any authenticated actor, any role.
 
     Fails closed: no Authorization header, a malformed header, or a token
-    not present in the configured set all return 401. There is no
-    universal bypass token - dev mode is a distinct, explicit opt-in
-    (API_AUTH_DEV_MODE=true), never a fallback when tokens are merely
-    unconfigured.
+    not present in the configured set all return 401. There is no bypass
+    of any kind (LC-01B.1 removed API_AUTH_DEV_MODE).
     """
-    if _dev_mode_enabled():
-        return DEV_MODE_ACTOR
-
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or malformed Authorization header.")
 

@@ -15,12 +15,14 @@ from uuid import uuid4
 
 from sqlalchemy import text
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from application.auth.password import hash_password
 from application.work_items.movement_commands import approve_container_movements
 from db_client import get_engine
 from repositories.user_repo import create_user
 from tests.integration.operations_inbox.harness import (
+    ensure_app_user,
     require_scratch_database_url,
     reset_scratch_schema,
     scratch_database,
@@ -137,8 +139,10 @@ def scenario(engine, name):
                         'Dispatcher Confirmed Draft')
             """), {"b": booking, "i": source, "c": CUSTOMER})
     if name == "child_link":
+        # LC-01B.1: a human session with a current account in the scratch database.
+        ensure_app_user(engine, "ei1a-browser-seed@example.invalid", "dispatcher")
         result = approve_container_movements(
-            actor=AuthenticatedActor("ei1a-browser-seed@example.invalid", Role.DISPATCHER),
+            actor=human_actor("ei1a-browser-seed@example.invalid", Role.DISPATCHER),
             intake_id=source, conversation_key=booking, expected_quantity=4,
         )
         with engine.begin() as conn:

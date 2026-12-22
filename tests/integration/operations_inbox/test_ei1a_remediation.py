@@ -12,7 +12,8 @@ from sqlalchemy import event, text
 
 from services.load_matching_service import record_customer_provenance
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from application.exceptions import ConflictError
 from db_client import get_engine
 from tests.integration.operations_inbox.harness import (
@@ -29,7 +30,7 @@ pytestmark = pytest.mark.skipif(
     reason="Requires an isolated disposable PostgreSQL target",
 )
 
-DISPATCHER = AuthenticatedActor("ei1a-remediation@example.invalid", Role.DISPATCHER)
+DISPATCHER = human_actor("ei1a-remediation@example.invalid", Role.DISPATCHER)
 LOAD_CUSTOMER = "Gulf Coast Retail Distribution"
 _TABLES = ("loads", "status_events", "order_intake", "order_intake_drafts",
            "documents", "load_communications", "domain_events")
@@ -43,6 +44,7 @@ def engine():
     with scratch_database(url):
         engine = get_engine(url)
         ensure_app_user(engine, DISPATCHER.actor, "dispatcher")
+        ensure_app_user(engine, "acct@example.invalid", "accounting")  # LC-01B.1
         with engine.begin() as conn:
             conn.execute(text("insert into customers (company_name) values (:name) on conflict do nothing"),
                          [{"name": name} for name in (LOAD_CUSTOMER, "Another Shipper LLC")])
@@ -164,7 +166,7 @@ def test_unauthorized_overlapping_create_writes_nothing(engine):
     intake, parsed, body = _new_booking(engine)
     before = snapshot(engine)
     with pytest.raises(AuthorizationError):
-        create_load_from_work_item(intake, parsed, actor=AuthenticatedActor("acct@example.invalid", Role.ACCOUNTING),
+        create_load_from_work_item(intake, parsed, actor=human_actor("acct@example.invalid", Role.ACCOUNTING),
                                    body=body)
     assert snapshot(engine) == before
 

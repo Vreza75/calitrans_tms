@@ -1,5 +1,22 @@
 # Session Handoff
 
+## LC-01B.1 Shared current-account authorization (2026-12-21)
+
+Branch `feat/lc-01b-1-authorization` from master `d31679f` (PR #39 merge). Design and coverage matrix: [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md), section 0.
+
+- `application/auth/current.py::authorize_current` runs first inside the write transaction of all 27 human commands. It checks the session role, then the human-session origin, then the share-locked current account and its current role.
+- `AuthenticatedActor.origin` separates signed human sessions from static `API_AUTH_TOKENS` identities. Every static token is refused by human commands, even one whose actor matches an active account. Service entry points are unchanged and take no human actor.
+- Development mode is removed in the API and Streamlit, for reads and writes. Tests use synthetic accounts (`tests/auth_support.py`, real `app_users` rows on disposable PostgreSQL).
+- Customer confirmation uses the shared helper; PR #39 safeguards are unchanged.
+- The new PostgreSQL matrix found that `create_load_from_work_item` and `update_load_from_work_item` turned refusals into `CommandFailedError`; fixed.
+- No migration. **Open gate B1:** production static-token usage is unknown and must be confirmed by the owner before merge.
+- **P2 closure (independent review of 17b5a14):**
+  - P2-01: sessions are bound to the immutable `app_users.id`; email reuse cannot revive them; tokens without an id are invalid, so every user signs in once more after deploy.
+  - P2-02: the attach pre-check runs before any storage access, and a write transaction that fails before its commit is attempted removes that request's staged file.
+  - P3-01: the coverage guard only counts checks that always run before the first transaction, with nothing after a `return` or `raise`.
+  - Evidence: `tests/integration/operations_inbox/test_lc01b1_p2_closure.py`, where 11 of 16 tests fail at 17b5a14.
+  - The independent review of the remediation found a test-support defect (F1: synthetic ids broke a PR #39 test when suites share one database). All explicit-id test accounts now go through `provision_synthetic_account`, which keeps the id sequence above them. Shared-database runs pass in both orders.
+
 ## EI-1A-WEB-01-FINAL-P3-CLOSURE (2026-12-21)
 
 R5-01: the Customer panel is keyed by work item, so a choice and its captured state never carry over. R5-02: a refused confirmation clears the choice, the reason stays visible, and the same customer can be chosen again from refreshed state. R5-03: the test helper no longer sends an implicit id 0; there are direct customer-not-found tests and empty or whitespace-only name tests. There is no contract, authorization or schema change.

@@ -6,7 +6,7 @@ from __future__ import annotations
 is reusable from a future FastAPI login endpoint as well as the Streamlit
 session gate (ui_components/auth_gate.py)."""
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import ORIGIN_HUMAN_SESSION, AuthenticatedActor, Role
 from application.auth.password import verify_password
 from repositories.user_repo import get_user_by_email
 
@@ -33,4 +33,6 @@ def authenticate_user(email: str, password: str) -> AuthenticatedActor | None:
     except ValueError:
         return None
 
-    return AuthenticatedActor(actor=str(user["email"]), role=role)
+    # LC-01B.1-P2-01: bind the session to the account's immutable id.
+    return AuthenticatedActor(actor=str(user["email"]), role=role, origin=ORIGIN_HUMAN_SESSION,
+                              account_id=int(user["id"]))

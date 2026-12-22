@@ -1,5 +1,5 @@
 """Phase 10B: GET /api/v1/drivers/active - mirrors tests/test_api_loads_search.py's
-pattern (dev-mode TestClient, monkeypatch the router module's query function,
+pattern (synthetic-session TestClient, monkeypatch the router module's query function,
 explicit role-gating proof)."""
 from __future__ import annotations
 
@@ -7,12 +7,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.main import app
+from tests.auth_support import session_client
 
 
 @pytest.fixture
-def client(monkeypatch) -> TestClient:
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
-    return TestClient(app)
+def client(accounts) -> TestClient:
+    # LC-01B.1: a signed session for a synthetic admin account (no dev bypass).
+    return session_client(accounts)
 
 
 def test_list_active_drivers_returns_roster(client: TestClient, monkeypatch):

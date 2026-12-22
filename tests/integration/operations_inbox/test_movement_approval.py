@@ -9,11 +9,13 @@ import pytest
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError, ConflictError
 from application.work_items.movement_commands import approve_container_movements
 from db_client import DispatchDatabaseClient, get_engine
 from tests.integration.operations_inbox.harness import (
+    ensure_app_user,
     require_scratch_database_url,
     reset_scratch_schema,
     scratch_database,
@@ -23,8 +25,8 @@ pytestmark = pytest.mark.skipif(
     not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"),
     reason="Requires a fresh disposable PostgreSQL database.",
 )
-DISPATCHER = AuthenticatedActor("movements@example.invalid", Role.DISPATCHER)
-ACCOUNTING = AuthenticatedActor("accounting@example.invalid", Role.ACCOUNTING)
+DISPATCHER = human_actor("movements@example.invalid", Role.DISPATCHER)
+ACCOUNTING = human_actor("accounting@example.invalid", Role.ACCOUNTING)
 
 
 @pytest.fixture
@@ -33,6 +35,8 @@ def booking():
     reset_scratch_schema(url)
     with scratch_database(url):
         engine = get_engine(url)
+        ensure_app_user(engine, DISPATCHER.actor, "dispatcher")  # LC-01B.1: current accounts
+        ensure_app_user(engine, ACCOUNTING.actor, "accounting")
         group = f"QA-MOVEMENT-{uuid4().hex}"
         with engine.begin() as conn:
             intake = conn.execute(text("""

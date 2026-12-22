@@ -6,6 +6,7 @@ from db_client import transaction
 from repositories import inbox_repo, work_item_repo
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorize_current
 from application.auth.permissions import Permission, require_permission
 from application.exceptions import NotFoundError
 
@@ -41,6 +42,7 @@ def close_work_item(work_item_id: int, *, actor: AuthenticatedActor, reason: str
     require_permission(actor, Permission.WORK_ITEM_MANAGE)
 
     with transaction() as conn:
+        authorize_current(conn, actor, Permission.WORK_ITEM_MANAGE)  # LC-01B.1
         record = _require_work_item(conn, work_item_id)
         work_item_repo.update_review_status(work_item_id, "Closed", conn=conn)
 
@@ -87,6 +89,7 @@ def link_work_item_to_load(work_item_id: int, load_id: int, *, actor: Authentica
     with transaction() as conn:
         from sqlalchemy import text
 
+        authorize_current(conn, actor, Permission.WORK_ITEM_MANAGE)  # LC-01B.1
         record = _require_work_item(conn, work_item_id)
 
         load_row = conn.execute(

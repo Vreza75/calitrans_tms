@@ -4,7 +4,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import services.operations_inbox_service as operations_inbox_service
-from api.main import DispatchDatabaseClient, app
+from api.main import DispatchDatabaseClient
+from tests.auth_support import session_client
 
 _FAKE_PASSWORD = "Sup3rS3cret!"
 _FAKE_DSN_ERROR = RuntimeError(
@@ -14,9 +15,9 @@ _FAKE_DSN_ERROR = RuntimeError(
 
 
 @pytest.fixture
-def client(monkeypatch) -> TestClient:
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
-    return TestClient(app)
+def client(accounts) -> TestClient:
+    # LC-01B.1: a signed session for a synthetic admin account (no dev bypass).
+    return session_client(accounts)
 
 
 def test_create_load_command_failure_does_not_leak_password_in_response(client, monkeypatch):

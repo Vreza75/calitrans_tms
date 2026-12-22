@@ -148,15 +148,17 @@ def test_process_one_enabled_still_delivers():
 # Dispatch command: UI-facing sms_status reflects the switch
 # --------------------------------------------------------------------------
 
-def test_mark_ready_to_dispatch_reports_disabled_when_sms_off():
+def test_mark_ready_to_dispatch_reports_disabled_when_sms_off(monkeypatch):
     """When SMS is off, the command still enqueues the event (audit + atomic)
     but returns sms_status='disabled' so the UI tells the dispatcher to notify
     the driver manually - and never calls Twilio."""
     from application.loads import commands
-    from application.auth.models import AuthenticatedActor, Role
+    from application.auth.models import Role
+
+    from tests.auth_support import AccountDirectory
 
     conn = mock.MagicMock()
-    actor = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+    actor = AccountDirectory(monkeypatch).human("dispatcher@calitranscorp.com", Role.DISPATCHER)
     with mock.patch("db_client.transaction") as transaction, mock.patch(
         "db_client.DispatchDatabaseClient"
     ), mock.patch(

@@ -10,19 +10,19 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from api.main import app
 from api.schemas.identifiers import BIGINT_MAX, BIGINT_MIN, parse_identifier
 from api.schemas.work_items import WorkItemSummaryOut
 from application.loads.models import UpdateLoadResult
+from tests.auth_support import session_client
 
 TARGET = 9007199254740995      # Number("9007199254740995") === 9007199254740996 in JavaScript
 NEIGHBOUR = 9007199254740996
 
 
 @pytest.fixture
-def client(monkeypatch) -> TestClient:
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
-    return TestClient(app)
+def client(accounts) -> TestClient:
+    # LC-01B.1: a signed session for a synthetic admin account (no dev bypass).
+    return session_client(accounts)
 
 
 @pytest.mark.parametrize("value, expected", [

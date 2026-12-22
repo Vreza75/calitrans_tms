@@ -19,7 +19,8 @@ import pytest
 import requests
 
 import config
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from services import object_storage
 from services.object_storage import InvalidReference, LocalObjectStore, StorageError, SupabaseObjectStore
 
@@ -27,7 +28,16 @@ MIGRATION_TEST_DATABASE_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL")
 BUCKET = "tms-documents"
 SECRET = "sb_secret_TESTONLY_not_a_real_key"
 PDF = b"%PDF-1.4 SYNTHETIC-CALITRANS-QA:: attach-durability-01\n%%EOF\n"
-DISPATCHER = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+DISPATCHER = human_actor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+
+
+@pytest.fixture(autouse=True)
+def _current_accounts(accounts):
+    """LC-01B.1: each test actor is a human session whose current account
+    is active and holds the same role."""
+    accounts.register(DISPATCHER)
+    return accounts
+
 SYNTHETIC_LOAD_ID = 990101
 OTHER_LOAD_ID = 990102
 
@@ -394,7 +404,9 @@ def test_upload_is_refused_before_any_write_when_supabase_is_misconfigured(setti
     from application.exceptions import CommandFailedError
 
     settings.update(DOCUMENT_STORAGE_BACKEND="supabase", DOCUMENT_STORAGE_BUCKET=BUCKET)  # no URL or key
-    with mock.patch("repositories.document_repo.insert_pending_document") as insert:
+    # LC-01B.1-P2-02: the account pre-check runs before storage is touched.
+    with mock.patch("db_client.transaction"), \
+            mock.patch("repositories.document_repo.insert_pending_document") as insert:
         with pytest.raises(CommandFailedError):
             attach_load_document(actor=DISPATCHER, load_id=1, uploaded_file=_Upload("pod.pdf", PDF))
     insert.assert_not_called()
@@ -419,16 +431,13 @@ def test_content_requires_load_view_permission():
     get_document.assert_not_called()
 
 
-def test_content_endpoint_sets_safe_headers_and_hides_the_reference(monkeypatch):
-    from fastapi.testclient import TestClient
-
-    from api.main import app
+def test_content_endpoint_sets_safe_headers_and_hides_the_reference(monkeypatch, accounts):
     from application.documents.queries import DocumentContent
+    from tests.auth_support import session_client
 
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
     content = DocumentContent(document_id=2, filename='pod"; x=1.pdf', content_type="application/pdf", data=PDF)
     with mock.patch("api.routers.loads.get_load_document_content", return_value=content):
-        response = TestClient(app).get("/api/v1/loads/1/documents/2/content")
+        response = session_client(accounts).get("/api/v1/loads/1/documents/2/content")
     assert response.status_code == 200 and response.content == PDF
     assert response.headers["content-type"] == "application/pdf"
     assert response.headers["x-content-type-options"] == "nosniff"
@@ -437,19 +446,19 @@ def test_content_endpoint_sets_safe_headers_and_hides_the_reference(monkeypatch)
 
 
 @pytest.mark.parametrize("error_name, status", [("NotFoundError", 404), ("ConflictError", 409), ("AuthorizationError", 403)])
-def test_content_endpoint_maps_refusals(monkeypatch, error_name, status):
-    from fastapi.testclient import TestClient
-
+def test_content_endpoint_maps_refusals(monkeypatch, accounts, error_name, status):
     import application.exceptions as exceptions
-    from api.main import app
+    from tests.auth_support import session_client
 
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
     error = getattr(exceptions, error_name)("refused")
     with mock.patch("api.routers.loads.get_load_document_content", side_effect=error):
-        assert TestClient(app).get("/api/v1/loads/1/documents/2/content").status_code == status
+        assert session_client(accounts).get("/api/v1/loads/1/documents/2/content").status_code == status
 
 
 # --- PostgreSQL end to end -----------------------------------------------------------
+
+from repositories.user_repo import lock_current_account as _REAL_LOCK_CURRENT_ACCOUNT  # noqa: E402
+
 
 @pytest.mark.skipif(not MIGRATION_TEST_DATABASE_URL, reason="set MIGRATION_TEST_DATABASE_URL to a disposable PostgreSQL database")
 class TestDurableDocumentsOnPostgres:
@@ -464,6 +473,15 @@ class TestDurableDocumentsOnPostgres:
         monkeypatch.setattr(db_client, "get_secret", lambda n, d=None: url if n == "DATABASE_URL" else original(n, d))
         db_client._ENGINE_CACHE.pop(url, None)
         self._clean()
+        # LC-01B.1: on PostgreSQL, the real account lock and a real synthetic
+        # account row (replacing the unit tests' stand-in directory).
+        from repositories import user_repo
+
+        monkeypatch.setattr(user_repo, "lock_current_account", _REAL_LOCK_CURRENT_ACCOUNT)
+        from tests.auth_support import provision_synthetic_account
+
+        with db_client.transaction() as conn:
+            assert provision_synthetic_account(conn, DISPATCHER.actor, "dispatcher") == DISPATCHER.account_id
         for load_id in (SYNTHETIC_LOAD_ID, OTHER_LOAD_ID):
             db_client.execute(
                 "insert into loads (id, status, booking_number) values (:id, 'New', 'SYNTHETIC-CALITRANS-QA::DUR-01')",
@@ -605,18 +623,15 @@ class TestDurableDocumentsOnPostgres:
         with pytest.raises(NotFoundError, match="not available on this server"):
             get_load_document_content(actor=DISPATCHER, load_id=SYNTHETIC_LOAD_ID, document_id=document_id)
 
-    def test_adjacent_bigint_documents_preserve_identity_over_http(self, settings, monkeypatch):
+    def test_adjacent_bigint_documents_preserve_identity_over_http(self, settings, monkeypatch, accounts):
         import hashlib
         from pathlib import Path
 
         import db_client
-        from fastapi.testclient import TestClient
-
-        from api.main import app
+        from tests.auth_support import session_client
 
         load_id = 9007199254740993
         document_ids = (9007199254740992, 9007199254740993)
-        monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
         root = Path(settings["_root"])
         root.mkdir(parents=True, exist_ok=True)
         db_client.execute(
@@ -633,7 +648,7 @@ class TestDurableDocumentsOnPostgres:
                     "values (:id, :load, 'load_pdf', :key, :key, 'web', 'available', :checksum)",
                     {"id": document_id, "load": load_id, "key": key, "checksum": hashlib.sha256(content).hexdigest()},
                 )
-            client = TestClient(app)
+            client = session_client(accounts)
             assert client.get(f"/api/v1/loads/{load_id}/detail").json()["id"] == str(load_id)
             endpoint = f"/api/v1/loads/{load_id}/documents"
             listing = client.get(endpoint)

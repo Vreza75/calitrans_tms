@@ -21,10 +21,12 @@ import os
 import pytest
 from sqlalchemy import text
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
 from application.work_items.movement_commands import approve_container_movements
 
+from tests.auth_support import human_actor
 from tests.integration.operations_inbox.harness import (
+    ensure_app_user,
     require_scratch_database_url,
     run_case,
     scratch_database,
@@ -69,8 +71,12 @@ def _approve(intake_id, fields):
                 :empty_pickup_location, :commodity
             )
         """), {**fields, "intake_id": intake_id})
+    # LC-01B.1: a human session with a current account in the scratch database.
+    from db_client import get_engine
+
+    ensure_app_user(get_engine(require_scratch_database_url()), "case006@example.invalid", "dispatcher")
     return approve_container_movements(
-        actor=AuthenticatedActor("case006@example.invalid", Role.DISPATCHER),
+        actor=human_actor("case006@example.invalid", Role.DISPATCHER),
         intake_id=intake_id, conversation_key=fields["booking_number"], expected_quantity=4,
     )
 
@@ -129,7 +135,7 @@ def test_case_006_child_load_creation_is_idempotent_and_creates_exactly_four():
         assert loads_df["container_number"].isna().all()
 
         second = approve_container_movements(
-            actor=AuthenticatedActor("case006@example.invalid", Role.DISPATCHER),
+            actor=human_actor("case006@example.invalid", Role.DISPATCHER),
             intake_id=intake_id, conversation_key=DRAFT["booking_number"], expected_quantity=4,
         )
         assert second.created_load_ids == ()

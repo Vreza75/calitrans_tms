@@ -10,7 +10,8 @@ from unittest import mock
 
 import pytest
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError, ValidationError
 
 
@@ -23,10 +24,19 @@ def _isolated_document_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(storage_service, "DOCUMENT_STORAGE_DIR", str(tmp_path / "isolated-storage"))
 
 
-DISPATCHER = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
-MANAGER = AuthenticatedActor(actor="manager@calitranscorp.com", role=Role.MANAGER)
-ADMIN = AuthenticatedActor(actor="admin@calitranscorp.com", role=Role.ADMIN)
-ACCOUNTING = AuthenticatedActor(actor="accountant@calitranscorp.com", role=Role.ACCOUNTING)
+DISPATCHER = human_actor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+MANAGER = human_actor(actor="manager@calitranscorp.com", role=Role.MANAGER)
+ADMIN = human_actor(actor="admin@calitranscorp.com", role=Role.ADMIN)
+ACCOUNTING = human_actor(actor="accountant@calitranscorp.com", role=Role.ACCOUNTING)
+
+
+@pytest.fixture(autouse=True)
+def _current_accounts(accounts):
+    """LC-01B.1: each test actor is a human session whose current account
+    is active and holds the same role."""
+    accounts.register(DISPATCHER, MANAGER, ADMIN, ACCOUNTING)
+    return accounts
+
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +194,15 @@ def test_accounting_cannot_log_dispatch_communication_zero_mutation():
     insert_msg.assert_not_called()
 
 
-def test_dispatcher_can_log_dispatch_communication_with_real_actor_recorded():
+@pytest.fixture
+def fake_transaction():
+    conn = mock.MagicMock()
+    with mock.patch("db_client.transaction") as transaction:
+        transaction.return_value.__enter__.return_value = conn
+        yield conn
+
+
+def test_dispatcher_can_log_dispatch_communication_with_real_actor_recorded(fake_transaction):
     from application.dispatch.commands import log_dispatch_communication
 
     with mock.patch("services.dispatch_data_service._insert_dispatch_message") as insert_msg:
@@ -198,6 +216,7 @@ def test_dispatcher_can_log_dispatch_communication_with_real_actor_recorded():
         )
     insert_msg.assert_called_once()
     assert insert_msg.call_args.kwargs["sent_by"] == DISPATCHER.actor
+    assert insert_msg.call_args.kwargs["conn"] is fake_transaction  # LC-01B.1: same transaction as the check
 
 
 # ---------------------------------------------------------------------------
@@ -232,7 +251,7 @@ def test_accounting_cannot_apply_port_houston_data_zero_mutation():
     client_cls.return_value.update_row_fields.assert_not_called()
 
 
-def test_dispatcher_can_apply_port_houston_data():
+def test_dispatcher_can_apply_port_houston_data(fake_transaction):
     from application.port_houston.commands import apply_port_houston_data
 
     with mock.patch("db_client.DispatchDatabaseClient") as client_cls, mock.patch(
@@ -240,6 +259,7 @@ def test_dispatcher_can_apply_port_houston_data():
     ) as log_event:
         apply_port_houston_data(actor=DISPATCHER, load_id=1, updates={"Port": "Houston"}, action_type="test")
     client_cls.return_value.update_row_fields.assert_called_once()
+    assert client_cls.return_value.update_row_fields.call_args.kwargs["conn"] is fake_transaction
     log_event.assert_called_once()
 
 

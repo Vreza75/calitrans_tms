@@ -10,12 +10,13 @@ from fastapi.testclient import TestClient
 
 from api.main import app
 from application.exceptions import NotFoundError
+from tests.auth_support import session_client
 
 
 @pytest.fixture
-def client(monkeypatch) -> TestClient:
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
-    return TestClient(app)
+def client(accounts) -> TestClient:
+    # LC-01B.1: a signed session for a synthetic admin account (no dev bypass).
+    return session_client(accounts)
 
 
 def test_search_loads_returns_pagination_envelope(client: TestClient, monkeypatch):

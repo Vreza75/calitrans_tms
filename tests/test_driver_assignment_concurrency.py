@@ -30,6 +30,8 @@ import os
 import pytest
 from sqlalchemy import text
 
+from tests.auth_support import provision_synthetic_account
+
 MIGRATION_TEST_DATABASE_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL")
 
 pytestmark = pytest.mark.skipif(
@@ -68,6 +70,8 @@ def scratch_db(monkeypatch):
 
     with db_client.get_engine(url).begin() as conn:
         conn.execute(text("truncate table status_events, loads restart identity cascade"))
+        # LC-01B.1: the dispatcher's current account (human commands re-read it).
+        provision_synthetic_account(conn, "dispatcher@calitranscorp.com", "dispatcher")
         conn.execute(
             text(
                 """
@@ -93,11 +97,12 @@ def _load_row(url: str) -> dict:
 
 
 def test_stale_second_save_is_rejected_not_silently_overwritten(scratch_db):
-    from application.auth.models import AuthenticatedActor, Role
+    from application.auth.models import Role
+    from tests.auth_support import human_actor
     from application.dispatch.commands import update_dispatch_assignment
     from application.exceptions import ConflictError
 
-    principal = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+    principal = human_actor("dispatcher@calitranscorp.com", Role.DISPATCHER)
 
     # Both windows load the row before either saves - same starting
     # updated_at, exactly like two dispatchers with the same load open.
@@ -134,10 +139,11 @@ def test_reloaded_second_save_succeeds_and_becomes_final(scratch_db):
     """A later write is only blocked while it targets a stale
     updated_at - once Window B reloads (picks up A's fresh updated_at)
     and saves again, B legitimately becomes the final assignment."""
-    from application.auth.models import AuthenticatedActor, Role
+    from application.auth.models import Role
+    from tests.auth_support import human_actor
     from application.dispatch.commands import update_dispatch_assignment
 
-    principal = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+    principal = human_actor("dispatcher@calitranscorp.com", Role.DISPATCHER)
 
     stale_snapshot = _load_row(scratch_db)
     update_dispatch_assignment(
@@ -163,10 +169,11 @@ def test_driver_only_update_writes_an_audit_row_identifying_actor_and_change(scr
     """Previously driver/truck-only updates (no status change) left no
     status_events row at all - no actor, no old/new driver anywhere."""
     import db_client
-    from application.auth.models import AuthenticatedActor, Role
+    from application.auth.models import Role
+    from tests.auth_support import human_actor
     from application.dispatch.commands import update_dispatch_assignment
 
-    principal = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
+    principal = human_actor("dispatcher@calitranscorp.com", Role.DISPATCHER)
     stale_snapshot = _load_row(scratch_db)
 
     update_dispatch_assignment(

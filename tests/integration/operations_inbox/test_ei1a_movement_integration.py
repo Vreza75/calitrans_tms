@@ -17,13 +17,15 @@ from sqlalchemy import event, text
 from services.load_matching_service import record_customer_provenance
 
 from api.main import app
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import Role
+from tests.auth_support import human_actor
 from application.auth.password import hash_password
 from application.exceptions import ConflictError
 from application.work_items.movement_commands import approve_container_movements
 from db_client import get_engine
 from repositories.user_repo import create_user
 from tests.integration.operations_inbox.harness import (
+    ensure_app_user,
     require_scratch_database_url,
     reset_scratch_schema,
     scratch_database,
@@ -35,7 +37,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 CUSTOMER = "Synthetic EI Shipper"
-DISPATCHER = AuthenticatedActor("ei1a-movements@example.invalid", Role.DISPATCHER)
+DISPATCHER = human_actor("ei1a-movements@example.invalid", Role.DISPATCHER)
 RESOLVER_SQL = "from loads where upper(btrim(booking_number))"
 _TABLES = (
     "loads", "status_events", "order_intake", "order_intake_drafts",
@@ -105,7 +107,9 @@ def engine():
     url = require_scratch_database_url()
     reset_scratch_schema(url)
     with scratch_database(url):
-        yield get_engine(url)
+        engine = get_engine(url)
+        ensure_app_user(engine, DISPATCHER.actor, "dispatcher")  # LC-01B.1: current account
+        yield engine
 
 
 @pytest.fixture

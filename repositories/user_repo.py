@@ -74,11 +74,12 @@ def update_password_hash(user_id: int, password_hash: str) -> None:
     )
 
 
-def lock_current_account(conn, email: str) -> dict[str, Any] | None:
-    """The caller's current account row, share-locked inside the caller's
-    transaction so a concurrent disable/role change waits for it to commit.
-    Used by commands that must not trust a session's historical role."""
+def lock_current_account(conn, account_id: int) -> dict[str, Any] | None:
+    """The session's account row, found by its immutable id and share-locked
+    inside the caller's transaction so a concurrent disable/role change
+    waits for it to commit. Never looked up by email (LC-01B.1-P2-01): a
+    reused email belongs to a different account."""
     row = conn.execute(sa_text(
-        "select id, email, role, is_active from app_users where lower(email) = lower(:email) for share"
-    ), {"email": email}).mappings().first()
+        "select id, email, role, is_active from app_users where id = :id for share"
+    ), {"id": int(account_id)}).mappings().first()
     return dict(row) if row else None

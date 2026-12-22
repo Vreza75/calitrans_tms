@@ -293,14 +293,14 @@ def test_admin_customer_save_waits_for_the_inbox_command(env, monkeypatch):
     waits for an in-flight Inbox decision instead of failing, then saves."""
     from application.admin.commands import upsert_customer
     from application.work_items import email_matching
-    from tests.test_phase5b_command_authorization import ADMIN
-
     intake, _, load_b = _legacy_confirmed(env)
+    env.user("admin")  # LC-01B.1: a signed admin session with a current account
+    admin = env.actors["admin"]
     saved = {}
     with Paused(monkeypatch, email_matching, "require_load_ownership",
                 lambda: _update(env, intake, load_b)) as paused:
         writer = threading.Thread(target=lambda: saved.setdefault(
-            "r", upsert_customer(actor=ADMIN, company_name="Harbor​​​Logistics") or "saved"))
+            "r", upsert_customer(actor=admin, company_name="Harbor​​​Logistics") or "saved"))
         writer.start()
         time.sleep(0.5)
         assert writer.is_alive(), "the customer save did not wait for the Inbox decision"

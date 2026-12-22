@@ -1,5 +1,5 @@
 """Phase 10C: Load Workspace API tests - mirrors tests/test_api_drivers.py's
-and tests/test_api_load_stages.py's pattern (dev-mode TestClient, monkeypatch
+and tests/test_api_load_stages.py's pattern (synthetic-session TestClient, monkeypatch
 the router module's imported command, explicit role/permission-gating proof).
 Every endpoint here is a thin wrapper over an already-tested application
 command - these tests prove the wrapper's routing/schema/status-code
@@ -18,12 +18,13 @@ from fastapi.testclient import TestClient
 from api.main import app
 from application.exceptions import AuthorizationError, ConflictError, ValidationError
 from application.loads.models import LoadCommandResult
+from tests.auth_support import session_client
 
 
 @pytest.fixture
-def client(monkeypatch) -> TestClient:
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
-    return TestClient(app)
+def client(accounts) -> TestClient:
+    # LC-01B.1: a signed session for a synthetic admin account (no dev bypass).
+    return session_client(accounts)
 
 
 def _accounting_client(monkeypatch) -> TestClient:

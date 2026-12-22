@@ -21,12 +21,11 @@ JS entirely (see docs/architecture/WEB_CLIENT.md)."""
 from __future__ import annotations
 
 import json
-import os
 
 import streamlit as st
 import streamlit.components.v1 as components
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import AuthenticatedActor
 from application.auth.queries import authenticate_user
 from application.auth.session_tokens import issue_session_token, verify_session_token
 
@@ -34,9 +33,6 @@ _SESSION_KEY = "calitrans_authenticated_actor"
 _COOKIE_NAME = "calitrans_session"
 _COOKIE_SET_FLAG = "calitrans_session_cookie_set"
 _COOKIE_MAX_AGE_SECONDS = 12 * 60 * 60  # matches session_tokens' default TTL
-
-DEV_MODE_ACTOR = AuthenticatedActor(actor="dev-mode", role=Role.ADMIN)
-
 
 def _set_session_cookie(token: str) -> None:
     cookie_value = f"{_COOKIE_NAME}={token}; path=/; max-age={_COOKIE_MAX_AGE_SECONDS}; SameSite=Lax"
@@ -55,16 +51,25 @@ def _restore_from_cookie() -> AuthenticatedActor | None:
     return verify_session_token(token)
 
 
-def _dev_mode_enabled() -> bool:
-    """Same contract as api/auth.py's API_AUTH_DEV_MODE: must be exactly
-    'true' (case-insensitive). Unset, empty, or any other value always
-    requires a real login - there is no implicit bypass."""
-    return os.environ.get("STREAMLIT_AUTH_DEV_MODE", "").strip().lower() == "true"
+def _bound_to_account(principal: AuthenticatedActor) -> bool:
+    """LC-01B.1-P2-01: a Streamlit session, like an API session, names the
+    exact app_users.id that signed in. A principal without one (held in
+    memory from before this change) is not upgraded by email: it is
+    dropped and the user signs in again."""
+    account_id = principal.account_id
+    return principal.is_human_session and isinstance(account_id, int) and not isinstance(account_id, bool) \
+        and account_id > 0
 
 
 def get_current_principal() -> AuthenticatedActor | None:
     principal = st.session_state.get(_SESSION_KEY)
-    return principal if isinstance(principal, AuthenticatedActor) else None
+    if not isinstance(principal, AuthenticatedActor):
+        return None
+    if not _bound_to_account(principal):
+        st.session_state.pop(_SESSION_KEY, None)
+        st.session_state.pop(_COOKIE_SET_FLAG, None)
+        return None
+    return principal
 
 
 def _render_login_form() -> None:
@@ -85,10 +90,7 @@ def _render_login_form() -> None:
 
 
 def render_logout_control() -> None:
-    """Call from the sidebar once a principal is known. No-op (and no
-    sign-out control shown) under dev mode - there is no session to end."""
-    if _dev_mode_enabled():
-        return
+    """Call from the sidebar once a principal is known."""
     principal = get_current_principal()
     if principal is None:
         return
@@ -107,16 +109,14 @@ def require_login() -> AuthenticatedActor:
     success. On failure, renders a login form and calls st.stop() - no
     page content, no sidebar navigation, nothing else on the page executes
     for this run."""
-    if _dev_mode_enabled():
-        st.session_state.setdefault(_SESSION_KEY, DEV_MODE_ACTOR)
-        return DEV_MODE_ACTOR
-
+    # LC-01B.1: no development-mode bypass - STREAMLIT_AUTH_DEV_MODE is
+    # ignored; sign in with a synthetic account locally.
     principal = get_current_principal()
     if principal is None:
         # A real browser refresh does not reliably preserve
         # st.session_state - try to restore identity from the signed
         # session cookie before falling back to the login form.
-        restored = _restore_from_cookie()
+        restored = _restore_from_cookie()  # None for a legacy cookie without an account id
         if restored is not None:
             st.session_state[_SESSION_KEY] = restored
             principal = restored

@@ -26,7 +26,7 @@ from unittest import mock
 import pytest
 from fastapi.testclient import TestClient
 
-from application.auth.models import AuthenticatedActor, Role
+from application.auth.models import ORIGIN_HUMAN_SESSION, AuthenticatedActor, Role
 from application.exceptions import AuthorizationError, ConflictError, ValidationError
 from application.loads import commands
 from services import dispatch_transition_service as svc
@@ -236,7 +236,7 @@ def test_assignment_without_expected_values_skips_the_conflict_check(monkeypatch
 
 
 def _actor(role: Role = Role.DISPATCHER) -> AuthenticatedActor:
-    return AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=role)
+    return AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=role, origin=ORIGIN_HUMAN_SESSION)
 
 
 def test_transition_load_rejects_blank_truck_with_a_driver(monkeypatch):
@@ -312,16 +312,16 @@ def test_transition_load_maps_concurrency_conflict_to_conflict_error(monkeypatch
 
 
 # ---------------------------------------------------------------------------
-# API layer (TestClient, dev-mode) - end-to-end through api/routers/loads.py
+# API layer (TestClient, synthetic session) - end-to-end through api/routers/loads.py
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture
-def client(monkeypatch) -> TestClient:
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
-    from api.main import app
+def client(accounts) -> TestClient:
+    # LC-01B.1: a signed session for a synthetic admin account (no dev bypass).
+    from tests.auth_support import session_client
 
-    return TestClient(app)
+    return session_client(accounts)
 
 
 def test_assign_driver_endpoint_rejects_blank_truck(client: TestClient, monkeypatch):

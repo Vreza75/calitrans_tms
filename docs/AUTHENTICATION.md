@@ -66,13 +66,14 @@ python scripts/create_admin_user.py --email you@calitranscorp.com --display-name
 Prompts for the password via `getpass` (never pass it as a CLI argument -
 it would land in shell history). Refuses to create a duplicate email.
 
-### Dev-mode bypass
+### No development-mode bypass (LC-01B.1)
 
-`STREAMLIT_AUTH_DEV_MODE=true` (exact match, case-insensitive) skips login
-entirely and grants `AuthenticatedActor(actor="dev-mode", role=Role.ADMIN)`.
-Unset, empty, or any other value always requires a real login - same
-contract as the API's `API_AUTH_DEV_MODE`. Never set this in a production
-deployment's environment/secrets.
+There is no development-mode bypass in Streamlit or the API.
+`STREAMLIT_AUTH_DEV_MODE` and `API_AUTH_DEV_MODE` are ignored: every value
+still requires a real login. Local development and tests sign in with a
+synthetic account created by `scripts/create_admin_user.py` (or, in tests,
+`tests/auth_support.py` and real `app_users` rows on the disposable
+database).
 
 ### Known limitations (not addressed in this pass)
 
@@ -272,10 +273,53 @@ integration) needs to invoke these commands, extending `AuthenticatedActor`
 and `Role`/`Permission` to cover it is straightforward because the
 enforcement point is already the command, not the UI.
 
+## Current-account authorization and identity origin (LC-01B.1)
+
+A session's role is historical: a signed API token lives 12 hours and a
+Streamlit session lives until sign-out. Every human operational command
+(27 of them; matrix in
+[architecture/LC_01A_COMMAND_BOUNDARY.md](architecture/LC_01A_COMMAND_BOUNDARY.md))
+therefore calls `application.auth.current.authorize_current` as the first
+statement inside its own transaction, before any operational read or
+write. It:
+
+1. checks the session role (unchanged `require_permission` behaviour);
+2. requires a **human session** origin: `AuthenticatedActor.origin ==
+   "human_session"`, which only the Streamlit login, the Streamlit
+   session cookie and signed API session tokens (`POST /api/v1/auth/login`)
+   produce;
+3. requires the session's immutable account id (`AuthenticatedActor.
+   account_id`, carried in a signed token as `uid`, a decimal string) and
+   share-locks **that** account row (`user_repo.lock_current_account(conn,
+   account_id)`); it refuses a missing (deleted) or disabled account, and
+   one whose email no longer matches the session. The account is never
+   found by email, so reusing a deleted account's email, at any role,
+   does not revive its sessions (LC-01B.1-P2-01). Tokens and Streamlit
+   principals without an account id are invalid and are not upgraded;
+4. requires the account's **current** role to hold the permission.
+
+Static `API_AUTH_TOKENS` identities resolve with origin `"static_token"`.
+They can still use role-gated read routes, but every human command
+refuses them, including a token whose configured actor name matches an
+active account. Service work (`system:inbox-scheduler`,
+`system:inbox-worker`, the outbox and job processors) runs through its own
+entry points that take no human actor and never reach these commands;
+there is no service bypass.
+
+The share lock means a concurrent disable or role change waits for an
+in-flight command to commit, and a command that starts while a change is
+uncommitted waits for it and then sees it (measured on disposable
+PostgreSQL 16; see
+`tests/integration/operations_inbox/test_lc01b1_current_account_authorization.py`).
+
+Read routes still trust the session role until the token expires; only
+`get_customer_confirmation_state` re-reads the account. See the
+architecture document for the remaining ungoverned direct-write paths.
+
 ## API authentication
 
-Unchanged behavior, see `api/auth.py`'s own module docstring for the
-`API_AUTH_TOKENS` / `API_AUTH_DEV_MODE` contract. `Role` and
+See `api/auth.py`'s own module docstring for the `API_AUTH_TOKENS`
+contract (there is no `API_AUTH_DEV_MODE` bypass any more). `Role` and
 `AuthenticatedActor` are now imported from `application/auth/models.py`
 (previously defined locally in `api/auth.py`) - one canonical definition,
 zero behavior change; `tests/test_api_auth.py` passes unmodified.
@@ -286,7 +330,10 @@ zero behavior change; `tests/test_api_auth.py` passes unmodified.
    (adds `app_users`, among any other unapplied migrations).
 2. Run `python scripts/create_admin_user.py ...` once to create the first
    login.
-3. Do not set `STREAMLIT_AUTH_DEV_MODE` or `API_AUTH_DEV_MODE` in
-   production environment/secrets.
-4. Add `bcrypt` to whatever environment installs `requirements.txt`
+3. `STREAMLIT_AUTH_DEV_MODE` and `API_AUTH_DEV_MODE` are ignored since
+   LC-01B.1; remove them from environment/secrets if present.
+4. Before deploying LC-01B.1: confirm whether any production caller uses a
+   static `API_AUTH_TOKENS` token for a human operational command. Those
+   calls are refused from LC-01B.1 on (unresolved pre-merge gate B1).
+5. Add `bcrypt` to whatever environment installs `requirements.txt`
    (already added there; nothing extra needed if deploying from this repo).

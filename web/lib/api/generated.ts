@@ -49,8 +49,8 @@ export interface paths {
          * Me
          * @description The frontend's auth/permission bootstrap (Step 9/10 of the Phase 10
          *     spec). display_name falls back to the actor identity string for
-         *     principals with no app_users row (dev-mode, a static API_AUTH_TOKENS
-         *     entry) - never a hard failure just to render a name.
+         *     principals with no app_users row (a static API_AUTH_TOKENS entry) -
+         *     never a hard failure just to render a name.
          */
         get: operations["me_api_v1_me_get"];
         put?: never;

@@ -3,8 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorize_current, authorizer
 from application.auth.permissions import Permission, require_permission
-from application.exceptions import CommandFailedError, ConflictError, NotFoundError, ValidationError
+from application.exceptions import AuthorizationError, CommandFailedError, ConflictError, NotFoundError, ValidationError
 from application.loads.models import (
     CreateLoadResult,
     LoadCommandResult,
@@ -138,6 +139,7 @@ def transition_load(
         actor_display_name=actor.actor,
         expected_driver=expected_driver,
         expected_truck=expected_truck,
+        authorize=authorizer(actor, Permission.DISPATCH_TRANSITION),
     )
 
     if not result.get("ok"):
@@ -185,8 +187,10 @@ def create_load_from_work_item(
         raise ValidationError("Booking Number or Reference Number is required to create a load.")
 
     try:
-        result = create_load_from_inbox_item(int(work_item_id), approved_fields, **kwargs)
-    except (ConflictError, NotFoundError):
+        result = create_load_from_inbox_item(
+            int(work_item_id), approved_fields, authorize=authorizer(actor, Permission.WORK_ITEM_MANAGE), **kwargs
+        )
+    except (AuthorizationError, ConflictError, NotFoundError):  # LC-01B.1: refusals keep their 403
         raise
     except Exception as exc:  # noqa: BLE001 - surfaced as a structured application error
         raise CommandFailedError(sanitize_exception_message(exc)) from exc
@@ -220,8 +224,11 @@ def update_load_from_work_item(
     from services.operations_inbox_service import update_load_from_inbox_item
 
     try:
-        result = update_load_from_inbox_item(int(work_item_id), int(load_id), approved_fields, **kwargs)
-    except (ConflictError, NotFoundError):
+        result = update_load_from_inbox_item(
+            int(work_item_id), int(load_id), approved_fields, authorize=authorizer(actor, Permission.WORK_ITEM_MANAGE),
+            **kwargs,
+        )
+    except (AuthorizationError, ConflictError, NotFoundError):  # LC-01B.1: refusals keep their 403
         raise
     except Exception as exc:  # noqa: BLE001
         raise CommandFailedError(sanitize_exception_message(exc)) from exc
@@ -254,7 +261,8 @@ def update_load_from_work_item(
 
 
 def _update_load_fields_with_event(
-    *, load_id: int, updates: dict[str, Any], actor: AuthenticatedActor, expected_updated_at: Any = None
+    *, load_id: int, updates: dict[str, Any], actor: AuthenticatedActor, permission: Permission,
+    expected_updated_at: Any = None,
 ) -> None:
     """Phase 9 STEP 8: shared helper for the direct-field-update commands
     below - wraps DispatchDatabaseClient.update_row_fields in an explicit
@@ -275,6 +283,8 @@ def _update_load_fields_with_event(
     from realtime.events import publish_event, time_bucketed_key
 
     with transaction() as conn:
+        # LC-01B.1: current account and role, re-read in the write's transaction.
+        authorize_current(conn, actor, permission)
         DispatchDatabaseClient().update_row_fields(
             load_id, updates, conn=conn, created_by=actor.actor, expected_updated_at=expected_updated_at
         )
@@ -297,7 +307,7 @@ def mark_load_missing_info(*, actor: AuthenticatedActor, load_id: int, note: str
     if note:
         updates["Dispatcher Notes"] = note
 
-    _update_load_fields_with_event(load_id=load_id, updates=updates, actor=actor)
+    _update_load_fields_with_event(permission=Permission.LOAD_EDIT, load_id=load_id, updates=updates, actor=actor)
     return LoadCommandResult(ok=True, load_id=load_id, status="Hold/Need Info")
 
 
@@ -308,6 +318,7 @@ def save_load_note(
     require_permission(actor, Permission.LOAD_EDIT)
 
     _update_load_fields_with_event(
+        permission=Permission.LOAD_EDIT,
         load_id=load_id, updates={"Dispatcher Notes": note}, actor=actor, expected_updated_at=expected_updated_at
     )
     return LoadCommandResult(ok=True, load_id=load_id)
@@ -321,7 +332,7 @@ def verify_load_booking(*, actor: AuthenticatedActor, load_id: int, note: str = 
     if note:
         updates["Dispatcher Notes"] = note
 
-    _update_load_fields_with_event(load_id=load_id, updates=updates, actor=actor)
+    _update_load_fields_with_event(permission=Permission.LOAD_VERIFY, load_id=load_id, updates=updates, actor=actor)
     return LoadCommandResult(ok=True, load_id=load_id, status="Booking Verified")
 
 
@@ -333,7 +344,7 @@ def cancel_load(*, actor: AuthenticatedActor, load_id: int, note: str = "") -> L
     if note:
         updates["Dispatcher Notes"] = note
 
-    _update_load_fields_with_event(load_id=load_id, updates=updates, actor=actor)
+    _update_load_fields_with_event(permission=Permission.LOAD_CANCEL, load_id=load_id, updates=updates, actor=actor)
     return LoadCommandResult(ok=True, load_id=load_id, status="Cancelled")
 
 
@@ -350,7 +361,7 @@ def update_load_fields(
     if not updates:
         raise ValidationError("No fields supplied to update.")
 
-    _update_load_fields_with_event(load_id=load_id, updates=updates, actor=actor, expected_updated_at=expected_updated_at)
+    _update_load_fields_with_event(permission=Permission.LOAD_EDIT, load_id=load_id, updates=updates, actor=actor, expected_updated_at=expected_updated_at)
     return LoadCommandResult(ok=True, load_id=load_id, status=str(updates.get("status") or updates.get("Status") or ""))
 
 
@@ -414,6 +425,8 @@ def mark_load_ready_to_dispatch(
     idempotency_key = _driver_dispatch_sms_idempotency_key(load_id, normalized_phone, message)
 
     with transaction() as conn:
+        authorize_current(conn, actor, Permission.LOAD_READY_TO_DISPATCH)  # LC-01B.1
+        authorize_current(conn, actor, Permission.DRIVER_MESSAGE_SEND)
         DispatchDatabaseClient().update_row_fields(
             load_id,
             {

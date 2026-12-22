@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from application.auth.models import AuthenticatedActor
+from application.auth.current import authorizer
 from application.auth.permissions import Permission, require_permission
 from application.exceptions import NotFoundError, ValidationError
 from repositories import work_item_repo
@@ -35,7 +36,9 @@ def update_order_draft(conversation_key: str, fields: dict[str, Any], *, actor: 
             f"No editable draft fields supplied. Editable fields: {sorted(work_item_repo.DRAFT_EDITABLE_COLUMNS)}"
         )
 
-    found = work_item_repo.update_order_draft_fields(conversation_key, fields)
+    found = work_item_repo.update_order_draft_fields(
+        conversation_key, fields, authorize=authorizer(actor, Permission.WORK_ITEM_MANAGE)  # LC-01B.1
+    )
     if not found:
         raise NotFoundError(f"No order draft found for conversation_key={conversation_key!r}.")
 

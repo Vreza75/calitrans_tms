@@ -187,7 +187,7 @@ proving API-reads-plus-realtime-invalidation before adding write paths.
 
 **Two-browser acceptance path:** open a load's detail page in one
 browser, change that same load elsewhere (Streamlit, or a direct API
-call under `API_AUTH_DEV_MODE`), and once
+call with a signed-in session token), and once
 `scripts/process_realtime_events.py process` broadcasts the resulting
 domain event, the open detail page invalidates and refetches
 automatically - no manual refresh. This requires a live Supabase

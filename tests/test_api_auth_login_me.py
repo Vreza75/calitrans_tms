@@ -137,19 +137,22 @@ def test_me_rejects_garbage_token(client: TestClient) -> None:
 
 
 def test_me_falls_back_to_actor_identity_when_no_app_users_row(client: TestClient, monkeypatch) -> None:
-    """Dev-mode / static API_AUTH_TOKENS actors have no app_users row -
-    /me must still respond, using the actor identity as display_name."""
+    """Static API_AUTH_TOKENS actors have no app_users row - /me must still
+    respond, using the actor identity as display_name. (LC-01B.1: there is
+    no dev-mode actor any more; a fixture static token stands in.)"""
+    import json
+
     import api.routers.auth as auth_router
 
-    monkeypatch.setenv("API_AUTH_DEV_MODE", "true")
+    monkeypatch.setenv("API_AUTH_TOKENS", json.dumps([{"token": "fixture-static", "actor": "svc-fixture", "role": "admin"}]))
     monkeypatch.setattr(auth_router, "get_user_by_email", lambda email: None)
 
-    r = client.get("/api/v1/me")
+    r = client.get("/api/v1/me", headers={"Authorization": "Bearer fixture-static"})
 
     assert r.status_code == 200
     body = r.json()
-    assert body["email"] == "dev-mode"
-    assert body["display_name"] == "dev-mode"
+    assert body["email"] == "svc-fixture"
+    assert body["display_name"] == "svc-fixture"
     assert body["role"] == "admin"
     assert set(body["permissions"]) == {p.value for p in __import__("application.auth.permissions", fromlist=["Permission"]).Permission}
 
@@ -159,7 +162,7 @@ def test_me_returns_full_permission_set_for_admin_role(client: TestClient, monke
     from application.auth.session_tokens import issue_session_token
 
     monkeypatch.setattr(auth_router, "get_user_by_email", lambda email: None)
-    token = issue_session_token(AuthenticatedActor(actor="admin@calitranscorp.com", role=Role.ADMIN))
+    token = issue_session_token(AuthenticatedActor(actor="admin@calitranscorp.com", role=Role.ADMIN, account_id=1))
 
     r = client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"})
 

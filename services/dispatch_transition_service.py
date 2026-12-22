@@ -84,8 +84,14 @@ def apply_transition(
     actor_display_name: str = "dispatcher",
     expected_driver: str | None = None,
     expected_truck: str | None = None,
+    authorize=None,
 ) -> dict:
     """Validate and apply an operational status transition for one load.
+
+    `authorize` (LC-01B.1): when given, called with this function's
+    connection as the first statement of its transaction - a human command's
+    current-account check (application.auth.current.authorizer) - so the
+    account is re-read and share-locked in the same transaction as the write.
 
     This is the only function allowed to change loads.status going
     forward. Driver/truck assignment (when provided) is written and
@@ -153,6 +159,8 @@ def apply_transition(
         return {"ok": False, "reason": "An override requires a reason.", "status": "", "closeout_stage": ""}
 
     with transaction() as conn:
+        if authorize is not None:
+            authorize(conn)
         row = _load_row_for_update(load_id, conn=conn)
         if row is None:
             return {"ok": False, "reason": f"Load {load_id} not found.", "status": "", "closeout_stage": ""}
