@@ -81,14 +81,36 @@ def _unconditional_calls(node: ast.AST):
 
 
 def _straight_line(body):
-    """Statements that run whenever `body` runs, with `with` and `try` bodies
-    flattened in; conditional and looping constructs are not entered."""
-    for stmt in body:
-        yield stmt
-        if isinstance(stmt, (ast.With, ast.AsyncWith)):
-            yield from _straight_line(stmt.body)
-        elif isinstance(stmt, ast.Try):
-            yield from _straight_line(stmt.body)
+    """Statements that run whenever `body` runs, in order, with `with` and
+    `try` bodies flattened in; conditional and looping constructs are not
+    entered, and nothing after a `return` or `raise` is reached."""
+    def walk(stmts):
+        for stmt in stmts:
+            yield stmt
+            if isinstance(stmt, (ast.Return, ast.Raise)):
+                return True
+            if isinstance(stmt, (ast.With, ast.AsyncWith, ast.Try)):
+                stopped = yield from walk(stmt.body)
+                if stopped:
+                    return True
+        return False
+
+    yield from walk(body)
+
+
+def _transactions_outside_straight_line(stmt) -> bool:
+    """Whether `stmt` may open a transaction in a part the straight-line walk
+    does not enter (an if/else, loop or except branch, a nested block), so it
+    could run - and write - before a later check."""
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        parts = [item.context_expr for item in stmt.items]
+    elif isinstance(stmt, ast.Try):
+        parts = stmt.handlers + stmt.orelse + stmt.finalbody
+    elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return False
+    else:
+        parts = [stmt]
+    return any(_is_transaction(n) for part in parts for n in ast.walk(part))
 
 
 def _is_transaction(stmt: ast.AST) -> bool:
@@ -135,14 +157,21 @@ def _functions(tree: ast.Module) -> dict[str, ast.FunctionDef]:
 
 
 def _authorizes(fn: ast.FunctionDef, functions: dict, seen=frozenset()) -> bool:
+    """True when the shared check always runs before the function's first
+    transaction: walking straight-line code in order, an authorizing point
+    is reached before any unauthorized `with transaction()` - including one
+    nested in a branch, loop or handler of an earlier statement - and before
+    any `return` or `raise`."""
     if fn.name in seen:
         return False
     seen = seen | {fn.name}
     for stmt in _straight_line(fn.body):
-        if _is_transaction(stmt) and _tx_starts_with(stmt, _starts_with_authorize_current):
-            return True
-        if isinstance(stmt, ast.FunctionDef) and _authorizes(stmt, functions, seen):
-            return True  # a nested executor (admin._authorized_executor)
+        if _is_transaction(stmt):
+            return _tx_starts_with(stmt, _starts_with_authorize_current)
+        if isinstance(stmt, ast.FunctionDef):
+            if _authorizes(stmt, functions, seen):
+                return True  # a nested executor (admin._authorized_executor)
+            continue
         for call in _statement_calls(stmt) + [c for w in ([stmt] if isinstance(stmt, ast.With) else [])
                                                for item in w.items for c in _unconditional_calls(item.context_expr)]:
             if any(k.arg == "authorize" and isinstance(k.value, ast.Call) and _name(k.value.func) == "authorizer"
@@ -151,12 +180,18 @@ def _authorizes(fn: ast.FunctionDef, functions: dict, seen=frozenset()) -> bool:
             helper = functions.get(_name(call.func))
             if helper is not None and _name(call.func).startswith("_") and _authorizes(helper, functions, seen):
                 return True
+        if _transactions_outside_straight_line(stmt):
+            return False
     return False
 
 
 def _callback_service_authorizes_first(fn: ast.FunctionDef) -> bool:
-    return any(_is_transaction(stmt) and _tx_starts_with(stmt, _starts_with_authorize_callback)
-               for stmt in _straight_line(fn.body))
+    """The callback runs first in the service's first straight-line
+    transaction."""
+    for stmt in _straight_line(fn.body):
+        if _is_transaction(stmt):
+            return _tx_starts_with(stmt, _starts_with_authorize_callback)
+    return False
 
 
 def human_commands():
@@ -298,6 +333,72 @@ def cmd(*, actor):
         return service(1, authorize=authorizer(actor, P))
     return service(1)
 """),
+    "dead_code_after_return": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        write(conn)
+    return
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+"""),
+    "after_a_raise": (False, """
+def cmd(*, actor):
+    write_outside()
+    raise SystemExit
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+"""),
+    "early_return_branch_writes_first": (False, """
+def cmd(*, actor):
+    if flag:
+        with transaction() as conn:
+            write(conn)
+        return
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+"""),
+    "write_transaction_then_authorized_transaction": (False, """
+def cmd(*, actor):
+    with transaction() as conn:
+        write(conn)
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+"""),
+    "write_transaction_then_authorizing_helper": (False, """
+def _helper(actor):
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+def cmd(*, actor):
+    with transaction() as conn:
+        write(conn)
+    _helper(actor)
+"""),
+    "try_raises_then_write_in_handler": (False, """
+def cmd(*, actor):
+    try:
+        raise ValueError
+        with transaction() as conn:
+            authorize_current(conn, actor, P)
+    except ValueError:
+        with transaction() as conn:
+            write(conn)
+"""),
+    "precheck_then_authorized_write": (True, """
+def cmd(*, actor):
+    with transaction() as conn:
+        authorize_current(conn, actor, P)
+    stage()
+    committing = False
+    try:
+        with transaction() as conn:
+            authorize_current(conn, actor, P)
+            write(conn)
+            committing = True
+    except BaseException:
+        if not committing:
+            discard()
+        raise
+"""),
     "helper_called_conditionally": (False, """
 def _helper(actor):
     with transaction() as conn:
@@ -320,6 +421,7 @@ def test_guard_accepts_only_checks_that_always_run_first(case):
     ("if authorize is not None:\n        authorize(conn)\n    write(conn)", True),
     ("write(conn)\n    if authorize is not None:\n        authorize(conn)", False),
     ("if False:\n        authorize(conn)\n    write(conn)", False),
+    ("return\n    if authorize is not None:\n        authorize(conn)", False),
     ("if authorize is not None:\n        pass\n    else:\n        authorize(conn)", False),
 ])
 def test_callback_guard_accepts_only_the_first_statement_form(case, expected):
