@@ -4,11 +4,13 @@ import { useRef, useState } from "react";
 
 import { useAuth } from "@/lib/auth/AuthContext";
 import { ApiError } from "@/lib/api/client";
+import { conflictKey, useConflictNotice } from "@/lib/state/conflictNotices";
 import { useUpdateLoadFields } from "@/lib/api/useLoadWorkspace";
 import type { LoadDetail } from "@/lib/api/types";
 
 type Props = {
   load: LoadDetail;
+  onOwnWrite?: (version: string | null | undefined) => void;
 };
 
 // P1 fix: "chassis" removed - dispatch-governed (bundled into
@@ -49,8 +51,9 @@ const EDITABLE_FIELDS: Array<[label: string, key: keyof LoadDetail]> = [
 // transition from no edits to the first edit, and is never touched
 // again by a prop refresh while edits are outstanding - only a
 // successful save or an explicit discard-and-reload clears it.
-export function EditForm({ load }: Props) {
+export function EditForm({ load, onOwnWrite }: Props) {
   const { hasPermission } = useAuth();
+  const notice = useConflictNotice(conflictKey("load", load.id));
   const updateFields = useUpdateLoadFields(load.id);
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [conflict, setConflict] = useState(false);
@@ -70,16 +73,23 @@ export function EditForm({ load }: Props) {
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (Object.keys(edits).length === 0 || updateFields.isPending) return;
+    const version = baseVersionRef.current ?? load.updated_at;
+    if (!version) return;
     setConflict(false);
     updateFields.mutate(
-      { updates: edits, expected_updated_at: baseVersionRef.current ?? load.updated_at },
+      { updates: edits, expected_updated_at: version },
       {
-        onSuccess: () => {
+        onSuccess: (result) => {
+          notice.clear();
+          onOwnWrite?.(result.updated_at);
           setEdits({});
           baseVersionRef.current = null;
         },
         onError: (error) => {
-          if (error instanceof ApiError && error.status === 409) setConflict(true);
+          if (error instanceof ApiError && error.status === 409) {
+            setConflict(true);
+            notice.set(error.message);
+          }
         },
       },
     );
@@ -93,6 +103,7 @@ export function EditForm({ load }: Props) {
     setEdits({});
     setConflict(false);
     baseVersionRef.current = null;
+    notice.clear();
   }
 
   const hasChanges = Object.keys(edits).length > 0;

@@ -2,7 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiClient } from "@/lib/api/client";
+import { ApiError, apiClient } from "@/lib/api/client";
 import type { EntityId } from "@/lib/api/identifiers";
 import { type InboxFilters, inboxKeys, loadKeys } from "@/lib/api/queryKeys";
 import type {
@@ -135,6 +135,10 @@ export function useUpdateLoadFromWorkItem(workItemId: EntityId) {
     mutationFn: (payload: UpdateLoadRequest) =>
       apiClient.post<UpdateLoadResult>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/update-load`, payload),
     onSuccess: (result) => invalidate(result.load_id),
+    // LC-01B.2: the target load changed since it was selected - refresh it.
+    onError: (error, payload) => {
+      if (error instanceof ApiError && error.status === 409) invalidate(payload.load_id);
+    },
   });
 }
 
@@ -144,15 +148,22 @@ export function useLinkWorkItemToLoad(workItemId: EntityId) {
     mutationFn: (payload: LinkLoadRequest) =>
       apiClient.post<CommandResult>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/link-load`, payload),
     onSuccess: (_result, payload) => invalidate(payload.load_id),
+    onError: (error, payload) => {
+      if (error instanceof ApiError && error.status === 409) invalidate(payload.load_id);
+    },
   });
 }
 
 export function useCloseWorkItem(workItemId: EntityId) {
   const invalidate = useInvalidateAfterAction(workItemId);
   return useMutation({
-    mutationFn: (payload: CloseWorkItemRequest = { reason: "" }) =>
+    mutationFn: (payload: CloseWorkItemRequest) =>
       apiClient.post<CommandResult>(`/api/v1/work-items/${encodeURIComponent(workItemId)}/close`, payload),
     onSuccess: () => invalidate(),
+    // LC-01B.2: the work item's status changed since it was opened.
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) invalidate();
+    },
   });
 }
 

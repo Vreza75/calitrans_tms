@@ -7,6 +7,8 @@ import { useAuth } from "@/lib/auth/AuthContext";
 import type { LoadListItem } from "@/lib/api/types";
 import { AssignDriverDialog } from "@/components/dispatch/AssignDriverDialog";
 import { TransitionMenu } from "@/components/dispatch/TransitionMenu";
+import { ConflictNotice } from "@/components/ConflictNotice";
+import { conflictKey } from "@/lib/state/conflictNotices";
 
 const DISPATCH_TRANSITION_PERMISSION = "dispatch:transition";
 
@@ -38,6 +40,10 @@ export function DispatchCard({ load }: Props) {
         <div>Truck: {load.truck_assigned || "-"}</div>
         <div>Need date: {load.delivery_need_date ?? "-"}</div>
       </div>
+
+      {/* LC-01B.2: a stale-request explanation outlives the dialog and the
+          card's move to another column after the refresh. */}
+      <ConflictNotice noticeKey={conflictKey("load", load.id)} />
 
       {canMutate && activeDialog === null && (
         <div className="dispatch-card__actions">

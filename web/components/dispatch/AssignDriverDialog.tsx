@@ -2,9 +2,12 @@
 
 import { useState } from "react";
 
+import { isStaleConflict } from "@/components/ConflictNotice";
 import { ApiError } from "@/lib/api/client";
 import { useActiveDrivers, useAssignDriver } from "@/lib/api/useDispatch";
 import type { LoadListItem } from "@/lib/api/types";
+import { conflictKey, useConflictNotice } from "@/lib/state/conflictNotices";
+import { useOpenedSnapshot } from "@/lib/state/useOpenedVersion";
 
 type Props = {
   load: LoadListItem;
@@ -20,6 +23,15 @@ export function AssignDriverDialog({ load, onClose }: Props) {
   const assignDriver = useAssignDriver(load.id);
   const [driverName, setDriverName] = useState(load.driver_name || "");
   const [truck, setTruck] = useState(load.truck_assigned || "");
+  // LC-01B.2: the assignment and version the operator saw when this dialog
+  // opened - not the live prop, which a realtime refresh can change under
+  // an open dialog.
+  const { snapshot, rebaseAfterRefresh, awaitingRefresh } = useOpenedSnapshot({
+    version: load.updated_at,
+    driver: load.driver_name,
+    truck: load.truck_assigned,
+  });
+  const notice = useConflictNotice(conflictKey("load", load.id));
 
   function handleDriverSelect(name: string) {
     setDriverName(name);
@@ -31,7 +43,7 @@ export function AssignDriverDialog({ load, onClose }: Props) {
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (!driverName.trim() || truckIsBlank) return;
+    if (!driverName.trim() || truckIsBlank || !snapshot?.version || awaitingRefresh) return;
     assignDriver.mutate(
       {
         driver: driverName.trim(),
@@ -40,10 +52,23 @@ export function AssignDriverDialog({ load, onClose }: Props) {
         // that landed on this load after this dialog loaded it (see
         // api/schemas/loads.py::AssignDriverIn) - what the dialog
         // believes is currently assigned, not the new value being typed.
-        expected_driver: load.driver_name,
-        expected_truck: load.truck_assigned,
+        // LC-01B.2: pinned at open (see snapshot above).
+        expected_driver: snapshot.driver,
+        expected_truck: snapshot.truck,
+        expected_updated_at: snapshot.version,
       },
-      { onSuccess: onClose },
+      {
+        onSuccess: () => {
+          notice.clear();
+          onClose();
+        },
+        onError: (error) => {
+          if (isStaleConflict(error)) {
+            notice.set(error.message);
+            rebaseAfterRefresh();
+          }
+        },
+      },
     );
   }
 
@@ -77,7 +102,7 @@ export function AssignDriverDialog({ load, onClose }: Props) {
         </p>
       )}
 
-      {assignDriver.isError && (
+      {assignDriver.isError && !isStaleConflict(assignDriver.error) && (
         <p role="alert" className="field-error">
           {assignDriver.error instanceof ApiError ? assignDriver.error.message : "Unable to assign this driver."}
         </p>
@@ -87,7 +112,10 @@ export function AssignDriverDialog({ load, onClose }: Props) {
         <button type="button" onClick={onClose} disabled={assignDriver.isPending}>
           Cancel
         </button>
-        <button type="submit" disabled={!driverName.trim() || truckIsBlank || assignDriver.isPending}>
+        <button
+          type="submit"
+          disabled={!driverName.trim() || truckIsBlank || assignDriver.isPending || !snapshot?.version || awaitingRefresh}
+        >
           {assignDriver.isPending ? "Assigning..." : "Assign"}
         </button>
       </div>

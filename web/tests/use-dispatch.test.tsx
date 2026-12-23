@@ -31,7 +31,7 @@ function ActiveDriversProbe() {
 function AssignDriverProbe({ loadId }: { loadId: number }) {
   const assign = useAssignDriver(loadId);
   return (
-    <button type="button" onClick={() => assign.mutate({ driver: "Joe Driver", truck: "T-100" })}>
+    <button type="button" onClick={() => assign.mutate({ driver: "Joe Driver", truck: "T-100", expected_driver: "", expected_truck: "", expected_updated_at: "2026-12-22T16:00:00.123456Z" })}>
       {assign.isSuccess ? "done" : "assign"}
     </button>
   );
@@ -42,7 +42,7 @@ function TransitionLoadProbe({ loadId }: { loadId: number }) {
   return (
     <button
       type="button"
-      onClick={() => transition.mutate({ new_status: "En Route to Pickup", note: "", override: false, override_reason: "" })}
+      onClick={() => transition.mutate({ new_status: "En Route to Pickup", note: "", override: false, override_reason: "", expected_status: "Dispatched", expected_updated_at: "2026-12-22T16:00:00.123456Z" })}
     >
       {transition.isSuccess ? "done" : "transition"}
     </button>
@@ -74,7 +74,13 @@ describe("useAssignDriver", () => {
     screen.getByRole("button").click();
 
     await waitFor(() => expect(screen.getByRole("button")).toHaveTextContent("done"));
-    expect(postMock).toHaveBeenCalledWith("/api/v1/loads/42/assign-driver", { driver: "Joe Driver", truck: "T-100" });
+    expect(postMock).toHaveBeenCalledWith("/api/v1/loads/42/assign-driver", {
+      driver: "Joe Driver",
+      truck: "T-100",
+      expected_driver: "",
+      expected_truck: "",
+      expected_updated_at: "2026-12-22T16:00:00.123456Z",
+    });
 
     const invalidatedKeys = invalidateSpy.mock.calls.map((call) => call[0]?.queryKey);
     expect(invalidatedKeys).toContainEqual(loadKeys.lists());
@@ -100,6 +106,8 @@ describe("useTransitionLoad", () => {
       note: "",
       override: false,
       override_reason: "",
+      expected_status: "Dispatched",
+      expected_updated_at: "2026-12-22T16:00:00.123456Z",
     });
 
     const invalidatedKeys = invalidateSpy.mock.calls.map((call) => call[0]?.queryKey);
