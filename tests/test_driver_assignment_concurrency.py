@@ -91,7 +91,7 @@ def _load_row(url: str) -> dict:
 
     with db_client.get_engine(url).connect() as conn:
         row = conn.execute(
-            text("select driver_name, updated_at from loads where id = 1")
+            text("select driver_name, truck_assigned, updated_at from loads where id = 1")
         ).mappings().first()
         return dict(row)
 
@@ -114,6 +114,8 @@ def test_stale_second_save_is_rejected_not_silently_overwritten(scratch_db):
         load_id=1,
         updates={"Driver Name": "Driver A"},
         expected_updated_at=stale_snapshot["updated_at"],
+        expected_driver=stale_snapshot["driver_name"] or "",  # LC-01B.2
+        expected_truck=stale_snapshot["truck_assigned"] or "",
     )
 
     after_a = _load_row(scratch_db)
@@ -129,6 +131,8 @@ def test_stale_second_save_is_rejected_not_silently_overwritten(scratch_db):
             load_id=1,
             updates={"Driver Name": "Driver B"},
             expected_updated_at=stale_snapshot["updated_at"],
+            expected_driver=stale_snapshot["driver_name"] or "",  # LC-01B.2
+            expected_truck=stale_snapshot["truck_assigned"] or "",
         )
 
     after_b_rejected = _load_row(scratch_db)
@@ -151,6 +155,8 @@ def test_reloaded_second_save_succeeds_and_becomes_final(scratch_db):
         load_id=1,
         updates={"Driver Name": "Driver A"},
         expected_updated_at=stale_snapshot["updated_at"],
+        expected_driver=stale_snapshot["driver_name"] or "",  # LC-01B.2
+        expected_truck=stale_snapshot["truck_assigned"] or "",
     )
 
     fresh_snapshot = _load_row(scratch_db)
@@ -159,6 +165,8 @@ def test_reloaded_second_save_succeeds_and_becomes_final(scratch_db):
         load_id=1,
         updates={"Driver Name": "Driver B"},
         expected_updated_at=fresh_snapshot["updated_at"],
+        expected_driver=fresh_snapshot["driver_name"] or "",  # LC-01B.2
+        expected_truck=fresh_snapshot["truck_assigned"] or "",
     )
 
     final_row = _load_row(scratch_db)
@@ -181,6 +189,8 @@ def test_driver_only_update_writes_an_audit_row_identifying_actor_and_change(scr
         load_id=1,
         updates={"Driver Name": "Driver A"},
         expected_updated_at=stale_snapshot["updated_at"],
+        expected_driver=stale_snapshot["driver_name"] or "",  # LC-01B.2
+        expected_truck=stale_snapshot["truck_assigned"] or "",
     )
 
     with db_client.get_engine(scratch_db).connect() as conn:

@@ -308,7 +308,7 @@ class TestPostgresLoadQueries:
 
         df = load_query_repo.list_load_timeline_page(1, page=1, page_size=50)
         assert len(df) == 2
-        assert set(df["event_type"]) == {"status_change", "dispatch_message"}
+        assert {row["event_type"] for row in df} == {"status_change", "dispatch_message"}
 
     def test_load_communications_scoped_and_paginated(self):
         engine = db_client.get_engine(MIGRATION_TEST_DATABASE_URL)
@@ -326,4 +326,4 @@ class TestPostgresLoadQueries:
         assert load_query_repo.count_load_communications(2) == 0
         df = load_query_repo.list_load_communications_page(1, page=1, page_size=50)
         assert len(df) == 1
-        assert df.iloc[0]["provider_message_id"] == "SM123"
+        assert df[0]["provider_message_id"] == "SM123"
