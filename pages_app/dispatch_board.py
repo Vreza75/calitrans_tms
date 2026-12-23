@@ -18,7 +18,7 @@ from application.dispatch.commands import (
     update_dispatch_assignment,
 )
 from application.documents.commands import attach_load_document
-from application.exceptions import AuthorizationError, CommandFailedError, ConflictError, NotFoundError
+from application.exceptions import AuthorizationError, CommandFailedError, ConflictError, NotFoundError, ValidationError
 from application.loads.commands import transition_load
 from services.dispatch_data_service import (
     _read_dispatch_messages,
@@ -155,13 +155,20 @@ def _render_operational_status_tab(
         if chassis.strip() != str(selected_load.get("Chassis", "") or "").strip():
             detail_updates["Chassis"] = chassis.strip()
 
+        # LC-01B.2: the version and assignment this page showed. When the
+        # assignment write lands first, the transition is guarded by the
+        # version that write produced - a change by anyone else in between
+        # still makes the transition stale.
+        version = selected_load.get("updated_at")
         try:
             if detail_updates:
-                update_dispatch_assignment(
+                version = update_dispatch_assignment(
                     actor=principal,
                     load_id=load_id,
                     updates=detail_updates,
-                    expected_updated_at=selected_load.get("updated_at"),
+                    expected_driver=str(selected_load.get("Driver Name", "") or ""),
+                    expected_truck=str(selected_load.get("Truck Assigned", "") or ""),
+                    expected_updated_at=version,
                 )
 
             if new_status != current_status:
@@ -172,13 +179,15 @@ def _render_operational_status_tab(
                     note=note.strip(),
                     override=override,
                     override_reason=override_reason.strip(),
+                    expected_status=current_status,
+                    expected_updated_at=version,
                 )
             else:
                 result = None
         except AuthorizationError as exc:
             st.error(str(exc))
             return
-        except (NotFoundError, ConflictError) as exc:
+        except (NotFoundError, ConflictError, ValidationError) as exc:
             st.error(str(exc))
             return
 
@@ -255,7 +264,7 @@ def _render_legacy_status_tab(selected_load, load_id: int, current_status: str, 
             except AuthorizationError as exc:
                 st.error(str(exc))
                 return
-            except ConflictError as exc:
+            except (ConflictError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
                 return
 
@@ -378,8 +387,9 @@ def render_dispatch_workspace(
                     eta_value=eta_value,
                     live_load_status=live_load_status,
                     live_unload_status=live_unload_status,
+                    expected_updated_at=selected_load.get("updated_at"),
                 )
-            except AuthorizationError as exc:
+            except (AuthorizationError, ConflictError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
             else:
                 st.success("Dispatch progress saved.")
@@ -754,8 +764,10 @@ def render_dispatch_workspace(
             old_status = str(selected_load.get("Status", "") or "")
             new_status = "Ready for ProfitTools"
             try:
-                mark_load_ready_for_billing(actor=principal, load_id=load_id)
-            except AuthorizationError as exc:
+                mark_load_ready_for_billing(
+                    actor=principal, load_id=load_id, expected_updated_at=selected_load.get("updated_at")
+                )
+            except (AuthorizationError, ConflictError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
                 return
             email_sent, email_msg = _send_customer_status_update_email(

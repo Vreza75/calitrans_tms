@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from tests.version_support import current_load_version
 from api.main import app
 from application.auth.password import hash_password
 from db_client import get_engine
@@ -334,7 +335,8 @@ def test_update_load_changes_only_the_exact_large_target(api):
     intake = _authorized_intake(engine, tag, target_booking, load=TARGET, approved={"Warehouse": f"{tag}-WH"})
 
     response = client.post(f"/api/v1/work-items/{intake}/update-load", headers=headers,
-                           json={"load_id": str(TARGET), "approved_fields": {"Warehouse": f"{tag}-WH"}})
+                           json={"load_id": str(TARGET), "approved_fields": {"Warehouse": f"{tag}-WH"},
+                                 "expected_updated_at": current_load_version(engine, TARGET)})
     assert response.status_code == 200, response.text
     assert _id(json.loads(response.text)["load_id"]) == TARGET
     assert _load_state(engine, TARGET, NEIGHBOUR) == {TARGET: (f"{tag}-WH", 1), NEIGHBOUR: (None, 0)}
@@ -351,8 +353,9 @@ def test_rounded_or_invalid_load_id_is_refused_with_zero_writes(api, load_id):
     _load(engine, TARGET), _load(engine, NEIGHBOUR)
     intake = _intake(engine, tag, load=TARGET, parsed={"Warehouse": f"{tag}-WH"})
     before = _snapshot(engine)
-    for path, body in (("update-load", {"load_id": load_id, "approved_fields": {"Warehouse": "X"}}),
-                       ("link-load", {"load_id": load_id})):
+    v = current_load_version(engine, TARGET)
+    for path, body in (("update-load", {"load_id": load_id, "approved_fields": {"Warehouse": "X"}, "expected_updated_at": v}),
+                       ("link-load", {"load_id": load_id, "expected_updated_at": v})):
         response = client.post(f"/api/v1/work-items/{intake}/{path}", headers=headers, json=body)
         assert response.status_code == 422, (path, response.text)
         assert json.loads(response.text)["error"]["code"] == "VALIDATION_ERROR"
@@ -365,7 +368,7 @@ def test_link_load_binds_the_exact_large_id(api):
     target_booking = _booking()
     _load(engine, TARGET, SHIPPER, target_booking), _load(engine, NEIGHBOUR, SHIPPER, _booking())
     intake = _authorized_intake(engine, tag, target_booking)
-    response = client.post(f"/api/v1/work-items/{intake}/link-load", headers=headers, json={"load_id": str(TARGET)})
+    response = client.post(f"/api/v1/work-items/{intake}/link-load", headers=headers, json={"load_id": str(TARGET), "expected_updated_at": current_load_version(engine, TARGET)})
     assert response.status_code == 200, response.text
     assert _id(json.loads(response.text)["work_item_id"]) == intake
     with engine.connect() as conn:
@@ -391,8 +394,10 @@ def test_exact_but_wrong_target_is_refused_by_the_email_load_guard(api):
     _load(engine, TARGET, SHIPPER, target_booking), _load(engine, NEIGHBOUR, SHIPPER, _booking())
     intake = _authorized_intake(engine, tag, target_booking, load=TARGET, approved={"Warehouse": f"{tag}-WH"})
     before = _snapshot(engine)
-    for path, body in (("update-load", {"load_id": str(NEIGHBOUR), "approved_fields": {"Warehouse": f"{tag}-WH"}}),
-                       ("link-load", {"load_id": str(NEIGHBOUR)})):
+    v = current_load_version(engine, NEIGHBOUR)
+    for path, body in (("update-load", {"load_id": str(NEIGHBOUR), "approved_fields": {"Warehouse": f"{tag}-WH"},
+                                        "expected_updated_at": v}),
+                       ("link-load", {"load_id": str(NEIGHBOUR), "expected_updated_at": v})):
         response = client.post(f"/api/v1/work-items/{intake}/{path}", headers=headers, json=body)
         assert response.status_code == 409, (path, response.text)
     assert _snapshot(engine) == before

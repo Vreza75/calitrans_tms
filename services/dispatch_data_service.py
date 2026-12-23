@@ -53,18 +53,23 @@ def _read_documents_for_load(load_id: int) -> pd.DataFrame:
         return pd.DataFrame()
 
 def _update_load_extra_fields(
-    load_id: int, current_location: str, eta_value, live_load_status: str, live_unload_status: str, *, conn=None
-) -> None:
+    load_id: int, current_location: str, eta_value, live_load_status: str, live_unload_status: str, *, conn=None,
+    expected_updated_at=None,
+):
     """`conn` (LC-01B.1): run inside the caller's transaction (the human
-    command's current-account check shares it); without it, its own."""
-    if conn is not None:
-        from sqlalchemy import text as _text
+    command's current-account check shares it); without it, its own.
 
-        _run = lambda sql, params: conn.execute(_text(sql), params)  # noqa: E731
-    else:
-        _run = execute
-    _run(
-        """
+    `expected_updated_at` (LC-01B.2): when given (it requires `conn`), the
+    write only applies to that version - none matched is a ConflictError
+    (NotFoundError for a missing load) - and the new version is returned."""
+    params = {
+        "load_id": load_id,
+        "current_location": current_location or None,
+        "eta": eta_value or None,
+        "live_load_status": live_load_status or None,
+        "live_unload_status": live_unload_status or None,
+    }
+    sql = """
         update loads
         set current_location = :current_location,
             eta = :eta,
@@ -72,15 +77,31 @@ def _update_load_extra_fields(
             live_unload_status = :live_unload_status,
             last_driver_update = now()
         where id = :load_id
-        """,
-        {
-            "load_id": load_id,
-            "current_location": current_location or None,
-            "eta": eta_value or None,
-            "live_load_status": live_load_status or None,
-            "live_unload_status": live_unload_status or None,
-        },
-    )
+        """
+    if expected_updated_at is not None:
+        from sqlalchemy import text as _text
+
+        from application.common.versions import LOAD_CHANGED
+        from application.exceptions import NotFoundError, StaleVersionError
+
+        if conn is None:
+            raise ValueError("expected_updated_at requires the caller's transaction (conn).")
+        written = conn.execute(
+            _text(sql + " and updated_at = cast(:expected_updated_at as timestamptz) returning updated_at"),
+            {**params, "expected_updated_at": expected_updated_at},
+        ).first()
+        if written is None:
+            if conn.execute(_text("select 1 from loads where id = :load_id"), {"load_id": load_id}).first() is None:
+                raise NotFoundError(f"Load {load_id} not found.")
+            raise StaleVersionError(LOAD_CHANGED)
+        return written[0]
+    if conn is not None:
+        from sqlalchemy import text as _text
+
+        conn.execute(_text(sql), params)
+    else:
+        execute(sql, params)
+    return None
 
 def ensure_communications_schema() -> None:
     """Verify dispatch_messages has the columns the Communications

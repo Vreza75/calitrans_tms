@@ -6,7 +6,14 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from application.exceptions import AuthorizationError, CommandFailedError, ConflictError, NotFoundError, ValidationError
+from application.exceptions import (
+    AuthorizationError,
+    CommandFailedError,
+    ConflictError,
+    NotFoundError,
+    StaleVersionError,
+    ValidationError,
+)
 from utils.error_sanitizer import sanitize_message
 
 logger = logging.getLogger("api.errors")
@@ -40,7 +47,10 @@ def register_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ConflictError)
     async def _conflict(request: Request, exc: ConflictError) -> JSONResponse:
-        return _envelope(409, "CONFLICT", str(exc))
+        # LC-01B.2: a stale version is still 409 CONFLICT, marked so clients
+        # can show "refreshed - review and try again" only for it.
+        details = {"reason": StaleVersionError.reason} if isinstance(exc, StaleVersionError) else None
+        return _envelope(409, "CONFLICT", str(exc), details)
 
     @app.exception_handler(AuthorizationError)
     async def _authorization(request: Request, exc: AuthorizationError) -> JSONResponse:

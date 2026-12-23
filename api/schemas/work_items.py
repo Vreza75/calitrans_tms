@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, model_validator
 from pydantic_core import PydanticCustomError
 
 from api.schemas.identifiers import BigIntIdIn, BigIntIdOut
+from api.schemas.versions import VersionTokenIn
 
 from application.work_items.models import WorkItemDetail, WorkItemPage, WorkItemSummary
 
@@ -156,6 +157,7 @@ class OrderDraftSummaryOut(BaseModel):
     container_number: str | None = None
     container_qty: int | None = None
     service_flow: str | None = None
+    updated_at: datetime | None = None  # LC-01B.2: version token for PUT /draft
 
 
 class WorkItemDetailOut(BaseModel):
@@ -198,10 +200,14 @@ class WorkItemDetailOut(BaseModel):
 
 class CloseWorkItemIn(BaseModel):
     reason: str = ""
+    # LC-01B.2: the work item's review status as the operator opened it.
+    expected_review_status: str
 
 
 class LinkLoadIn(BaseModel):
     load_id: BigIntIdIn
+    # LC-01B.2: the target load's version as the operator selected it.
+    expected_updated_at: VersionTokenIn
 
 
 class ConfirmCustomerIn(BaseModel):

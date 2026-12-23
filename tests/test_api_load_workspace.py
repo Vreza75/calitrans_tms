@@ -19,6 +19,7 @@ from api.main import app
 from application.exceptions import AuthorizationError, ConflictError, ValidationError
 from application.loads.models import LoadCommandResult
 from tests.auth_support import session_client
+from tests.version_support import VERSION_TEXT
 
 
 @pytest.fixture
@@ -51,23 +52,25 @@ def test_update_load_fields_endpoint_returns_result(client: TestClient, monkeypa
         router_module, "update_load_fields", lambda **kwargs: LoadCommandResult(ok=True, load_id=1, status="Active")
     )
 
-    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}})
+    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}, "expected_updated_at": VERSION_TEXT})
 
     assert r.status_code == 200
-    assert r.json() == {"ok": True, "load_id": 1, "status": "Active", "reason": ""}
+    # LC-01B.2: the exact load id travels as a decimal string, and the
+    # response carries the load's new version (None from this stub).
+    assert r.json() == {"ok": True, "load_id": "1", "status": "Active", "reason": "", "updated_at": None}
 
 
 def test_update_load_fields_endpoint_rejects_empty_updates(client: TestClient, monkeypatch):
     """Not mocked - exercises the real command's existing ValidationError
     for an empty updates dict, proving the 422 mapping end-to-end."""
-    r = client.put("/api/v1/loads/1", json={"updates": {}})
+    r = client.put("/api/v1/loads/1", json={"updates": {}, "expected_updated_at": VERSION_TEXT})
 
     assert r.status_code == 422
 
 
 def test_update_load_fields_endpoint_requires_mutate_operations_role(monkeypatch):
     client = _accounting_client(monkeypatch)
-    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}}, headers=ACCOUNTING_AUTH)
+    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}, "expected_updated_at": VERSION_TEXT}, headers=ACCOUNTING_AUTH)
     assert r.status_code == 403
 
 
@@ -75,7 +78,7 @@ def test_update_load_fields_endpoint_unauthenticated_returns_401(monkeypatch):
     monkeypatch.delenv("API_AUTH_DEV_MODE", raising=False)
     monkeypatch.delenv("API_AUTH_TOKENS", raising=False)
     client = TestClient(app)
-    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}})
+    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}, "expected_updated_at": VERSION_TEXT})
     assert r.status_code == 401
 
 
@@ -89,7 +92,7 @@ def test_save_load_note_endpoint_returns_result(client: TestClient, monkeypatch)
 
     monkeypatch.setattr(router_module, "save_load_note", lambda **kwargs: LoadCommandResult(ok=True, load_id=1))
 
-    r = client.post("/api/v1/loads/1/notes", json={"note": "called customer"})
+    r = client.post("/api/v1/loads/1/notes", json={"note": "called customer", "expected_updated_at": VERSION_TEXT})
 
     assert r.status_code == 200
     assert r.json()["ok"] is True
@@ -97,7 +100,7 @@ def test_save_load_note_endpoint_returns_result(client: TestClient, monkeypatch)
 
 def test_save_load_note_endpoint_requires_mutate_operations_role(monkeypatch):
     client = _accounting_client(monkeypatch)
-    r = client.post("/api/v1/loads/1/notes", json={"note": "x"}, headers=ACCOUNTING_AUTH)
+    r = client.post("/api/v1/loads/1/notes", json={"note": "x", "expected_updated_at": VERSION_TEXT}, headers=ACCOUNTING_AUTH)
     assert r.status_code == 403
 
 
@@ -121,7 +124,7 @@ def test_status_quick_action_endpoints_return_result(client: TestClient, monkeyp
         router_module, command_name, lambda **kwargs: LoadCommandResult(ok=True, load_id=1, status=expected_status)
     )
 
-    r = client.post(f"/api/v1/loads/1/{path}", json={"note": "because"})
+    r = client.post(f"/api/v1/loads/1/{path}", json={"note": "because", "expected_updated_at": VERSION_TEXT})
 
     assert r.status_code == 200
     assert r.json()["status"] == expected_status
@@ -130,7 +133,7 @@ def test_status_quick_action_endpoints_return_result(client: TestClient, monkeyp
 @pytest.mark.parametrize("path", ["mark-missing-info", "verify-booking", "cancel"])
 def test_status_quick_action_endpoints_require_mutate_operations_role(monkeypatch, path):
     client = _accounting_client(monkeypatch)
-    r = client.post(f"/api/v1/loads/1/{path}", json={}, headers=ACCOUNTING_AUTH)
+    r = client.post(f"/api/v1/loads/1/{path}", json={"expected_updated_at": VERSION_TEXT}, headers=ACCOUNTING_AUTH)
     assert r.status_code == 403
 
 
@@ -144,7 +147,7 @@ def test_status_quick_action_note_defaults_to_empty_string(client: TestClient, m
         lambda **kwargs: (captured.update(kwargs), LoadCommandResult(ok=True, load_id=1, status="Cancelled"))[1],
     )
 
-    r = client.post("/api/v1/loads/1/cancel", json={})
+    r = client.post("/api/v1/loads/1/cancel", json={"expected_updated_at": VERSION_TEXT})
 
     assert r.status_code == 200
     assert captured["note"] == ""
@@ -161,7 +164,7 @@ def test_cancel_endpoint_surfaces_authorization_error_as_403_not_500(client: Tes
 
     monkeypatch.setattr(router_module, "cancel_load", _raise)
 
-    r = client.post("/api/v1/loads/1/cancel", json={})
+    r = client.post("/api/v1/loads/1/cancel", json={"expected_updated_at": VERSION_TEXT})
 
     assert r.status_code == 403
     assert r.json()["error"]["code"] == "FORBIDDEN"
@@ -290,7 +293,7 @@ def test_update_load_fields_endpoint_rejects_dispatch_governed_fields(client: Te
     update_mock = mock.Mock()
     monkeypatch.setattr(router_module, "update_load_fields", update_mock)
 
-    r = client.put("/api/v1/loads/1", json={"updates": {key: "Cancelled"}})
+    r = client.put("/api/v1/loads/1", json={"updates": {key: "Cancelled"}, "expected_updated_at": VERSION_TEXT})
 
     assert r.status_code == 422
     update_mock.assert_not_called()
@@ -304,7 +307,7 @@ def test_update_load_fields_endpoint_still_allows_non_dispatch_fields(client: Te
         router_module, "update_load_fields", lambda **kwargs: LoadCommandResult(ok=True, load_id=1, status="Active")
     )
 
-    r = client.put("/api/v1/loads/1", json={"updates": {"customer": "Acme", "port": "Port of LA", "address": "123 Main St"}})
+    r = client.put("/api/v1/loads/1", json={"updates": {"customer": "Acme", "port": "Port of LA", "address": "123 Main St"}, "expected_updated_at": VERSION_TEXT})
 
     assert r.status_code == 200
 
@@ -530,24 +533,32 @@ def test_attach_document_endpoint_rejects_oversized_chunked_body_without_content
 
 
 @pytest.mark.parametrize("load_id", _ALTERNATE_LOAD_ID_REPRESENTATIONS)
-def test_attach_document_endpoint_accepts_valid_upload_for_every_load_id_representation(
+def test_attach_document_endpoint_accepts_only_the_canonical_load_id(
     client: TestClient, monkeypatch, load_id
 ):
     """Regression: the broadened structural matcher must not reject a
-    normal, well-within-limit upload for any of these representations -
-    document lifecycle (status "pending", document_id returned) is
-    unaffected by the ingress guard."""
+    normal, well-within-limit upload - document lifecycle (status
+    "pending", document_id returned) is unaffected by the ingress guard.
+
+    LC-01B.2: load ids are exact canonical decimals end to end (BigIntIdIn),
+    so only "1" names load 1; "+1", "01" and "007" are refused with 422
+    before anything is staged, instead of silently aliasing load 1."""
     from api.routers import loads as router_module
 
-    monkeypatch.setattr(router_module, "attach_load_document", lambda **kwargs: 99)
+    attach = mock.Mock(return_value=99)
+    monkeypatch.setattr(router_module, "attach_load_document", attach)
 
     r = client.post(
         f"/api/v1/loads/{load_id}/documents",
         files={"file": ("rate.pdf", io.BytesIO(b"%PDF-1.4 valid pdf content"), "application/pdf")},
     )
 
-    assert r.status_code == 200
-    assert r.json() == {"ok": True, "document_id": "99", "status": "pending"}
+    if load_id == "1":
+        assert r.status_code == 200
+        assert r.json() == {"ok": True, "document_id": "99", "status": "pending"}
+    else:
+        assert r.status_code == 422
+        attach.assert_not_called()
 
 
 def test_other_routes_are_not_subject_to_the_document_upload_ingress_limit(client: TestClient, monkeypatch):
@@ -559,6 +570,6 @@ def test_other_routes_are_not_subject_to_the_document_upload_ingress_limit(clien
         router_module, "update_load_fields", lambda **kwargs: LoadCommandResult(ok=True, load_id=1, status="Active")
     )
 
-    r = client.put("/api/v1/loads/1", json={"updates": {"customer": "Acme"}})
+    r = client.put("/api/v1/loads/1", json={"updates": {"customer": "Acme"}, "expected_updated_at": VERSION_TEXT})
 
     assert r.status_code == 200

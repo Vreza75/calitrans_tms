@@ -296,15 +296,23 @@ def test_concurrent_cross_customer_updates_are_all_rejected_without_writes(env):
 
 
 def test_concurrent_same_customer_updates_converge(env):
+    """Two operators who opened the load at the same version: both pass the
+    customer checks, exactly one writes and the other is refused as stale
+    (LC-01B.2 - an identical result is not proof the second request was
+    applied). Before LC-01B.2 both returned 200."""
+    from tests.version_support import current_load_version
+
     env.customer(NBSP_A)
     intake, load, _ = _confirmed_update(env, NBSP_A, NBSP_A)
+    opened = current_load_version(env.engine, load)
     barrier = threading.Barrier(2)
 
     def attempt():
         barrier.wait()
-        return _update(env, intake, load).status_code
+        return env.post(intake, "update-load", {"load_id": load, "approved_fields": {"Warehouse": "Owner Dock"},
+                                                "expected_updated_at": opened}).status_code
 
     with ThreadPoolExecutor(2) as pool:
         codes = [f.result() for f in [pool.submit(attempt) for _ in range(2)]]
-    assert codes == [200, 200]
+    assert sorted(codes) == [200, 409]
     assert _warehouse(env, load) == "Owner Dock"

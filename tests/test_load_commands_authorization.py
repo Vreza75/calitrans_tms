@@ -18,6 +18,7 @@ from application.auth.models import AuthenticatedActor, Role
 from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError, ValidationError
 from application.loads import commands
+from tests.version_support import VERSION
 
 
 def _actor(role: Role, name: str = "actor") -> AuthenticatedActor:
@@ -72,7 +73,7 @@ def mock_transaction():
 
 @pytest.mark.parametrize("actor", AUTHORIZED_ACTORS, ids=lambda a: a.role.value)
 def test_cancel_load_succeeds_for_authorized_roles(actor, mock_dispatch_client):
-    result = commands.cancel_load(actor=actor, load_id=42, note="bad order")
+    result = commands.cancel_load(expected_updated_at=VERSION, actor=actor, load_id=42, note="bad order")
     assert result.ok is True
     assert result.status == "Cancelled"
     mock_dispatch_client.update_row_fields.assert_called_once()
@@ -84,30 +85,30 @@ def test_cancel_load_succeeds_for_authorized_roles(actor, mock_dispatch_client):
 
 @pytest.mark.parametrize("actor", AUTHORIZED_ACTORS, ids=lambda a: a.role.value)
 def test_mark_missing_info_succeeds_for_authorized_roles(actor, mock_dispatch_client):
-    result = commands.mark_load_missing_info(actor=actor, load_id=1, note="need docs")
+    result = commands.mark_load_missing_info(expected_updated_at=VERSION, actor=actor, load_id=1, note="need docs")
     assert result.ok is True
     mock_dispatch_client.update_row_fields.assert_called_once()
 
 
 @pytest.mark.parametrize("actor", AUTHORIZED_ACTORS, ids=lambda a: a.role.value)
 def test_verify_load_booking_succeeds_for_authorized_roles(actor, mock_dispatch_client):
-    result = commands.verify_load_booking(actor=actor, load_id=1)
+    result = commands.verify_load_booking(expected_updated_at=VERSION, actor=actor, load_id=1)
     assert result.ok is True
     assert result.status == "Booking Verified"
 
 
 @pytest.mark.parametrize("actor", AUTHORIZED_ACTORS, ids=lambda a: a.role.value)
 def test_save_load_note_succeeds_for_authorized_roles(actor, mock_dispatch_client, mock_transaction):
-    result = commands.save_load_note(actor=actor, load_id=1, note="called customer")
+    result = commands.save_load_note(expected_updated_at=VERSION, actor=actor, load_id=1, note="called customer")
     assert result.ok is True
     mock_dispatch_client.update_row_fields.assert_called_once_with(
-        1, {"Dispatcher Notes": "called customer"}, conn=mock_transaction, created_by=actor.actor, expected_updated_at=None
+        1, {"Dispatcher Notes": "called customer"}, conn=mock_transaction, created_by=actor.actor, expected_updated_at=VERSION
     )
 
 
 @pytest.mark.parametrize("actor", AUTHORIZED_ACTORS, ids=lambda a: a.role.value)
 def test_update_load_fields_succeeds_for_authorized_roles(actor, mock_dispatch_client):
-    result = commands.update_load_fields(actor=actor, load_id=1, updates={"customer": "Acme"})
+    result = commands.update_load_fields(expected_updated_at=VERSION, actor=actor, load_id=1, updates={"customer": "Acme"})
     assert result.ok is True
 
 
@@ -118,25 +119,25 @@ def test_update_load_fields_succeeds_for_authorized_roles(actor, mock_dispatch_c
 
 def test_accounting_cannot_cancel_load_and_nothing_is_mutated(mock_dispatch_client):
     with pytest.raises(AuthorizationError):
-        commands.cancel_load(actor=ACCOUNTING, load_id=1)
+        commands.cancel_load(expected_updated_at=VERSION, actor=ACCOUNTING, load_id=1)
     mock_dispatch_client.update_row_fields.assert_not_called()
 
 
 def test_accounting_cannot_verify_booking_and_nothing_is_mutated(mock_dispatch_client):
     with pytest.raises(AuthorizationError):
-        commands.verify_load_booking(actor=ACCOUNTING, load_id=1)
+        commands.verify_load_booking(expected_updated_at=VERSION, actor=ACCOUNTING, load_id=1)
     mock_dispatch_client.update_row_fields.assert_not_called()
 
 
 def test_accounting_cannot_mark_missing_info_and_nothing_is_mutated(mock_dispatch_client):
     with pytest.raises(AuthorizationError):
-        commands.mark_load_missing_info(actor=ACCOUNTING, load_id=1)
+        commands.mark_load_missing_info(expected_updated_at=VERSION, actor=ACCOUNTING, load_id=1)
     mock_dispatch_client.update_row_fields.assert_not_called()
 
 
 def test_accounting_cannot_edit_load_fields_and_nothing_is_mutated(mock_dispatch_client):
     with pytest.raises(AuthorizationError):
-        commands.update_load_fields(actor=ACCOUNTING, load_id=1, updates={"customer": "Acme"})
+        commands.update_load_fields(expected_updated_at=VERSION, actor=ACCOUNTING, load_id=1, updates={"customer": "Acme"})
     mock_dispatch_client.update_row_fields.assert_not_called()
 
 
@@ -146,6 +147,7 @@ def test_accounting_cannot_mark_ready_to_dispatch_and_nothing_is_mutated(mock_di
     ) as insert_msg, mock.patch("repositories.outbox_repo.enqueue_outbox_event") as enqueue_event:
         with pytest.raises(AuthorizationError):
             commands.mark_load_ready_to_dispatch(
+                expected_updated_at=VERSION,
                 actor=ACCOUNTING,
                 load_id=1,
                 driver_name="Joe Driver",
@@ -169,12 +171,12 @@ def test_accounting_cannot_mark_ready_to_dispatch_and_nothing_is_mutated(mock_di
 
 def test_cancel_load_requires_an_actor_argument():
     with pytest.raises(TypeError):
-        commands.cancel_load(load_id=1)  # missing required `actor` kwarg
+        commands.cancel_load(expected_updated_at=VERSION, load_id=1)  # missing required `actor` kwarg
 
 
 def test_cancel_load_with_none_actor_raises_rather_than_silently_authorizing(mock_dispatch_client):
     with pytest.raises(AttributeError):
-        commands.cancel_load(actor=None, load_id=1)
+        commands.cancel_load(expected_updated_at=VERSION, actor=None, load_id=1)
     mock_dispatch_client.update_row_fields.assert_not_called()
 
 
@@ -189,13 +191,13 @@ def test_cancel_load_with_none_actor_raises_rather_than_silently_authorizing(moc
 
 def test_unauthorized_actor_with_invalid_input_gets_authorization_error_not_validation_error(mock_dispatch_client):
     with pytest.raises(AuthorizationError):
-        commands.update_load_fields(actor=ACCOUNTING, load_id=1, updates={})
+        commands.update_load_fields(expected_updated_at=VERSION, actor=ACCOUNTING, load_id=1, updates={})
     mock_dispatch_client.update_row_fields.assert_not_called()
 
 
 def test_authorized_actor_with_invalid_input_gets_validation_error(mock_dispatch_client):
     with pytest.raises(ValidationError):
-        commands.update_load_fields(actor=DISPATCHER, load_id=1, updates={})
+        commands.update_load_fields(expected_updated_at=VERSION, actor=DISPATCHER, load_id=1, updates={})
     mock_dispatch_client.update_row_fields.assert_not_called()
 
 
@@ -212,7 +214,7 @@ def test_admin_is_denied_like_anyone_else_if_a_permission_were_revoked(mock_disp
 
     monkeypatch.setitem(permissions_module.ROLE_PERMISSIONS, Role.ADMIN, frozenset())
     with pytest.raises(AuthorizationError):
-        commands.cancel_load(actor=ADMIN, load_id=1)
+        commands.cancel_load(expected_updated_at=VERSION, actor=ADMIN, load_id=1)
     mock_dispatch_client.update_row_fields.assert_not_called()
 
 
@@ -235,6 +237,7 @@ def test_mark_ready_to_dispatch_succeeds_and_queues_sms_without_sending_it(mock_
     ) as send_sms, mock.patch("services.driver_sms_service.sms_enabled", return_value=True):
         transaction.return_value.__enter__.return_value = conn
         result = commands.mark_load_ready_to_dispatch(
+            expected_updated_at=VERSION,
             actor=DISPATCHER,
             load_id=7,
             driver_name="Joe Driver",
@@ -266,6 +269,7 @@ def test_mark_ready_to_dispatch_invalid_phone_enqueues_nothing_and_mutates_nothi
         "services.dispatch_data_service._insert_dispatch_message"
     ) as insert_msg, mock.patch("repositories.outbox_repo.enqueue_outbox_event") as enqueue_event:
         result = commands.mark_load_ready_to_dispatch(
+            expected_updated_at=VERSION,
             actor=DISPATCHER,
             load_id=7,
             driver_name="Joe Driver",

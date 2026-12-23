@@ -6,6 +6,7 @@ import services.operations_inbox_service as operations_inbox_service
 from application.auth.models import AuthenticatedActor, Role
 from application.exceptions import CommandFailedError
 from application.loads.commands import create_load_from_work_item, update_load_from_work_item
+from tests.version_support import VERSION
 
 DISPATCHER = AuthenticatedActor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
 
@@ -35,6 +36,6 @@ def test_update_load_from_work_item_sanitizes_underlying_exception(monkeypatch):
     monkeypatch.setattr(operations_inbox_service, "update_load_from_inbox_item", _raise)
 
     with pytest.raises(CommandFailedError) as exc_info:
-        update_load_from_work_item(1, 1, {"Booking Number": "BK123"}, actor=DISPATCHER)
+        update_load_from_work_item(1, 1, {"Booking Number": "BK123"}, actor=DISPATCHER, expected_updated_at=VERSION)
 
     assert _FAKE_PASSWORD not in str(exc_info.value)

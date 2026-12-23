@@ -10,6 +10,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from application.auth.models import Role
+from tests.version_support import current_load_version, current_review_status
 from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError, ConflictError
 from application.work_items.movement_commands import approve_container_movements
@@ -410,8 +411,9 @@ def _assert_rejected_with_zero_writes(booking, match, quantity=4):
 def test_closed_work_item_via_canonical_close_command_cannot_be_approved(booking):
     from application.work_items.commands import close_work_item
 
-    _, _, intake = booking
-    close_work_item(intake, actor=DISPATCHER, reason="No action required.")
+    engine, _, intake = booking
+    close_work_item(intake, actor=DISPATCHER, reason="No action required.",
+                    expected_review_status=current_review_status(engine, intake))
     _assert_rejected_with_zero_writes(booking, "review status 'Closed'")
 
 
@@ -463,7 +465,8 @@ def test_existing_manual_load_attachment_via_canonical_link_command_is_preserved
 
     engine, _, intake = booking
     manual = DispatchDatabaseClient().add_row({"Booking Number": "QA-MANUAL-ATTACH"})
-    link_work_item_to_load(intake, manual.id, actor=DISPATCHER)
+    link_work_item_to_load(intake, manual.id, actor=DISPATCHER,
+                           expected_updated_at=current_load_version(engine, manual.id))
     # Re-open the review status so only the load association blocks approval.
     _set(booking, "order_intake", "review_status", "Open")
     _assert_rejected_with_zero_writes(booking, "already linked to load")

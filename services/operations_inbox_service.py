@@ -1866,6 +1866,7 @@ def update_load_from_inbox_item(
     approved_fields: dict[str, Any],
     *,
     authorize=None,
+    expected_load_updated_at=None,
     fill_blank_only: bool = True,
     conversation_key: str = "",
     request_type: str = "Booking Update",
@@ -1909,6 +1910,15 @@ def update_load_from_inbox_item(
         from application.work_items.email_matching import require_email_load_match
 
         require_email_load_match(conn, int(work_item_id), approved_fields=approved_fields, load_id=resolved_load_id)
+        if expected_load_updated_at is not None:
+            # LC-01B.2: the target load's version as the operator selected
+            # it, checked under the load row lock before anything is written.
+            # After the email guard, keeping EI-1A's lock order (intake row,
+            # customer master, then load row - the guard already holds the
+            # load row for email intakes).
+            from application.common.versions import lock_load_at_version
+
+            lock_load_at_version(conn, resolved_load_id, expected_load_updated_at)
         update_result = update_load_from_operations_pdf(
             resolved_load_id,
             approved_fields,

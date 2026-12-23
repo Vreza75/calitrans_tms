@@ -17,6 +17,7 @@ from application.work_items.models import (
     OrderDraftSummary,
     WorkItemDetail,
 )
+from tests.version_support import VERSION_TEXT
 
 
 DISPATCHER_TOKEN = "test-dispatcher-token"
@@ -73,7 +74,7 @@ def test_anonymous_read_returns_401_when_tokens_are_configured(configured_client
 
 
 def test_anonymous_write_returns_401(configured_client: TestClient) -> None:
-    r = configured_client.post("/api/v1/work-items/1/close", json={"reason": "x"})
+    r = configured_client.post("/api/v1/work-items/1/close", json={"reason": "x", "expected_review_status": "Open"})
     assert r.status_code == 401
 
 
@@ -83,7 +84,7 @@ def test_no_tokens_configured_fails_closed_even_for_reads(unconfigured_client: T
     r = unconfigured_client.get("/api/v1/work-items")
     assert r.status_code == 401
 
-    r = unconfigured_client.post("/api/v1/work-items/1/close", json={"reason": "x"})
+    r = unconfigured_client.post("/api/v1/work-items/1/close", json={"reason": "x", "expected_review_status": "Open"})
     assert r.status_code == 401
 
 
@@ -100,7 +101,7 @@ def test_malformed_authorization_header_returns_401(configured_client: TestClien
 def test_accounting_role_cannot_perform_dispatch_mutation(configured_client: TestClient) -> None:
     r = configured_client.post(
         "/api/v1/work-items/1/close",
-        json={"reason": "x"},
+        json={"reason": "x", "expected_review_status": "Open"},
         headers={"Authorization": f"Bearer {ACCOUNTING_TOKEN}"},
     )
     assert r.status_code == 403
@@ -121,7 +122,7 @@ def test_dispatcher_role_can_perform_permitted_mutation(configured_client: TestC
 
     captured_actor = {}
 
-    def _fake_close(work_item_id, *, actor, reason):
+    def _fake_close(work_item_id, *, actor, reason, expected_review_status):
         captured_actor["actor"] = actor.actor
         return CommandResult(ok=True, work_item_id=work_item_id, detail="Closed")
 
@@ -129,7 +130,7 @@ def test_dispatcher_role_can_perform_permitted_mutation(configured_client: TestC
 
     r = configured_client.post(
         "/api/v1/work-items/1/close",
-        json={"reason": "handled"},
+        json={"reason": "handled", "expected_review_status": "Open"},
         headers={"Authorization": f"Bearer {DISPATCHER_TOKEN}"},
     )
 
@@ -177,7 +178,7 @@ def test_accounting_role_cannot_create_load(configured_client: TestClient) -> No
 def test_accounting_role_cannot_update_load(configured_client: TestClient) -> None:
     r = configured_client.post(
         "/api/v1/work-items/1/update-load",
-        json={"load_id": 1, "approved_fields": {}},
+        json={"load_id": 1, "approved_fields": {}, "expected_updated_at": VERSION_TEXT},
         headers={"Authorization": f"Bearer {ACCOUNTING_TOKEN}"},
     )
     assert r.status_code == 403
@@ -186,7 +187,7 @@ def test_accounting_role_cannot_update_load(configured_client: TestClient) -> No
 def test_accounting_role_cannot_link_load(configured_client: TestClient) -> None:
     r = configured_client.post(
         "/api/v1/work-items/1/link-load",
-        json={"load_id": 1},
+        json={"load_id": 1, "expected_updated_at": VERSION_TEXT},
         headers={"Authorization": f"Bearer {ACCOUNTING_TOKEN}"},
     )
     assert r.status_code == 403
@@ -195,7 +196,7 @@ def test_accounting_role_cannot_link_load(configured_client: TestClient) -> None
 def test_accounting_role_cannot_update_draft(configured_client: TestClient) -> None:
     r = configured_client.put(
         "/api/v1/work-items/1/draft",
-        json={"fields": {}},
+        json={"fields": {}, "expected_updated_at": VERSION_TEXT},
         headers={"Authorization": f"Bearer {ACCOUNTING_TOKEN}"},
     )
     assert r.status_code == 403
@@ -207,7 +208,7 @@ def test_unauthenticated_cannot_create_load(configured_client: TestClient) -> No
 
 
 def test_unauthenticated_cannot_update_draft(configured_client: TestClient) -> None:
-    r = configured_client.put("/api/v1/work-items/1/draft", json={"fields": {}})
+    r = configured_client.put("/api/v1/work-items/1/draft", json={"fields": {}, "expected_updated_at": VERSION_TEXT})
     assert r.status_code == 401
 
 
@@ -237,14 +238,14 @@ def test_dispatcher_role_can_update_load(configured_client: TestClient, monkeypa
     monkeypatch.setattr(
         router_module,
         "update_load_from_work_item",
-        lambda work_item_id, load_id, approved_fields, *, actor, fill_blank_only=True: UpdateLoadResult(
+        lambda work_item_id, load_id, approved_fields, *, actor, expected_updated_at, fill_blank_only=True: UpdateLoadResult(
             ok=True, load_id=load_id, updated_fields=["Customer"], skipped_fields=[]
         ),
     )
 
     r = configured_client.post(
         "/api/v1/work-items/1/update-load",
-        json={"load_id": 7, "approved_fields": {"Customer": "Acme"}},
+        json={"load_id": 7, "approved_fields": {"Customer": "Acme"}, "expected_updated_at": VERSION_TEXT},
         headers={"Authorization": f"Bearer {DISPATCHER_TOKEN}"},
     )
     assert r.status_code == 200
@@ -258,12 +259,12 @@ def test_dispatcher_role_can_link_load(configured_client: TestClient, monkeypatc
     monkeypatch.setattr(
         router_module.work_item_commands,
         "link_work_item_to_load",
-        lambda work_item_id, load_id, actor: CommandResult(ok=True, work_item_id=work_item_id, detail="Linked"),
+        lambda work_item_id, load_id, actor, expected_updated_at: CommandResult(ok=True, work_item_id=work_item_id, detail="Linked"),
     )
 
     r = configured_client.post(
         "/api/v1/work-items/1/link-load",
-        json={"load_id": 7},
+        json={"load_id": 7, "expected_updated_at": VERSION_TEXT},
         headers={"Authorization": f"Bearer {DISPATCHER_TOKEN}"},
     )
     assert r.status_code == 200
@@ -278,14 +279,14 @@ def test_dispatcher_role_can_update_draft(configured_client: TestClient, monkeyp
     monkeypatch.setattr(
         router_module,
         "update_order_draft",
-        lambda conversation_key, fields, *, actor: UpdateDraftResult(
+        lambda conversation_key, fields, *, actor, expected_updated_at: UpdateDraftResult(
             ok=True, conversation_key=conversation_key, updated_fields=list(fields.keys())
         ),
     )
 
     r = configured_client.put(
         "/api/v1/work-items/1/draft",
-        json={"fields": {"Customer": "Acme"}},
+        json={"fields": {"Customer": "Acme"}, "expected_updated_at": VERSION_TEXT},
         headers={"Authorization": f"Bearer {DISPATCHER_TOKEN}"},
     )
     assert r.status_code == 200
@@ -295,7 +296,7 @@ def test_dispatcher_role_can_update_draft(configured_client: TestClient, monkeyp
 def test_accounting_role_cannot_transition_load(configured_client: TestClient) -> None:
     r = configured_client.post(
         "/api/v1/loads/1/transition",
-        json={"new_status": "Delivered"},
+        json={"new_status": "Delivered", "expected_status": "Ready to Dispatch", "expected_updated_at": VERSION_TEXT},
         headers={"Authorization": f"Bearer {ACCOUNTING_TOKEN}"},
     )
     assert r.status_code == 403
@@ -304,14 +305,14 @@ def test_accounting_role_cannot_transition_load(configured_client: TestClient) -
 def test_accounting_role_cannot_assign_driver(configured_client: TestClient) -> None:
     r = configured_client.post(
         "/api/v1/loads/1/assign-driver",
-        json={"driver": "J. Doe"},
+        json={"driver": "J. Doe", "expected_driver": "", "expected_truck": "", "expected_updated_at": VERSION_TEXT},
         headers={"Authorization": f"Bearer {ACCOUNTING_TOKEN}"},
     )
     assert r.status_code == 403
 
 
 def test_unauthenticated_cannot_transition_load(configured_client: TestClient) -> None:
-    r = configured_client.post("/api/v1/loads/1/transition", json={"new_status": "Delivered"})
+    r = configured_client.post("/api/v1/loads/1/transition", json={"new_status": "Delivered", "expected_status": "Ready to Dispatch", "expected_updated_at": VERSION_TEXT})
     assert r.status_code == 401
 
 
@@ -329,7 +330,7 @@ def test_dispatcher_role_can_transition_load(configured_client: TestClient, monk
 
     r = configured_client.post(
         "/api/v1/loads/1/transition",
-        json={"new_status": "Delivered"},
+        json={"new_status": "Delivered", "expected_status": "Ready to Dispatch", "expected_updated_at": VERSION_TEXT},
         headers={"Authorization": f"Bearer {DISPATCHER_TOKEN}"},
     )
     assert r.status_code == 200

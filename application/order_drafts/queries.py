@@ -21,4 +21,5 @@ def get_order_draft(conversation_key: str) -> OrderDraftSummary:
         container_number=row.get("container_number"),
         container_qty=row.get("container_qty"),
         service_flow=row.get("service_flow"),
+        updated_at=row.get("updated_at"),
     )

@@ -14,6 +14,7 @@ from api.schemas.identifiers import BIGINT_MAX, BIGINT_MIN, parse_identifier
 from api.schemas.work_items import WorkItemSummaryOut
 from application.loads.models import UpdateLoadResult
 from tests.auth_support import session_client
+from tests.version_support import VERSION_TEXT
 
 TARGET = 9007199254740995      # Number("9007199254740995") === 9007199254740996 in JavaScript
 NEIGHBOUR = 9007199254740996
@@ -49,13 +50,13 @@ def test_update_load_passes_the_exact_string_id_to_the_command(client, monkeypat
 
     calls = []
 
-    def command(work_item_id, load_id, approved_fields, *, actor, fill_blank_only):
+    def command(work_item_id, load_id, approved_fields, *, actor, expected_updated_at, fill_blank_only):
         calls.append((work_item_id, load_id))
         return UpdateLoadResult(ok=True, load_id=load_id, updated_fields=["warehouse"], skipped_fields=[])
 
     monkeypatch.setattr(router_module, "update_load_from_work_item", command)
     r = client.post(f"/api/v1/work-items/{TARGET + 2}/update-load",
-                    json={"load_id": str(TARGET), "approved_fields": {"Warehouse": "W"}})
+                    json={"load_id": str(TARGET), "approved_fields": {"Warehouse": "W"}, "expected_updated_at": VERSION_TEXT})
     assert r.status_code == 200, r.text
     assert calls == [(TARGET + 2, TARGET)]
     assert type(calls[0][1]) is int

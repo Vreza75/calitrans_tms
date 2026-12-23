@@ -13,6 +13,7 @@ from api.auth import (
     require_auth,
     require_role,
 )
+from api.schemas.identifiers import BigIntIdIn
 from api.schemas.loads import (
     AssignDriverIn,
     DocumentUploadOut,
@@ -131,12 +132,12 @@ def get_operational_stages_endpoint(service_flow: str | None = None) -> Operatio
 
 
 @router.get("/{load_id}", response_model=LoadSummaryOut, dependencies=[Depends(require_role(*READ_LOADS))])
-def get_load_endpoint(load_id: int) -> LoadSummaryOut:
+def get_load_endpoint(load_id: BigIntIdIn) -> LoadSummaryOut:
     return LoadSummaryOut.from_domain(get_load(load_id))
 
 
 @router.get("/{load_id}/detail", response_model=LoadDetailOut, dependencies=[Depends(require_role(*READ_LOADS))])
-def get_load_detail_endpoint(load_id: int) -> LoadDetailOut:
+def get_load_detail_endpoint(load_id: BigIntIdIn) -> LoadDetailOut:
     """Richer than GET /loads/{load_id} - excludes timeline/communications/
     documents on purpose (STEP 9: "list DTO != detail DTO", and detail
     itself should not eagerly join large related collections either).
@@ -148,7 +149,7 @@ def get_load_detail_endpoint(load_id: int) -> LoadDetailOut:
 @router.get(
     "/{load_id}/timeline", response_model=LoadTimelinePageOut, dependencies=[Depends(require_role(*READ_LOADS))]
 )
-def get_load_timeline_endpoint(load_id: int, page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=200)) -> LoadTimelinePageOut:
+def get_load_timeline_endpoint(load_id: BigIntIdIn, page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=200)) -> LoadTimelinePageOut:
     result = get_load_timeline(load_id, page=page, page_size=limit)
     return LoadTimelinePageOut(
         items=[LoadTimelineEventOut.from_domain(e) for e in result.items],
@@ -165,7 +166,7 @@ def get_load_timeline_endpoint(load_id: int, page: int = Query(1, ge=1), limit: 
     dependencies=[Depends(require_role(*READ_LOADS))],
 )
 def get_load_communications_endpoint(
-    load_id: int, page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=200)
+    load_id: BigIntIdIn, page: int = Query(1, ge=1), limit: int = Query(50, ge=1, le=200)
 ) -> LoadCommunicationPageOut:
     result = get_load_communications(load_id, page=page, page_size=limit)
     return LoadCommunicationPageOut(
@@ -180,13 +181,13 @@ def get_load_communications_endpoint(
 @router.get(
     "/{load_id}/documents", response_model=list[LoadDocumentMetaOut], dependencies=[Depends(require_role(*READ_LOADS))]
 )
-def get_load_documents_endpoint(load_id: int, limit: int = Query(50, ge=1, le=200)) -> list[LoadDocumentMetaOut]:
+def get_load_documents_endpoint(load_id: BigIntIdIn, limit: int = Query(50, ge=1, le=200)) -> list[LoadDocumentMetaOut]:
     return [LoadDocumentMetaOut.from_domain(doc) for doc in get_load_documents(load_id, limit=limit)]
 
 
 @router.get("/{load_id}/documents/{document_id}/content", dependencies=[Depends(require_role(*READ_LOADS))])
 def get_load_document_content_endpoint(
-    load_id: int, document_id: int, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, document_id: BigIntIdIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> Response:
     """ATTACH-DURABILITY-01: the stored bytes of one available document of
     this load, after load authorization and ownership checks
@@ -212,7 +213,7 @@ def get_load_document_content_endpoint(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def transition_load_endpoint(
-    load_id: int, payload: TransitionLoadIn, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, payload: TransitionLoadIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> TransitionResultOut:
     result = transition_load(
         load_id,
@@ -223,6 +224,8 @@ def transition_load_endpoint(
         truck=payload.truck,
         override=payload.override,
         override_reason=payload.override_reason,
+        expected_status=payload.expected_status,
+        expected_updated_at=payload.expected_updated_at,
     )
     return TransitionResultOut(**result.__dict__)
 
@@ -233,7 +236,7 @@ def transition_load_endpoint(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def assign_driver_endpoint(
-    load_id: int, payload: AssignDriverIn, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, payload: AssignDriverIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> TransitionResultOut:
     """Assignment without a status change: re-applies the load's current
     status through the same transactional apply_transition() path, so the
@@ -254,6 +257,7 @@ def assign_driver_endpoint(
         truck=payload.truck,
         expected_driver=payload.expected_driver,
         expected_truck=payload.expected_truck,
+        expected_updated_at=payload.expected_updated_at,
     )
     return TransitionResultOut(**result.__dict__)
 
@@ -300,7 +304,7 @@ def _reject_dispatch_governed_fields(updates: dict) -> None:
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def update_load_fields_endpoint(
-    load_id: int, payload: UpdateLoadFieldsIn, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, payload: UpdateLoadFieldsIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> LoadCommandResultOut:
     """Free-form multi-field save - the Next.js equivalent of the
     Streamlit Order Detail Editor's "Save Order Updates" button. Wraps
@@ -322,7 +326,7 @@ def update_load_fields_endpoint(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def save_load_note_endpoint(
-    load_id: int, payload: SaveLoadNoteIn, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, payload: SaveLoadNoteIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> LoadCommandResultOut:
     """Notes-only save, distinct from update_load_fields_endpoint above -
     mirrors Streamlit's separate "Save Notes" button not requiring the
@@ -339,9 +343,11 @@ def save_load_note_endpoint(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def mark_load_missing_info_endpoint(
-    load_id: int, payload: LoadNoteOnlyIn, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, payload: LoadNoteOnlyIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> LoadCommandResultOut:
-    result = mark_load_missing_info(actor=actor, load_id=load_id, note=payload.note)
+    result = mark_load_missing_info(
+        actor=actor, load_id=load_id, note=payload.note, expected_updated_at=payload.expected_updated_at
+    )
     return LoadCommandResultOut(**result.__dict__)
 
 
@@ -351,9 +357,11 @@ def mark_load_missing_info_endpoint(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def verify_load_booking_endpoint(
-    load_id: int, payload: LoadNoteOnlyIn, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, payload: LoadNoteOnlyIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> LoadCommandResultOut:
-    result = verify_load_booking(actor=actor, load_id=load_id, note=payload.note)
+    result = verify_load_booking(
+        actor=actor, load_id=load_id, note=payload.note, expected_updated_at=payload.expected_updated_at
+    )
     return LoadCommandResultOut(**result.__dict__)
 
 
@@ -363,9 +371,11 @@ def verify_load_booking_endpoint(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def cancel_load_endpoint(
-    load_id: int, payload: LoadNoteOnlyIn, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, payload: LoadNoteOnlyIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> LoadCommandResultOut:
-    result = cancel_load(actor=actor, load_id=load_id, note=payload.note)
+    result = cancel_load(
+        actor=actor, load_id=load_id, note=payload.note, expected_updated_at=payload.expected_updated_at
+    )
     return LoadCommandResultOut(**result.__dict__)
 
 
@@ -375,7 +385,7 @@ def cancel_load_endpoint(
     dependencies=[Depends(require_role(*MUTATE_OPERATIONS))],
 )
 def log_load_communication_endpoint(
-    load_id: int, payload: LogCommunicationIn, actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, payload: LogCommunicationIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> LogCommunicationOut:
     """Manual communication-log entry (Streamlit's "Save Message /
     Driver Communication / Customer Note / Operational Note" buttons) -
@@ -459,7 +469,7 @@ def _validate_upload_or_raise(file: UploadFile) -> None:
     dependencies=[Depends(require_role(*DOCUMENT_MUTATE))],
 )
 def attach_load_document_endpoint(
-    load_id: int, file: UploadFile = File(...), actor: AuthenticatedActor = Depends(require_auth)
+    load_id: BigIntIdIn, file: UploadFile = File(...), actor: AuthenticatedActor = Depends(require_auth)
 ) -> DocumentUploadOut:
     """Accounting is included in this route's role gate (DOCUMENT_MUTATE,
     not MUTATE_OPERATIONS) because Permission.DOCUMENT_ATTACH grants

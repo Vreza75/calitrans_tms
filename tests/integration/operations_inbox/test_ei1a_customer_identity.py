@@ -93,6 +93,11 @@ class Env:
             """), {"b": booking, "n": container, "c": customer}).scalar_one()
 
     def post(self, intake, route, payload, role="dispatcher"):
+        # LC-01B.2: an operator acting now sends the target's current version
+        # (tests/version_support.py); a test that sets one keeps its own.
+        from tests.version_support import with_current_version
+
+        payload = with_current_version(self.engine, route, payload, intake)
         return self.client.post(f"/api/v1/work-items/{intake}/{route}", json=payload,
                                 headers=self.headers.get(role, {}))
 
