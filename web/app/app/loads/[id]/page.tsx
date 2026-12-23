@@ -18,10 +18,14 @@ import { EditForm } from "@/components/load-workspace/EditForm";
 import { NotesEditor } from "@/components/load-workspace/NotesEditor";
 import { QuickActions } from "@/components/load-workspace/QuickActions";
 import { TimelineTab } from "@/components/load-workspace/TimelineTab";
+import { ConflictNotice } from "@/components/ConflictNotice";
+import { type EntityId, parseEntityId } from "@/lib/api/identifiers";
 import { useLoadDetail } from "@/lib/api/useLoads";
 import type { LoadDetail } from "@/lib/api/types";
 import { collectionChannel, resourceChannel } from "@/lib/realtime/channels";
 import { useRealtimeChannels } from "@/lib/realtime/useRealtimeChannels";
+import { conflictKey } from "@/lib/state/conflictNotices";
+import { useOpenedSnapshot } from "@/lib/state/useOpenedVersion";
 
 const DETAIL_FIELDS: Array<[label: string, key: keyof LoadDetail]> = [
   ["Booking", "booking_number"],
@@ -55,9 +59,28 @@ const DETAIL_FIELDS: Array<[label: string, key: keyof LoadDetail]> = [
 const TABS = ["Detail", "Documents", "Communications", "Timeline"] as const;
 type Tab = (typeof TABS)[number];
 
+// LC-01B.2: the route id is kept as the exact decimal string (a BIGINT
+// above 2^53 must never pass through Number()), and the whole workspace is
+// mounted per load (`key`): navigating from one load to another resets
+// every edit, pinned version, open control and tab instead of carrying them
+// across.
 export default function LoadDetailPage() {
   const params = useParams<{ id: string }>();
-  const loadId = params.id;
+  const loadId = parseEntityId(params.id);
+  if (loadId === null) {
+    return (
+      <section>
+        <Link href="/app/loads">&larr; Back to Loads</Link>
+        <p role="alert" className="field-error">
+          &quot;{params.id}&quot; is not a valid load id.
+        </p>
+      </section>
+    );
+  }
+  return <LoadWorkspace key={loadId} loadId={loadId} />;
+}
+
+function LoadWorkspace({ loadId }: { loadId: EntityId }) {
   const [activeTab, setActiveTab] = useState<Tab>("Detail");
 
   const topics = ["loads", collectionChannel("document"), collectionChannel("dispatch_message")];
@@ -67,6 +90,11 @@ export default function LoadDetailPage() {
 
   const { data, isLoading, isError, error, isFetching } = useLoadDetail(loadId);
   const detailLoadId = data ? data.id : null;
+  // LC-01B.2: the version the operator opened the load at, for the
+  // page-level quick actions. Advanced by the operator's own successful
+  // writes; after a refused, stale request it adopts the refreshed version.
+  const opened = useOpenedSnapshot(data ? { version: data.updated_at } : null);
+  const onOwnWrite = (version: string | null | undefined) => opened.repin({ version: version ?? null });
 
   return (
     <section>
@@ -87,6 +115,8 @@ export default function LoadDetailPage() {
           Unable to load this record. {error instanceof Error ? error.message : ""}
         </p>
       )}
+
+      <ConflictNotice noticeKey={conflictKey("load", loadId)} />
 
       {data && detailLoadId !== null && (
         <>
@@ -118,9 +148,14 @@ export default function LoadDetailPage() {
                 </div>
               </dl>
 
-              <EditForm load={data} />
-              <NotesEditor load={data} />
-              <QuickActions load={data} />
+              <EditForm load={data} onOwnWrite={onOwnWrite} />
+              <NotesEditor load={data} onOwnWrite={onOwnWrite} />
+              <QuickActions
+                load={data}
+                openedVersion={opened.awaitingRefresh ? null : (opened.snapshot?.version ?? null)}
+                onOwnWrite={onOwnWrite}
+                onConflict={opened.rebaseAfterRefresh}
+              />
             </>
           )}
 

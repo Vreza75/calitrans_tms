@@ -312,17 +312,26 @@ DRAFT_EDITABLE_COLUMNS = {
 }
 
 
-def update_order_draft_fields(conversation_key: str, fields: dict[str, Any], *, authorize=None) -> bool:
-    """Whitelisted, dispatcher-confirmed draft field update. Returns False
-    if no matching draft row exists (caller decides whether that's a 404).
-    `authorize` (LC-01B.1) runs first inside the transaction."""
+def update_order_draft_fields(
+    conversation_key: str, fields: dict[str, Any], *, authorize=None, expected_updated_at=None
+) -> tuple[str, Any]:
+    """Whitelisted, dispatcher-confirmed draft field update. Returns
+    (outcome, new_version): "updated" with the draft's new updated_at,
+    "missing" when no draft row exists (or nothing editable was supplied),
+    or "stale" when `expected_updated_at` (LC-01B.2) no longer matches - the
+    caller decides 404 / 409. `authorize` (LC-01B.1) runs first inside the
+    transaction; the version guard is part of the UPDATE itself."""
     updates = {k: v for k, v in fields.items() if k in DRAFT_EDITABLE_COLUMNS}
     if not updates:
-        return False
+        return "missing", None
 
     set_clause = ", ".join(f"{column} = :{column}" for column in updates)
     params = dict(updates)
     params["conversation_key"] = conversation_key
+    version_guard = ""
+    if expected_updated_at is not None:
+        version_guard = " and updated_at = cast(:expected_updated_at as timestamptz)"
+        params["expected_updated_at"] = expected_updated_at
 
     with transaction() as conn:
         if authorize is not None:
@@ -336,12 +345,19 @@ def update_order_draft_fields(conversation_key: str, fields: dict[str, Any], *, 
                 set {set_clause},
                     dispatcher_confirmed_at = now(),
                     updated_at = now()
-                where conversation_key = :conversation_key
+                where conversation_key = :conversation_key{version_guard}
+                returning updated_at
                 """
             ),
             params,
-        )
-        return result.rowcount > 0
+        ).first()
+        if result is not None:
+            return "updated", result[0]
+        exists = conn.execute(
+            text("select 1 from order_intake_drafts where conversation_key = :conversation_key"),
+            {"conversation_key": conversation_key},
+        ).first()
+        return ("stale" if exists is not None else "missing"), None
 
 
 def get_order_draft(conversation_key: str) -> dict | None:
@@ -350,11 +366,13 @@ def get_order_draft(conversation_key: str) -> dict | None:
     (that authority stays in the existing pending-draft workflow)."""
     if not str(conversation_key or "").strip():
         return None
-    df = read_df(
+    # read_records, not read_df: exact driver values (LC-01B.2) - updated_at
+    # is a version token and must round-trip unchanged.
+    rows = read_records(
         "select * from order_intake_drafts where conversation_key = :conversation_key limit 1",
         {"conversation_key": conversation_key},
     )
-    return df.iloc[0].to_dict() if not df.empty else None
+    return rows[0] if rows else None
 
 
 def update_review_status(work_item_id: int, review_status: str, *, conn=None) -> None:

@@ -13,7 +13,7 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
-from application.exceptions import ConflictError
+from application.exceptions import ConflictError, NotFoundError, StaleVersionError
 from config import DOCUMENT_STORAGE_DIR, EDITABLE_COLUMNS, get_config_source, get_secret
 from utils.error_sanitizer import sanitize_message
 
@@ -792,8 +792,11 @@ class DispatchDatabaseClient:
         conn: Connection | None = None,
         created_by: str = "streamlit",
         expected_updated_at: Any = None,
-    ) -> None:
-        """Update editable columns on one loads row.
+    ) -> Any:
+        """Update editable columns on one loads row. Returns the row's new
+        `updated_at` (its version token after this write; None when nothing
+        was written), so a command can chain a second guarded write from the
+        version its own first write produced (LC-01B.2).
 
         `conn` is optional and defaults to None, so every existing caller
         keeps its current one-call-one-transaction behavior unchanged. Pass
@@ -840,7 +843,7 @@ class DispatchDatabaseClient:
             db_updates[db_column] = _clean_value(db_column, value)
 
         if not db_updates:
-            return
+            return None
 
         # Driver/truck assignment changes get their own audit trail even
         # when status doesn't change - previously these writes left no
@@ -859,6 +862,7 @@ class DispatchDatabaseClient:
             set {", ".join(f"{column} = :{column}" for column in db_updates)},
                 updated_at = now()
             {where_clause}
+            returning updated_at
             """
         )
         audit_sql = text(
@@ -881,7 +885,7 @@ class DispatchDatabaseClient:
                 parts.append(f"Truck Assigned '{old_truck or ''}' -> '{db_updates['truck_assigned'] or ''}'")
             return "; ".join(parts)
 
-        def _run(active_conn: Connection) -> None:
+        def _run(active_conn: Connection) -> Any:
             old_status = None
             old_driver = None
             old_truck = None
@@ -890,12 +894,16 @@ class DispatchDatabaseClient:
                 if old_row is not None:
                     old_status, old_driver, old_truck = old_row[0], old_row[1], old_row[2]
 
-            result = active_conn.execute(update_sql, params)
+            written = active_conn.execute(update_sql, params).first()
 
-            if expected_updated_at is not None and result.rowcount == 0:
-                raise ConflictError(
+            if expected_updated_at is not None and written is None:
+                exists = active_conn.execute(text("select 1 from loads where id = :id"), {"id": row_id}).first()
+                if exists is None:
+                    raise NotFoundError(f"Load {row_id} not found.")
+                raise StaleVersionError(
                     f"Load {row_id} was updated by someone else since you loaded it. Reload and try again."
                 )
+            new_version = written[0] if written is not None else None
 
             status_changed = "status" in db_updates and db_updates["status"] != old_status
             assignment_note = _assignment_note(old_driver, old_truck) if assignment_columns_touched else ""
@@ -925,13 +933,13 @@ class DispatchDatabaseClient:
                         "created_by": created_by,
                     },
                 )
+            return new_version
 
         if conn is not None:
-            _run(conn)
-            return
+            return _run(conn)
 
         with get_engine(get_secret("DATABASE_URL")).begin() as own_conn:
-            _run(own_conn)
+            return _run(own_conn)
 
     def attach_file_to_row(self, row_id: int, uploaded_file, source: str = "streamlit") -> None:
         storage_dir = Path(DOCUMENT_STORAGE_DIR)

@@ -332,8 +332,8 @@ zero behavior change; `tests/test_api_auth.py` passes unmodified.
    login.
 3. `STREAMLIT_AUTH_DEV_MODE` and `API_AUTH_DEV_MODE` are ignored since
    LC-01B.1; remove them from environment/secrets if present.
-4. Before deploying LC-01B.1: confirm whether any production caller uses a
-   static `API_AUTH_TOKENS` token for a human operational command. Those
-   calls are refused from LC-01B.1 on (unresolved pre-merge gate B1).
+4. Static `API_AUTH_TOKENS` tokens cannot run human operational commands
+   from LC-01B.1 on. Gate B1 (production static-token usage) was closed on
+   the owner's confirmation on 2026-12-22.
 5. Add `bcrypt` to whatever environment installs `requirements.txt`
    (already added there; nothing extra needed if deploying from this repo).

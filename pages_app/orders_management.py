@@ -7,7 +7,7 @@ import streamlit as st
 
 from application.auth.models import AuthenticatedActor
 from application.auth.permissions import Permission, has_permission
-from application.exceptions import AuthorizationError, ConflictError
+from application.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from application.loads.commands import (
     cancel_load,
     mark_load_missing_info,
@@ -602,8 +602,12 @@ def _render_order_detail_editor(
         }
 
         try:
-            update_load_fields(actor=principal, load_id=selected_row_id, updates=updates)
-        except AuthorizationError as exc:
+            # LC-01B.2: guarded by the version this editor was opened from.
+            update_load_fields(
+                actor=principal, load_id=selected_row_id, updates=updates,
+                expected_updated_at=selected_load.get("updated_at"),
+            )
+        except (AuthorizationError, ConflictError, NotFoundError, ValidationError) as exc:
             st.error(str(exc))
         else:
             st.session_state.pop("orders_management_selected_row_id", None)
@@ -627,8 +631,9 @@ def _render_order_detail_editor(
                     actor=principal,
                     load_id=selected_row_id,
                     note=notes.strip() or "Missing information requested from customer.",
+                    expected_updated_at=selected_load.get("updated_at"),
                 )
-            except AuthorizationError as exc:
+            except (AuthorizationError, ConflictError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
             else:
                 st.session_state.pop("orders_management_selected_row_id", None)
@@ -650,8 +655,9 @@ def _render_order_detail_editor(
                     load_id=selected_row_id,
                     note=notes.strip()
                     or "Order reviewed and booking verified. Next action: verify booking with Port Houston.",
+                    expected_updated_at=selected_load.get("updated_at"),
                 )
-            except AuthorizationError as exc:
+            except (AuthorizationError, ConflictError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
             else:
                 st.session_state.pop("orders_management_selected_row_id", None)
@@ -668,8 +674,10 @@ def _render_order_detail_editor(
             disabled=not can_cancel,
         ):
             try:
-                cancel_load(actor=principal, load_id=selected_row_id)
-            except AuthorizationError as exc:
+                cancel_load(
+                    actor=principal, load_id=selected_row_id, expected_updated_at=selected_load.get("updated_at")
+                )
+            except (AuthorizationError, ConflictError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
             else:
                 st.session_state.pop("orders_management_selected_row_id", None)
@@ -819,7 +827,7 @@ def _render_ready_to_dispatch_panel(
             )
         except AuthorizationError as exc:
             st.error(str(exc))
-        except ConflictError as exc:
+        except (ConflictError, NotFoundError, ValidationError) as exc:
             st.error(str(exc))
         else:
             if result.ok:

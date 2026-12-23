@@ -250,6 +250,8 @@ test("Link sends the typed BIGINT load ID exactly and links only that load", asy
   await expect(button).toBeDisabled();
 
   await input.fill(data.target);
+  // LC-01B.2: Link waits until the selected target's version is known.
+  await expect(page.getByTestId("link-target")).toContainText(`Load #${data.target}`);
   const linkPath = `/api/v1/work-items/${data.intake}/link-load`;
   const request = page.waitForRequest((r) => r.url().endsWith(linkPath) && r.method() === "POST");
   const response = page.waitForResponse((r) => r.url().endsWith(linkPath) && r.request().method() === "POST");
@@ -260,7 +262,9 @@ test("Link sends the typed BIGINT load ID exactly and links only that load", asy
   console.log(`link-load request ${body}`);
   console.log(`database after ${JSON.stringify(after)}`);
 
-  expect(body).toBe(`{"load_id":"${data.target}"}`);
+  // The exact decimal string (never a rounded JSON number), with the target
+  // load's version as it was when the operator selected it (LC-01B.2).
+  expect(body).toMatch(new RegExp(`^\\{"load_id":"${data.target}","expected_updated_at":"[^"]+"\\}$`));
   expect(result.status()).toBe(200);
   expect(after.intake_matched_load_id).toBe(data.target);
   await expect(page.getByText(`Matched to Load #${data.target}.`)).toBeVisible();

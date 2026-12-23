@@ -263,6 +263,7 @@ def get_work_item_detail(work_item_id: int) -> WorkItemDetail:
             container_number=draft_row.get("container_number"),
             container_qty=draft_row.get("container_qty"),
             service_flow=draft_row.get("service_flow"),
+            updated_at=draft_row.get("updated_at"),
         )
         if draft_row
         else OrderDraftSummary(exists=False)

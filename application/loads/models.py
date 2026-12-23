@@ -10,6 +10,8 @@ class TransitionResult:
     reason: str
     status: str
     closeout_stage: str
+    # LC-01B.2: the load's version token after this write.
+    updated_at: Any = None
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,8 @@ class LoadCommandResult:
     load_id: int
     status: str = ""
     reason: str = ""
+    # LC-01B.2: the load's version token after this write.
+    updated_at: Any = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,7 @@ class ReadyToDispatchResult:
     status: str = ""
     sms_status: str = ""
     reason: str = ""
+    updated_at: Any = None  # LC-01B.2: the load's version token after this write
 
 
 @dataclass(frozen=True)

@@ -94,12 +94,17 @@ export function useSaveLoadNote(loadId: string | number) {
   });
 }
 
+// LC-01B.2: each quick action sends the load version the operator opened;
+// a 409 refreshes the load so they see what changed.
 function useStatusQuickAction(loadId: string | number, action: "mark-missing-info" | "verify-booking" | "cancel") {
   const invalidate = useInvalidateLoadWorkspace(loadId);
   return useMutation({
-    mutationFn: (payload: LoadNoteOnlyRequest = { note: "" }) =>
+    mutationFn: (payload: LoadNoteOnlyRequest) =>
       apiClient.post<LoadCommandResult>(`/api/v1/loads/${loadId}/${action}`, payload),
     onSuccess: () => invalidate("fields"),
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) invalidate("fields");
+    },
   });
 }
 

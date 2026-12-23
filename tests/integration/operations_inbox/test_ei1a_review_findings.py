@@ -26,6 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from tests.version_support import current_load_version
 from api.main import app
 from tests.integration.operations_inbox.test_ei1a_customer_identity import _booking, env  # noqa: F401
 from tests.integration.operations_inbox.test_ei1a_raw_customer_evidence import (
@@ -213,7 +214,12 @@ def test_f2_persisted_document_label_is_kept_beside_raw_email_evidence(env, tmp_
 
 def test_f3_concurrent_updates_of_one_load_serialize_without_deadlock(env, tmp_path, monkeypatch):
     """Both commands are held right after the ownership check (where the old
-    FOR SHARE lock let both proceed and then deadlock on the write)."""
+    FOR SHARE lock let both proceed and then deadlock on the write).
+
+    LC-01B.2: both operators opened the load at the same version, so the
+    commands still serialize without a deadlock, but only the first writes;
+    the second is refused as stale (409) with no write. Before LC-01B.2 both
+    returned 200 and the last writer won."""
     from application.work_items import email_matching
 
     env.customer(SPACE_B)
@@ -235,11 +241,13 @@ def test_f3_concurrent_updates_of_one_load_serialize_without_deadlock(env, tmp_p
 
     monkeypatch.setattr(email_matching, "require_load_ownership", held)
     results = {}
+    version = current_load_version(env.engine, load_b)
 
     def run(index):
         response = TestClient(app).post(
             f"/api/v1/work-items/{intakes[index]}/update-load", headers=env.headers["dispatcher"],
-            json={"load_id": load_b, "approved_fields": {"Warehouse": f"Dock {index}"}, "fill_blank_only": False})
+            json={"load_id": load_b, "approved_fields": {"Warehouse": f"Dock {index}"}, "fill_blank_only": False,
+                  "expected_updated_at": version})
         results[index] = (response.status_code, response.text)
 
     threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
@@ -247,12 +255,13 @@ def test_f3_concurrent_updates_of_one_load_serialize_without_deadlock(env, tmp_p
         thread.start()
     for thread in threads:
         thread.join(60)
-    assert sorted(status for status, _ in results.values()) == [200, 200], results
+    assert sorted(status for status, _ in results.values()) == [200, 409], results
+    winner = next(index for index, (status, _) in results.items() if status == 200)
     with env.engine.connect() as conn:
         warehouse = conn.execute(text("select warehouse from loads where id = :i"), {"i": load_b}).scalar_one()
         communications = conn.execute(text("select count(*) from load_communications where load_id = :i"),
                                       {"i": load_b}).scalar_one()
-    assert warehouse in {"Dock 0", "Dock 1"} and communications == 2
+    assert warehouse == f"Dock {winner}" and communications == 1
 
 
 # --- F4: contradictory labels are not actionable matches --------------------

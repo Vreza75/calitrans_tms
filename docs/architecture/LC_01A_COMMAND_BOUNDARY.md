@@ -1,6 +1,6 @@
 # LC-01A: Operational command-boundary design
 
-**Initiative:** LOAD-LIFECYCLE-01. **Base:** `d31679f004fce8c4a3eea9f430c896b55bc576e8` (master after PR #39). **Status:** design closed (LC-01A-DESIGN-CLOSURE, 2026-12-21), with owner decisions recorded below. **LC-01B.1 implemented** on branch `feat/lc-01b-1-authorization` (see section 0); LC-01B.2 and LC-01B.3 not started. **References:** LOAD-LIFECYCLE-01A assessment, [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md), PR #39.
+**Initiative:** LOAD-LIFECYCLE-01. **Base:** `d31679f004fce8c4a3eea9f430c896b55bc576e8` (master after PR #39). **Status:** design closed (LC-01A-DESIGN-CLOSURE, 2026-12-21), with owner decisions recorded below. **LC-01B.1 merged** (PR #40, squash `c819caf`; see section 0). **LC-01B.2 implemented** on branch `feat/lc-01b-2-identifiers-concurrency` (see section 0A). LC-01B.3 not started. **References:** LOAD-LIFECYCLE-01A assessment, [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md), PR #39.
 
 ## Decisions
 
@@ -112,13 +112,72 @@ These write without passing through a human command. LC-01B.1 does not change or
 
 ### 0.4 Deployment limitations and gates
 
-- **B1 (unresolved, pre-merge):** production `API_AUTH_TOKENS` usage is unknown and was not inspected. From LC-01B.1 on, every static-token identity is refused by every human command. The owner must confirm which configured entries exist (actor name and role only, never the token) and that none performs human operational writes before merge.
+- **B1 (closed, owner-confirmed 2026-12-22; see 0A.5):** from LC-01B.1 on, every static-token identity is refused by every human command. Production configuration was not inspected; the closure is the owner's confirmation.
 - **Every existing session ends at deployment (P2-01).** API session tokens and Streamlit session cookies issued before this change carry no account id and are rejected, not upgraded; in-memory Streamlit principals without an id are dropped. Every user signs in once more. Tokens issued after deployment carry the id.
 - **Email changes:** a session whose account's email no longer matches the session's actor is refused (fail closed). The repository has no email-change path today; if one is added, affected users sign in again.
 - **Read paths are not account-bound:** read routes and `/me` still accept a valid session token for a deleted or disabled account until it expires (12 hours), with the token's historical role, and `/me` looks up the display name by email (after email reuse it shows the new account's name). No write is possible: every human command refuses such a session. Unchanged from the reviewed head; outside the command-authorization scope.
 - **Local development and QA** need a synthetic account (`scripts/create_admin_user.py`). Any environment that relied on `API_AUTH_DEV_MODE` or `STREAMLIT_AUTH_DEV_MODE` now gets a login screen or 401.
 - **Promotion needs a fresh session:** the session role is still checked first, so a promoted account must sign in again to use its new permission. Demotion and disablement take effect on the next command.
 - **No account cache:** each human command adds one indexed, share-locked `app_users` read inside its existing or new transaction.
+
+## 0A. LC-01B.2 implementation status
+
+LC-01B.2 delivers exact load identifiers and the mandatory concurrency contracts from the section 3.3 matrix. **No migration** (the existing `updated_at` triggers are the version tokens; M-02 stays optional), no LC-01B.3 request ledger, no new state-transition rules, no new Streamlit functionality. Base `c819cafe7a453e812778e38b38aed13c10096ff6`.
+
+### 0A.1 What changed
+
+- **Version tokens** (`application/common/versions.py`): `require_version` rejects a missing token (None, blank, NaT) as a `ValidationError` (422); `lock_load_at_version` compares `updated_at = cast(:expected as timestamptz)` under the load row lock. The token is opaque: compared only for equality, by PostgreSQL, inside the write's own transaction.
+- **`StaleVersionError`** (`application/exceptions.py`) is a `ConflictError` (still 409; every existing handler unchanged). The API marks it `details.reason = "stale_version"`, so a client shows "refreshed, review and try again" only for a stale view and never for a business refusal (invalid transition, customer authority, ambiguity).
+- **Writes return their new version** (`update_row_fields ... returning updated_at`, `apply_transition`, the draft update), so a Streamlit page can chain an assignment and a transition, and the web re-pins after its own write.
+- **Lock order kept (EI-1A).** For `update_load_from_work_item` and `link_work_item_to_load` the target-load version is checked *after* the email guard, so the order stays intake row, customer master, then load row. An unknown load is still 404 before any customer decision.
+- **Exact identifiers:** every load id in requests (path parameters, `BigIntIdIn`) and responses (`BigIntIdOut`) is a canonical decimal string. The load read projections (`list_loads_page`, `get_load_detail_row`, timeline, communications, `list_loads`, `get_load`, `get_order_draft`) moved from `read_df` (pandas float promotion) to `read_records`. Web types regenerated; the web keeps ids as `EntityId` strings (`parseEntityId` on the route).
+- **Web:** versions are pinned when the operator opens a control or selects a record (`lib/state/useOpenedVersion.ts`, `lib/state/usePinnedLoadVersion.ts`), never swapped by a realtime refresh. After a stale refusal the control waits for the refreshed record before allowing a retry. Explanations persist per record in `sessionStorage` (`lib/state/conflictNotices.ts`, `components/ConflictNotice.tsx`) across refresh, remount and reload. The load workspace is mounted per load id and the inbox detail per work item (`key`), so nothing carries between records. The inbox shows the target load it will write to (`TargetLoadPreview`).
+- **Streamlit:** the governed callers in `dispatch_board.py` and `orders_management.py` pass `selected_load.get("updated_at")` (a full-precision pandas `Timestamp` from `rows_to_dataframe()`) and show conflicts as errors. No UI change.
+
+### 0A.2 Command coverage matrix
+
+All 16 matrix rows (15 functions; `transition_load` serves two). "Required" means a keyword-only parameter with no default and a required API field; a missing value is 422 before any transaction; a stale value is 409 `stale_version` with nothing written.
+
+| # | Command | Contract | Checked where (inside the write transaction) | Callers adapted | Tests |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `transition_load` (status) | `expected_status`, `expected_updated_at` | `apply_transition`: version and raw status compared under the load row lock | API, Streamlit, web `TransitionMenu` | U1, U2, P1-P5, P9, W1, W2 |
+| 2 | `transition_load` (assignment) | `expected_driver`, `expected_truck`, `expected_updated_at` | same, assignment compared under the lock | API `assign-driver`, web `AssignDriverDialog` | U1, U2, P1-P5, W1, W2 |
+| 3 | `update_dispatch_assignment` | `expected_driver`, `expected_truck`, `expected_updated_at` | locked assignment read, then guarded `update_row_fields` | Streamlit | U1, P7, P9 |
+| 4 | `update_load_fields` | `expected_updated_at` | guarded `update_row_fields` (`... and updated_at = :expected`) | API, Streamlit, web `EditForm` | U1, P1-P4, P8 |
+| 5 | `save_load_note` | `expected_updated_at` | guarded `update_row_fields` | API, web `NotesEditor` | U1, P1-P3, P6 |
+| 6 | `mark_load_missing_info` | `expected_updated_at` | guarded `update_row_fields` | API, Streamlit, web `QuickActions` | U1, P1-P3 |
+| 7 | `verify_load_booking` | `expected_updated_at` | guarded `update_row_fields` | API, Streamlit, web `QuickActions` | U1, P1-P3, W1 |
+| 8 | `cancel_load` | `expected_updated_at` | guarded `update_row_fields` | API, Streamlit, web `QuickActions` | U1, P1-P3 |
+| 9 | `mark_load_ready_to_dispatch` | `expected_updated_at` | guarded `update_row_fields` before any SMS outbox write | Streamlit | U1, P7 |
+| 10 | `apply_legacy_status_update` | `expected_updated_at` | guarded `update_row_fields` | Streamlit | U1, P7 |
+| 11 | `save_dispatch_progress` | `expected_updated_at` | guarded `_update_load_extra_fields` (`... and updated_at = cast(...)`) | Streamlit | U1, U3 (see limitation L1) |
+| 12 | `mark_load_ready_for_billing` | `expected_updated_at` | guarded `update_row_fields` | Streamlit | U1, P7 |
+| 13 | `update_load_from_work_item` | `expected_updated_at` of the target load | `lock_load_at_version` after the EI-1A email guard | API, web `WorkItemDetail` | U1, P1-P3, EI suites, W1 |
+| 14 | `link_work_item_to_load` | `expected_updated_at` of the target load | `lock_load_at_version` (share) after the EI-1A email guard | API, web `WorkItemDetail` | U1, P1-P3, EI suites, W1, W3 |
+| 15 | `close_work_item` | `expected_review_status` | work-item row locked, status compared | API, web `WorkItemDetail` | U1, P1, P2 |
+| 16 | `update_order_draft` | `expected_updated_at` (draft) | guarded draft `UPDATE ... returning updated_at` | API | U1, P1, P2 |
+
+Tests: **U1** `tests/test_lc01b2_contracts.py` (signature guard, OpenAPI required fields, exact-id path and response schemas, stale marker); **U2** the command unit suites; **U3** the mocked `save_dispatch_progress` guard; **P1-P8** `tests/integration/operations_inbox/test_lc01b2_concurrency.py` on disposable PostgreSQL: P1 missing → 422 and P2 stale → 409 `stale_version`, each with an unchanged snapshot; P3 current → 200; P4 competing writers (5 rounds per command class); P5 "matching state is not proof" (stale cancel of a cancelled load, stale transition to the current status, stale same-driver assignment, close retry); P6 200 chained and 8 × 25 concurrent writes give distinct versions; P7 Streamlit-only commands refuse missing and stale versions; P8 the Streamlit page frame's `Timestamp` round trip; P9 the Streamlit assignment-then-transition chain from the returned version. **W1** `web/e2e/lc01b2-version-isolation.spec.ts` (desktop and phone); **W2** `web/tests/lc01b2-version-pinning.test.tsx`; **W3** `web/e2e/web-inbox-nullable-live.spec.ts` (live). **EI suites:** the EI-1A integration suites now send the current target version.
+
+### 0A.3 Behaviour changes to note
+
+- Two operators who opened a load at the same version can no longer both succeed: the second is refused (409) with no write. `test_f3_concurrent_updates_of_one_load_serialize_without_deadlock` and `test_concurrent_same_customer_updates_converge` now assert `[200, 409]`. Before LC-01B.2 both returned 200 and the last writer won.
+- A retry after a successful state update is refused as stale, never reported as success (decision 4).
+- Every API request to the 16 commands without its contract field is 422. Clients must send the version they displayed.
+
+### 0A.4 Limitations
+
+- **L1 `save_dispatch_progress` schema drift (pre-existing):** no repository migration creates `loads.current_location`, `eta`, `live_load_status`, `live_unload_status` or `last_driver_update`, so this command cannot run on a disposable database built from the repository schema. Its version guard is certified by a unit test with a mocked connection (U3) and its missing-version refusal on PostgreSQL (P7); the stale case on PostgreSQL is skipped with this reason. Resolving the drift needs a migration and owner approval; none was made.
+- **L2** Timestamp versions are equality-only and not monotonic; two writes collide only if their transactions start in the same microsecond (section 3.1). M-02 stays optional.
+- **L3** Read paths stay unaccount-bound (AUTH-READ-01, below).
+- **L4** The Streamlit pages hold the frame they rendered; a stale page is refused with the conflict message and the operator refreshes. No Streamlit UI was added.
+
+### 0A.5 Gates and follow-ups
+
+- **Gate B1: closed (owner-confirmed, 2026-12-22).** The owner confirmed the production static-token question for LC-01B.1. The earlier read-only assessment had found no repository evidence either way; this record rests on the owner's confirmation, not on inspection of production configuration.
+- **AUTH-READ-01 (separate follow-up):** read routes and `/me` are not account-bound (section 0.4). Not part of LC-01B.2.
+- **Residual static coverage guard P3 (separate follow-up):** the remaining P3 limitation of `tests/test_lc01b1_command_coverage.py` from the PR #40 review. LC-01B.2 adds a separate signature guard for its contracts and does not change that guard.
+- **Correction:** section 5 previously listed 8 Streamlit callers of `close_work_item`. Those calls are the UI helper `ui_components/operations_inbox_state.close_work_item(st.session_state)`, not the command; the command's only production caller is the API.
 
 ## 1. Command inventory
 
@@ -210,7 +269,7 @@ Conclusion: no first-party code depends on a static token for mutations. Any con
 
 Conclusion: `updated_at` is a valid **equality** version token. It must stay opaque: never parsed, compared by order, or reformatted.
 
-There is a related exact-ID hazard. `get_load_detail_row` uses `read_df`, and pandas turns nullable BIGINT columns into floats. LC-01B.2 moves it to `read_records`.
+There is a related exact-ID hazard. `get_load_detail_row` used `read_df`, and pandas turns nullable BIGINT columns into floats. LC-01B.2 moved it and the other load read projections to `read_records` (section 0A.1).
 
 A strictly monotonic version (a `row_version bigint` incremented by the trigger) is optional migration M-02, not required.
 
@@ -297,7 +356,7 @@ If M-01 is not approved, LC-01B.3 is limited to deterministic event keys and cer
 
 - `dispatch_board.py`: `transition_load`, `update_dispatch_assignment`, `apply_legacy_status_update`, `save_dispatch_progress`, `mark_load_ready_for_billing`, `log_dispatch_communication` (5), `attach_load_document`;
 - `orders_management.py`: `update_load_fields`, `mark_load_missing_info`, `verify_load_booking`, `cancel_load`, `mark_load_ready_to_dispatch`;
-- `operations_inbox.py`, `operations_inbox_state.py`, `email_imports.py`: `close_work_item` (8);
+- ~~`operations_inbox.py`, `operations_inbox_state.py`, `email_imports.py`: `close_work_item` (8)~~ corrected in 0A.5: these are the UI helper, not the command;
 - `documents.py`: `attach_load_document`.
 
 The direct `update_row_fields` writes are left as they are until LC-02 and LC-03 remove them.
@@ -333,14 +392,14 @@ The direct `update_row_fields` writes are left as they are until LC-02 and LC-03
 | Durable keys | `ux_loads_source_intake_id`; source movement unique index; `ON CONFLICT (idempotency_key)` in `domain_event_repo`, `outbox_repo`, `worker_job_repo` |
 | Exact IDs | `BigIntIdIn` and `BigIntIdOut`; `read_records`; web `EntityId` |
 | Service identity | `system:inbox-scheduler` and `system:inbox-worker`; worker and outbox claim fencing |
-| Errors | `AuthorizationError` → 403, `ConflictError` → 409, `ValidationError` and `PydanticCustomError` → 422 |
+| Errors | `AuthorizationError` → 403, `ConflictError` → 409 (`StaleVersionError` adds `details.reason = "stale_version"`), `ValidationError` and `PydanticCustomError` → 422 |
 | Tests | `tests/integration/operations_inbox/harness.py` (disposable PostgreSQL, synthetic accounts); live browser specs |
 
 ## 8. Blockers and open decisions
 
 | ID | Item | Effect | Needed from |
 | --- | --- | --- | --- |
-| B1 | Production `API_AUTH_TOKENS` entries (actor and role only) | **Every** static-token entry loses human-command access in LC-01B.1, even one whose actor matches an account | Owner, before LC-01B.1 merges (**unresolved**) |
+| B1 | Production `API_AUTH_TOKENS` entries (actor and role only) | **Every** static-token entry loses human-command access in LC-01B.1, even one whose actor matches an account | **Closed:** owner-confirmed 2026-12-22 |
 | B2 | Dev mode read-only access | **Resolved:** removed entirely in LC-01B.1 (task scope item 5) | Done |
 | B3 | M-01 approval | Gates LC-01B.3 append and delivery protection | Owner |
 | B4 | M-03 approval | Gates LC-04 | Owner |

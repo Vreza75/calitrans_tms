@@ -2,9 +2,12 @@
 
 import { useState } from "react";
 
+import { isStaleConflict } from "@/components/ConflictNotice";
 import { ApiError } from "@/lib/api/client";
 import { useOperationalStages, useTransitionLoad } from "@/lib/api/useDispatch";
 import type { LoadListItem } from "@/lib/api/types";
+import { conflictKey, useConflictNotice } from "@/lib/state/conflictNotices";
+import { useOpenedSnapshot } from "@/lib/state/useOpenedVersion";
 
 type Props = {
   load: LoadListItem;
@@ -26,20 +29,44 @@ export function TransitionMenu({ load, onClose }: Props) {
   const [overrideTarget, setOverrideTarget] = useState("");
   const [overrideReason, setOverrideReason] = useState("");
   const [showOverride, setShowOverride] = useState(false);
+  // LC-01B.2: the status and version the operator saw when this menu
+  // opened; the offered next stage is derived from that status too, so the
+  // button and the request always agree.
+  const { snapshot, rebaseAfterRefresh, awaitingRefresh } = useOpenedSnapshot({
+    version: load.updated_at,
+    status: load.status,
+  });
+  const notice = useConflictNotice(conflictKey("load", load.id));
+  const openedStatus = snapshot?.status ?? load.status;
+  const ready = Boolean(snapshot?.version) && !awaitingRefresh;
 
   const stages = stageData?.stages ?? [];
-  const currentIndex = stages.indexOf(load.status);
+  const currentIndex = stages.indexOf(openedStatus);
   const nextStage = currentIndex >= 0 && currentIndex + 1 < stages.length ? stages[currentIndex + 1] : null;
 
   function advanceTo(newStatus: string, options: { override?: boolean; overrideReason?: string } = {}) {
+    if (!snapshot?.version || awaitingRefresh) return;
     transition.mutate(
       {
         new_status: newStatus,
         note: "",
         override: options.override ?? false,
         override_reason: options.overrideReason ?? "",
+        expected_status: snapshot.status,
+        expected_updated_at: snapshot.version,
       },
-      { onSuccess: onClose },
+      {
+        onSuccess: () => {
+          notice.clear();
+          onClose();
+        },
+        onError: (error) => {
+          if (isStaleConflict(error)) {
+            notice.set(error.message);
+            rebaseAfterRefresh();
+          }
+        },
+      },
     );
   }
 
@@ -53,7 +80,7 @@ export function TransitionMenu({ load, onClose }: Props) {
     <div className="dispatch-dialog" aria-label={`Transition load ${load.booking_number}`}>
       {isLoadingStages && <p role="status">Loading valid stages...</p>}
 
-      {transition.isError && (
+      {transition.isError && !isStaleConflict(transition.error) && (
         <p role="alert" className="field-error">
           {transition.error instanceof ApiError ? transition.error.message : "Unable to transition this load."}
         </p>
@@ -62,12 +89,12 @@ export function TransitionMenu({ load, onClose }: Props) {
       {!showOverride && (
         <div className="dispatch-dialog__actions">
           {nextStage && (
-            <button type="button" disabled={transition.isPending} onClick={() => advanceTo(nextStage)}>
+            <button type="button" disabled={transition.isPending || !ready} onClick={() => advanceTo(nextStage)}>
               {transition.isPending ? "Updating..." : `Advance to "${nextStage}"`}
             </button>
           )}
-          {load.status !== CANCELLED_STATUS && (
-            <button type="button" disabled={transition.isPending} onClick={() => advanceTo(CANCELLED_STATUS)}>
+          {openedStatus !== CANCELLED_STATUS && (
+            <button type="button" disabled={transition.isPending || !ready} onClick={() => advanceTo(CANCELLED_STATUS)}>
               Cancel Load
             </button>
           )}
@@ -110,7 +137,7 @@ export function TransitionMenu({ load, onClose }: Props) {
             <button type="button" onClick={() => setShowOverride(false)} disabled={transition.isPending}>
               Back
             </button>
-            <button type="submit" disabled={!overrideTarget || !overrideReason.trim() || transition.isPending}>
+            <button type="submit" disabled={!overrideTarget || !overrideReason.trim() || transition.isPending || !ready}>
               {transition.isPending ? "Updating..." : "Confirm Override"}
             </button>
           </div>

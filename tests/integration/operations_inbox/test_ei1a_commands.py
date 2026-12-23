@@ -9,6 +9,7 @@ from sqlalchemy import event, text
 
 from services.load_matching_service import record_customer_provenance
 
+from tests.version_support import current_load_version
 from api.main import app
 from application.auth.password import hash_password
 from db_client import get_engine
@@ -93,10 +94,12 @@ def test_email_commands_fail_closed_and_authorized_controls_persist(monkeypatch)
         update = intake("Booking Number: QA-EI1A-123\nCustomer: Synthetic EI Shipper")
         before_update = snapshot()
         payload = {"load_id": load_id + 1000, "approved_fields": {"Warehouse": "Synthetic Dock"}}
+        payload["expected_updated_at"] = current_load_version(engine, payload["load_id"])
         rejected = client.post(f"/api/v1/work-items/{update}/update-load", json=payload, headers=headers)
         assert rejected.status_code == 409
         assert snapshot() == before_update
         payload["load_id"] = load_id
+        payload["expected_updated_at"] = current_load_version(engine, load_id)
         updated = client.post(f"/api/v1/work-items/{update}/update-load", json=payload, headers=headers)
         assert updated.status_code == 200, updated.text
         with engine.connect() as conn:

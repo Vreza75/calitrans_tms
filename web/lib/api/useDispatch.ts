@@ -74,5 +74,10 @@ export function useTransitionLoad(loadId: string | number) {
     mutationFn: (payload: TransitionLoadRequest) =>
       apiClient.post<TransitionResult>(`/api/v1/loads/${loadId}/transition`, payload),
     onSuccess: invalidate,
+    // LC-01B.2: a stale status or version (409) - refresh so the board
+    // shows the load's current state.
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) invalidate();
+    },
   });
 }

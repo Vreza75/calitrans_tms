@@ -145,7 +145,9 @@ def update_work_item_draft(
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> UpdateOrderDraftOut:
     detail = get_work_item_detail(work_item_id)
-    result = update_order_draft(detail.conversation_key, payload.fields, actor=actor)
+    result = update_order_draft(
+        detail.conversation_key, payload.fields, actor=actor, expected_updated_at=payload.expected_updated_at
+    )
     return UpdateOrderDraftOut(**result.__dict__)
 
 
@@ -178,6 +180,7 @@ def update_load(
         payload.load_id,
         payload.approved_fields,
         actor=actor,
+        expected_updated_at=payload.expected_updated_at,
         fill_blank_only=payload.fill_blank_only,
     )
     return UpdateLoadOut(
@@ -198,7 +201,9 @@ def close_work_item(
     payload: CloseWorkItemIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> CommandResultOut:
-    result = work_item_commands.close_work_item(work_item_id, actor=actor, reason=payload.reason)
+    result = work_item_commands.close_work_item(
+        work_item_id, actor=actor, reason=payload.reason, expected_review_status=payload.expected_review_status
+    )
     return CommandResultOut(**result.__dict__)
 
 
@@ -212,7 +217,9 @@ def link_work_item_to_load(
     payload: LinkLoadIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> CommandResultOut:
-    result = work_item_commands.link_work_item_to_load(work_item_id, payload.load_id, actor=actor)
+    result = work_item_commands.link_work_item_to_load(
+        work_item_id, payload.load_id, actor=actor, expected_updated_at=payload.expected_updated_at
+    )
     return CommandResultOut(**result.__dict__)
 
 

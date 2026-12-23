@@ -1,5 +1,17 @@
 # Session Handoff
 
+## LC-01B.2 Exact identifiers and mandatory concurrency (2026-12-22)
+
+Branch `feat/lc-01b-2-identifiers-concurrency` from master `c819caf` (PR #40 squash). Design, coverage matrix and limitations: [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md), section 0A.
+
+- All 16 matrix rows (15 commands) require their contract: `expected_updated_at`, plus `expected_status` (transition) or the expected driver and truck (assignment); `close_work_item` requires `expected_review_status`. Missing → 422 before any transaction; stale → 409 with `details.reason = "stale_version"` (`StaleVersionError`, a `ConflictError`) and no write. Checked inside the write transaction; the inbox target-load check runs after the EI-1A email guard to keep its lock order.
+- `updated_at` is the version token (existing triggers). **No migration.**
+- Load ids are exact decimal strings in every request and response; the load read projections use `read_records`. Web types regenerated.
+- Web pins versions when a record is opened or selected, keeps stale explanations per record across refresh and reload, and mounts record state per id. Streamlit callers pass the frame's `updated_at`; no new Streamlit functionality.
+- Behaviour change: two writers at the same version → `[200, 409]` (F3 and the same-customer convergence test updated).
+- Limitation: `save_dispatch_progress` columns have no repository migration (pre-existing drift), so its stale case is certified with a mocked connection only.
+- **Gate B1 closed** on the owner's confirmation. **AUTH-READ-01** and the **residual static coverage guard P3** stay separate follow-ups.
+
 ## LC-01B.1 Shared current-account authorization (2026-12-21)
 
 Branch `feat/lc-01b-1-authorization` from master `d31679f` (PR #39 merge). Design and coverage matrix: [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md), section 0.

@@ -4,11 +4,13 @@ import { useRef, useState } from "react";
 
 import { useAuth } from "@/lib/auth/AuthContext";
 import { ApiError } from "@/lib/api/client";
+import { conflictKey, useConflictNotice } from "@/lib/state/conflictNotices";
 import { useSaveLoadNote } from "@/lib/api/useLoadWorkspace";
 import type { LoadDetail } from "@/lib/api/types";
 
 type Props = {
   load: LoadDetail;
+  onOwnWrite?: (version: string | null | undefined) => void;
 };
 
 // P1 fix: `edit` is null when untouched (displays the live server
@@ -23,8 +25,9 @@ type Props = {
 // 409 would silently become a pass-through overwrite of someone else's
 // save (see EditForm's matching comment). Cleared only on a successful
 // save or an explicit discard-and-reload.
-export function NotesEditor({ load }: Props) {
+export function NotesEditor({ load, onOwnWrite }: Props) {
   const { hasPermission } = useAuth();
+  const notice = useConflictNotice(conflictKey("load", load.id));
   const saveNote = useSaveLoadNote(load.id);
   const [edit, setEdit] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
@@ -42,16 +45,23 @@ export function NotesEditor({ load }: Props) {
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (edit === null || saveNote.isPending) return;
+    const version = baseVersionRef.current ?? load.updated_at;
+    if (!version) return;
     setConflict(false);
     saveNote.mutate(
-      { note, expected_updated_at: baseVersionRef.current ?? load.updated_at },
+      { note, expected_updated_at: version },
       {
-        onSuccess: () => {
+        onSuccess: (result) => {
+          notice.clear();
+          onOwnWrite?.(result.updated_at);
           setEdit(null);
           baseVersionRef.current = null;
         },
         onError: (error) => {
-          if (error instanceof ApiError && error.status === 409) setConflict(true);
+          if (error instanceof ApiError && error.status === 409) {
+            setConflict(true);
+            notice.set(error.message);
+          }
         },
       },
     );
@@ -61,6 +71,7 @@ export function NotesEditor({ load }: Props) {
     setEdit(null);
     setConflict(false);
     baseVersionRef.current = null;
+    notice.clear();
   }
 
   return (

@@ -26,6 +26,7 @@ from application.auth.models import ORIGIN_HUMAN_SESSION, ORIGIN_STATIC_TOKEN, A
 from application.auth.permissions import Permission
 from application.exceptions import AuthorizationError
 from tests.auth_support import human_actor
+from tests.version_support import VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMAND_MODULES = [
@@ -542,7 +543,7 @@ def test_work_item_load_commands_keep_authorization_refusals_as_403(accounts, mo
         if command == "create":
             commands.create_load_from_work_item(1, {"Booking Number": "B"}, actor=actor)
         else:
-            commands.update_load_from_work_item(1, 2, {"Customer": "C"}, actor=actor)
+            commands.update_load_from_work_item(1, 2, {"Customer": "C"}, actor=actor, expected_updated_at=VERSION)
 
 
 # --- LC-01B.1-P2-01: the account is found by immutable id, never by email ------

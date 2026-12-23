@@ -95,6 +95,9 @@ class OrderDraftSummary:
     container_number: str | None = None
     container_qty: int | None = None
     service_flow: str | None = None
+    # LC-01B.2: the draft's version token (order_intake_drafts.updated_at,
+    # maintained by trigger), required back by update_order_draft.
+    updated_at: Any = None
 
 
 @dataclass(frozen=True)

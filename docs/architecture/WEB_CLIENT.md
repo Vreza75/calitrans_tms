@@ -133,6 +133,38 @@ re-exports the handful of schemas the app actually uses under readable
 names. Re-run after any FastAPI route/schema change; never hand-edit the
 generated file.
 
+### Identifiers and versions (LC-01B.2)
+
+- **Ids are strings.** Every BIGINT id (loads, work items, documents)
+  travels as a canonical decimal string (`EntityId`,
+  `web/lib/api/identifiers.ts`). Never pass one through `Number()`,
+  `parseInt()` or unary `+`: 2^53 + 1 and 2^53 are the same JavaScript
+  number. Route ids go through `parseEntityId`.
+- **Every state-updating request carries the version the operator saw.**
+  Load commands send `expected_updated_at` (plus `expected_status` or the
+  expected driver and truck where the matrix in
+  `docs/architecture/LC_01A_COMMAND_BOUNDARY.md` section 0A.2 says so);
+  close sends `expected_review_status`; inbox update and link send the
+  *target* load's version. The value is an opaque string: compare for
+  equality only, never parse it into a `Date` (that drops microseconds).
+- **Pin at open, not at submit.** `useOpenedSnapshot`
+  (`web/lib/state/useOpenedVersion.ts`) pins the snapshot when a dialog
+  opens or a page loads; `usePinnedLoadVersion` pins a target load when
+  it is selected. A realtime refresh never changes a pinned value. After
+  a stale refusal the control waits for the refreshed record, then pins
+  that.
+- **Stale refusals** are 409 with `details.reason = "stale_version"`
+  (`isStaleConflict` in `web/components/ConflictNotice.tsx`). Their
+  explanation goes to the per-record conflict store
+  (`web/lib/state/conflictNotices.ts`, tab `sessionStorage`) and is shown
+  by `ConflictNotice` until dismissed or until an action on that record
+  succeeds, across refresh, remount and reload. Other 409s keep their own
+  inline messages.
+- **Mount per record.** Components holding record state are keyed by the
+  record id (`LoadWorkspace key={loadId}`, `WorkItemDetail
+  key={workItemId}`), so edits, pins and pending actions never carry from
+  one record to another.
+
 Query keys are centralized in `web/lib/api/queryKeys.ts`
 (`loadKeys`/`inboxKeys`/`meKeys`) so realtime invalidation and
 components can never key the same resource two different ways.

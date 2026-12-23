@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from api.schemas.identifiers import BigIntIdIn, BigIntIdOut
+from api.schemas.versions import VersionTokenIn
 from api.schemas.pagination import PageOut
 from application.loads.models import (
     LoadCommunication,
@@ -18,7 +19,7 @@ from application.loads.models import (
 
 
 class LoadSummaryOut(BaseModel):
-    id: int
+    id: BigIntIdOut
     type: str
     booking_number: str
     reference_number: str
@@ -41,6 +42,10 @@ class TransitionLoadIn(BaseModel):
     truck: str | None = None
     override: bool = False
     override_reason: str = ""
+    # LC-01B.2 mandatory contract: the status and version the operator saw
+    # when they opened the transition control. Stale -> 409, nothing written.
+    expected_status: str
+    expected_updated_at: VersionTokenIn
 
 
 class TransitionResultOut(BaseModel):
@@ -48,20 +53,19 @@ class TransitionResultOut(BaseModel):
     reason: str
     status: str
     closeout_stage: str
+    updated_at: datetime | None = None  # the load's version after this write
 
 
 class AssignDriverIn(BaseModel):
     driver: str
     truck: str | None = None
-    # P1 fix: optional optimistic-concurrency guard. Pass the driver/
-    # truck fields exactly as the caller last displayed them (e.g. from
-    # LoadListItemOut.driver_name/truck_assigned) - the write is refused
-    # with a 409 if either no longer matches what's actually persisted,
-    # instead of silently overwriting a concurrent dispatcher's
-    # assignment. Omit either (leave None) to skip that specific check -
-    # existing callers that don't send them keep today's behavior.
-    expected_driver: str | None = None
-    expected_truck: str | None = None
+    # LC-01B.2 mandatory contract: the driver and truck exactly as the
+    # assignment dialog showed them when it opened (empty string for
+    # unassigned), plus the load's version then. Any mismatch -> 409 with
+    # nothing written; missing -> 422.
+    expected_driver: str
+    expected_truck: str
+    expected_updated_at: VersionTokenIn
 
 
 class CreateLoadIn(BaseModel):
@@ -78,6 +82,8 @@ class UpdateLoadIn(BaseModel):
     load_id: BigIntIdIn
     approved_fields: dict[str, Any]
     fill_blank_only: bool = True
+    # LC-01B.2: the target load's version as the operator selected it.
+    expected_updated_at: VersionTokenIn
 
 
 class UpdateLoadOut(BaseModel):
@@ -180,7 +186,7 @@ class LoadTimelinePageOut(PageOut[LoadTimelineEventOut]):
 
 
 class LoadCommunicationOut(BaseModel):
-    id: int
+    id: BigIntIdOut
     message_type: str
     direction: str
     recipient: str
@@ -235,33 +241,34 @@ class LoadDocumentMetaOut(BaseModel):
 
 class UpdateLoadFieldsIn(BaseModel):
     updates: dict[str, Any]
-    # P1 fix: optional optimistic-concurrency guard - pass the load's
-    # updated_at exactly as last displayed (LoadDetailOut.updated_at).
-    # update_row_fields() already supports this as a WHERE-clause check
-    # under its own write, atomic with the write itself; a mismatch
-    # raises ConflictError (409), never a silent overwrite. Omit to skip
-    # the check (existing non-Next.js callers keep today's behavior).
-    expected_updated_at: datetime | None = None
+    # LC-01B.2 mandatory: the load's updated_at exactly as returned when
+    # editing began (LoadDetailOut.updated_at). update_row_fields() applies
+    # it as a WHERE-clause guard on the write itself; a mismatch is a 409
+    # with nothing written, never a silent overwrite.
+    expected_updated_at: VersionTokenIn
 
 
 class SaveLoadNoteIn(BaseModel):
     note: str
-    expected_updated_at: datetime | None = None
+    expected_updated_at: VersionTokenIn
 
 
 class LoadNoteOnlyIn(BaseModel):
     """Shared body shape for the three status quick-actions - each takes
     an optional note, same as application/loads/commands.py's
-    mark_load_missing_info/verify_load_booking/cancel_load."""
+    mark_load_missing_info/verify_load_booking/cancel_load - and, since
+    LC-01B.2, the load's version as the operator opened it."""
 
     note: str = ""
+    expected_updated_at: VersionTokenIn
 
 
 class LoadCommandResultOut(BaseModel):
     ok: bool
-    load_id: int
+    load_id: BigIntIdOut
     status: str = ""
     reason: str = ""
+    updated_at: datetime | None = None  # the load's version after this write
 
 
 class LogCommunicationIn(BaseModel):

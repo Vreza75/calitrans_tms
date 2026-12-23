@@ -23,6 +23,7 @@ import pytest
 
 from services import outbox_processor
 from services.outbox_processor import SkipEvent
+from tests.version_support import VERSION
 
 MIGRATION_TEST_DATABASE_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL")
 
@@ -176,7 +177,7 @@ def test_mark_ready_to_dispatch_reports_disabled_when_sms_off(monkeypatch):
             truck="T-100",
             chassis="C-200",
             phone="5551234567",
-            message="You're dispatched.",
+            message="You're dispatched.", expected_updated_at=VERSION,
         )
 
     assert result.ok is True

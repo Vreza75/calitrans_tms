@@ -18,6 +18,7 @@ import pytest
 from application.auth.models import Role
 from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError
+from tests.version_support import VERSION
 
 DISPATCHER = human_actor(actor="dispatcher@calitranscorp.com", role=Role.DISPATCHER)
 MANAGER = human_actor(actor="manager@calitranscorp.com", role=Role.MANAGER)
@@ -44,7 +45,7 @@ def test_accounting_cannot_update_order_draft_zero_mutation():
 
     with mock.patch("repositories.work_item_repo.update_order_draft_fields") as update_fields:
         with pytest.raises(AuthorizationError):
-            update_order_draft("conv-1", {"Customer": "Acme"}, actor=ACCOUNTING)
+            update_order_draft("conv-1", {"Customer": "Acme"}, actor=ACCOUNTING, expected_updated_at=VERSION)
     update_fields.assert_not_called()
 
 
@@ -52,8 +53,10 @@ def test_accounting_cannot_update_order_draft_zero_mutation():
 def test_permitted_roles_can_update_order_draft(actor):
     from application.order_drafts.commands import update_order_draft
 
-    with mock.patch("repositories.work_item_repo.update_order_draft_fields", return_value=True) as update_fields:
-        result = update_order_draft("conv-1", {"booking_number": "BK1"}, actor=actor)
+    with mock.patch(
+        "repositories.work_item_repo.update_order_draft_fields", return_value=("updated", VERSION)
+    ) as update_fields:
+        result = update_order_draft("conv-1", {"booking_number": "BK1"}, actor=actor, expected_updated_at=VERSION)
     assert result.ok is True
     update_fields.assert_called_once()
 
@@ -63,7 +66,7 @@ def test_update_order_draft_missing_actor_fails_closed():
 
     with mock.patch("repositories.work_item_repo.update_order_draft_fields") as update_fields:
         with pytest.raises(TypeError):
-            update_order_draft("conv-1", {"Customer": "Acme"})  # type: ignore[call-arg]
+            update_order_draft("conv-1", {"Customer": "Acme"}, expected_updated_at=VERSION)  # type: ignore[call-arg]
     update_fields.assert_not_called()
 
 
@@ -109,7 +112,7 @@ def test_accounting_cannot_update_load_from_work_item_zero_mutation():
 
     with mock.patch("services.operations_inbox_service.update_load_from_inbox_item") as update_call:
         with pytest.raises(AuthorizationError):
-            update_load_from_work_item(1, 42, {"Customer": "Acme"}, actor=ACCOUNTING)
+            update_load_from_work_item(1, 42, {"Customer": "Acme"}, actor=ACCOUNTING, expected_updated_at=VERSION)
     update_call.assert_not_called()
 
 
@@ -121,7 +124,7 @@ def test_permitted_roles_can_update_load_from_work_item(actor):
         "services.operations_inbox_service.update_load_from_inbox_item",
         return_value={"load_id": 42, "updated_fields": ["Customer"], "skipped_fields": []},
     ) as update_call:
-        result = update_load_from_work_item(1, 42, {"Customer": "Acme"}, actor=actor)
+        result = update_load_from_work_item(1, 42, {"Customer": "Acme"}, actor=actor, expected_updated_at=VERSION)
     assert result.ok is True
     update_call.assert_called_once()
 
@@ -136,7 +139,7 @@ def test_accounting_cannot_close_work_item_zero_mutation():
 
     with mock.patch("application.work_items.commands.transaction") as transaction:
         with pytest.raises(AuthorizationError):
-            work_item_commands.close_work_item(1, actor=ACCOUNTING, reason="test")
+            work_item_commands.close_work_item(1, actor=ACCOUNTING, reason="test", expected_review_status="Open")
     transaction.assert_not_called()
 
 
@@ -147,11 +150,11 @@ def test_dispatcher_can_close_work_item_and_real_actor_is_recorded():
     with mock.patch("application.work_items.commands.transaction") as transaction:
         transaction.return_value.__enter__.return_value = conn
         with mock.patch.object(
-            work_item_commands, "_require_work_item", return_value={"id": 1, "case_id": 55}
+            work_item_commands, "_require_work_item", return_value={"id": 1, "case_id": 55, "review_status": "Open"}
         ):
             with mock.patch("repositories.work_item_repo.update_review_status") as update_status:
                 with mock.patch("repositories.work_item_repo.insert_case_event") as insert_event:
-                    result = work_item_commands.close_work_item(1, actor=DISPATCHER, reason="handled")
+                    result = work_item_commands.close_work_item(1, actor=DISPATCHER, reason="handled", expected_review_status="Open")
     assert result.ok is True
     update_status.assert_called_once()
     insert_event.assert_called_once()
@@ -163,7 +166,7 @@ def test_close_work_item_missing_actor_fails_closed():
 
     with mock.patch("application.work_items.commands.transaction") as transaction:
         with pytest.raises(TypeError):
-            work_item_commands.close_work_item(1, reason="test")  # type: ignore[call-arg]
+            work_item_commands.close_work_item(1, reason="test", expected_review_status="Open")  # type: ignore[call-arg]
     transaction.assert_not_called()
 
 
@@ -172,7 +175,7 @@ def test_accounting_cannot_link_work_item_to_load_zero_mutation():
 
     with mock.patch("application.work_items.commands.transaction") as transaction:
         with pytest.raises(AuthorizationError):
-            work_item_commands.link_work_item_to_load(1, load_id=100, actor=ACCOUNTING)
+            work_item_commands.link_work_item_to_load(1, load_id=100, actor=ACCOUNTING, expected_updated_at=VERSION)
     transaction.assert_not_called()
 
 
@@ -189,6 +192,6 @@ def test_permitted_roles_can_link_work_item_to_load(actor):
             with mock.patch.object(conn, "execute") as execute:
                 execute.return_value.first.return_value = (100,)
                 with mock.patch("repositories.work_item_repo.link_to_load") as link_call:
-                    result = work_item_commands.link_work_item_to_load(1, load_id=100, actor=actor)
+                    result = work_item_commands.link_work_item_to_load(1, load_id=100, actor=actor, expected_updated_at=VERSION)
     assert result.ok is True
     link_call.assert_called_once()

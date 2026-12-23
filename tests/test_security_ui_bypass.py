@@ -27,6 +27,7 @@ import pytest
 from application.auth.models import AuthenticatedActor, Role
 from application.exceptions import AuthorizationError
 from application.loads.commands import cancel_load, mark_load_ready_to_dispatch
+from tests.version_support import VERSION
 
 
 def test_accounting_actor_bypassing_streamlit_cannot_dispatch_a_driver():
@@ -51,7 +52,7 @@ def test_accounting_actor_bypassing_streamlit_cannot_dispatch_a_driver():
                 truck="T-100",
                 chassis="C-200",
                 phone="5551234567",
-                message="You're dispatched - please proceed.",
+                message="You're dispatched - please proceed.", expected_updated_at=VERSION,
             )
 
     # 4. AuthorizationError, naming the real role and the real permission -
@@ -75,7 +76,7 @@ def test_accounting_actor_bypassing_streamlit_cannot_cancel_a_booking():
 
     with mock.patch("db_client.DispatchDatabaseClient") as client_cls:
         with pytest.raises(AuthorizationError):
-            cancel_load(actor=accounting_actor, load_id=999, note="trying to cancel without permission")
+            cancel_load(actor=accounting_actor, load_id=999, note="trying to cancel without permission", expected_updated_at=VERSION)
 
     client_cls.return_value.update_row_fields.assert_not_called()
 
@@ -89,7 +90,7 @@ def test_dispatcher_actor_bypassing_streamlit_can_still_cancel_a_booking(account
 
     with mock.patch("db_client.DispatchDatabaseClient") as client_cls, mock.patch("db_client.transaction") as transaction:
         transaction.return_value.__enter__.return_value = mock.MagicMock()
-        result = cancel_load(actor=dispatcher_actor, load_id=999, note="bad order, cancelling")
+        result = cancel_load(actor=dispatcher_actor, load_id=999, note="bad order, cancelling", expected_updated_at=VERSION)
 
     assert result.ok is True
     client_cls.return_value.update_row_fields.assert_called_once()

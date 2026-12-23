@@ -16,6 +16,7 @@ from sqlalchemy import event, text
 
 from services.load_matching_service import record_customer_provenance
 
+from tests.version_support import with_current_version
 from api.main import app
 from application.auth.models import Role
 from tests.auth_support import human_actor
@@ -308,6 +309,7 @@ def test_follow_up_update_and_explicit_link_to_one_child_are_ambiguous(booking, 
         ("link-load", {"load_id": child}),
     ):
         before = booking.snapshot()
+        payload = with_current_version(booking.engine, route, payload)  # LC-01B.2: selected just now
         response = client.post(f"/api/v1/work-items/{follow}/{route}", json=payload, headers=headers)
         assert response.status_code == 409, (route, response.text)
         assert "ambiguous" in response.json()["error"]["message"]

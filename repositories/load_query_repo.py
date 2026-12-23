@@ -18,9 +18,8 @@ from __future__ import annotations
 
 from typing import Any
 
-import pandas as pd
 
-from db_client import read_df
+from db_client import read_df, read_records
 
 # Public sort key -> real SQL expression. Whitelisted so sort_by can
 # never be interpolated into SQL directly (no injection surface) - same
@@ -207,7 +206,7 @@ def list_loads_page(
     sort_direction: str,
     page: int,
     page_size: int,
-) -> pd.DataFrame:
+) -> list[dict[str, Any]]:
     """One page of the loads collection, filtered/sorted/paginated in
     PostgreSQL - never the full table pulled into Pandas and sliced
     client-side (the pattern this repository replaces, per
@@ -220,7 +219,9 @@ def list_loads_page(
     query_params["limit"] = page_size
     query_params["offset"] = offset
 
-    return read_df(
+    # read_records (LC-01B.2): exact driver values - no pandas float
+    # promotion of BIGINT ids, and updated_at stays a full-precision version.
+    return read_records(
         f"""
         select {_LIST_COLUMNS}
         from loads
@@ -233,10 +234,10 @@ def list_loads_page(
 
 
 def get_load_detail_row(load_id: int) -> dict | None:
-    df = read_df(f"select {_DETAIL_COLUMNS} from loads where id = :id", {"id": int(load_id)})
-    if df.empty:
-        return None
-    return df.iloc[0].to_dict()
+    # read_records (LC-01B.2): pandas turns nullable BIGINT columns into
+    # floats; the detail's id and updated_at version must stay exact.
+    rows = read_records(f"select {_DETAIL_COLUMNS} from loads where id = :id", {"id": int(load_id)})
+    return rows[0] if rows else None
 
 
 # ---------------------------------------------------------------------------
@@ -283,9 +284,9 @@ def count_load_timeline_events(load_id: int) -> int:
     return int(df.iloc[0]["total"])
 
 
-def list_load_timeline_page(load_id: int, *, page: int, page_size: int) -> pd.DataFrame:
+def list_load_timeline_page(load_id: int, *, page: int, page_size: int) -> list[dict[str, Any]]:
     offset = max(page - 1, 0) * page_size
-    return read_df(
+    return read_records(
         f"""
         select * from ({_TIMELINE_UNION_SQL}) as timeline
         order by created_at desc
@@ -322,9 +323,9 @@ def count_load_communications(load_id: int) -> int:
     return int(df.iloc[0]["total"])
 
 
-def list_load_communications_page(load_id: int, *, page: int, page_size: int) -> pd.DataFrame:
+def list_load_communications_page(load_id: int, *, page: int, page_size: int) -> list[dict[str, Any]]:
     offset = max(page - 1, 0) * page_size
-    return read_df(
+    return read_records(
         f"""
         select {_COMMUNICATIONS_COLUMNS}
         from dispatch_messages

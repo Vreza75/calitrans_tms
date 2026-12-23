@@ -13,6 +13,7 @@ import pytest
 from application.auth.models import Role
 from tests.auth_support import human_actor
 from application.exceptions import AuthorizationError, ValidationError
+from tests.version_support import VERSION
 
 
 @pytest.fixture(autouse=True)
@@ -133,7 +134,7 @@ def test_accounting_cannot_transition_load_zero_mutation():
 
     with mock.patch("services.dispatch_transition_service.apply_transition") as apply_transition:
         with pytest.raises(AuthorizationError):
-            transition_load(1, "Dispatched", actor=ACCOUNTING)
+            transition_load(1, "Dispatched", actor=ACCOUNTING, expected_status="Ready to Dispatch", expected_updated_at=VERSION)
     apply_transition.assert_not_called()
 
 
@@ -144,7 +145,7 @@ def test_dispatcher_can_transition_load_and_real_actor_is_recorded():
         "services.dispatch_transition_service.apply_transition",
         return_value={"ok": True, "reason": "", "status": "Dispatched", "closeout_stage": "Not Started"},
     ) as apply_transition:
-        result = transition_load(1, "Dispatched", actor=DISPATCHER)
+        result = transition_load(1, "Dispatched", actor=DISPATCHER, expected_status="Ready to Dispatch", expected_updated_at=VERSION)
     assert result.ok is True
     apply_transition.assert_called_once()
     assert apply_transition.call_args.kwargs["actor_display_name"] == DISPATCHER.actor
@@ -155,7 +156,7 @@ def test_accounting_cannot_mark_load_ready_for_billing_zero_mutation():
 
     with mock.patch("db_client.DispatchDatabaseClient") as client_cls:
         with pytest.raises(AuthorizationError):
-            mark_load_ready_for_billing(actor=ACCOUNTING, load_id=1)
+            mark_load_ready_for_billing(actor=ACCOUNTING, load_id=1, expected_updated_at=VERSION)
     client_cls.return_value.update_row_fields.assert_not_called()
 
 
@@ -228,12 +229,12 @@ def test_dispatcher_can_log_dispatch_communication_with_real_actor_recorded(fake
 def test_api_transition_load_denies_insufficient_permission_zero_mutation():
     """Proves the API's coarse role gate is defense-in-depth, not the only
     check - even an actor that role-wise passed require_role() still hits
-    require_permission() inside transition_load() itself."""
+    require_permission() inside transition_load(expected_status="Ready to Dispatch", expected_updated_at=VERSION) itself."""
     from application.loads.commands import transition_load
 
     with mock.patch("services.dispatch_transition_service.apply_transition") as apply_transition:
         with pytest.raises(AuthorizationError):
-            transition_load(1, "Dispatched", actor=ACCOUNTING)
+            transition_load(1, "Dispatched", actor=ACCOUNTING, expected_status="Ready to Dispatch", expected_updated_at=VERSION)
     apply_transition.assert_not_called()
 
 
