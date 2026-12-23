@@ -13,7 +13,7 @@ from application.loads.models import (
     LoadSummary,
     LoadTimelineEvent,
 )
-from db_client import read_df
+from db_client import read_records
 from repositories import document_repo, load_query_repo
 from services.dispatch_stages import get_operational_stages as _get_operational_stages_for_service_flow
 
@@ -58,7 +58,7 @@ def list_loads(*, status: str | None = None, limit: int = 100) -> list[LoadSumma
         where_sql = "where status = :status"
         params["status"] = status
 
-    df = read_df(
+    rows = read_records(
         f"""
         select {_SELECT_COLUMNS}
         from loads
@@ -68,17 +68,17 @@ def list_loads(*, status: str | None = None, limit: int = 100) -> list[LoadSumma
         """,
         params,
     )
-    return [_to_summary(row) for _, row in df.iterrows()]
+    return [_to_summary(row) for row in rows]
 
 
 def get_load(load_id: int) -> LoadSummary:
-    df = read_df(
+    rows = read_records(
         f"select {_SELECT_COLUMNS} from loads where id = :id",
         {"id": int(load_id)},
     )
-    if df.empty:
+    if not rows:
         raise NotFoundError(f"Load {load_id} not found.")
-    return _to_summary(df.iloc[0])
+    return _to_summary(rows[0])
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +145,7 @@ def search_loads(
     total_pages = max(math.ceil(total_items / resolved_page_size), 1) if total_items else 1
     resolved_page = min(resolved_page, total_pages)
 
-    df = load_query_repo.list_loads_page(
+    rows = load_query_repo.list_loads_page(
         where_sql,
         params,
         sort_by=resolved_sort_by,
@@ -155,7 +155,7 @@ def search_loads(
     )
 
     return PageResult(
-        items=[_to_list_item(row) for _, row in df.iterrows()],
+        items=[_to_list_item(row) for row in rows],
         page=resolved_page,
         page_size=resolved_page_size,
         total_items=total_items,
@@ -232,7 +232,7 @@ def get_load_timeline(load_id: int, *, page: int = 1, page_size: int = 50) -> Pa
     total_pages = max(math.ceil(total_items / resolved_page_size), 1) if total_items else 1
     resolved_page = min(resolved_page, total_pages)
 
-    df = load_query_repo.list_load_timeline_page(load_id, page=resolved_page, page_size=resolved_page_size)
+    rows = load_query_repo.list_load_timeline_page(load_id, page=resolved_page, page_size=resolved_page_size)
 
     items = [
         LoadTimelineEvent(
@@ -242,7 +242,7 @@ def get_load_timeline(load_id: int, *, page: int = 1, page_size: int = 50) -> Pa
             actor=str(row.get("actor") or ""),
             created_at=row.get("created_at"),
         )
-        for _, row in df.iterrows()
+        for row in rows
     ]
     return PageResult(items=items, page=resolved_page, page_size=resolved_page_size, total_items=total_items, total_pages=total_pages)
 
@@ -256,7 +256,7 @@ def get_load_communications(load_id: int, *, page: int = 1, page_size: int = 50)
     total_pages = max(math.ceil(total_items / resolved_page_size), 1) if total_items else 1
     resolved_page = min(resolved_page, total_pages)
 
-    df = load_query_repo.list_load_communications_page(load_id, page=resolved_page, page_size=resolved_page_size)
+    rows = load_query_repo.list_load_communications_page(load_id, page=resolved_page, page_size=resolved_page_size)
 
     items = [
         LoadCommunication(
@@ -271,7 +271,7 @@ def get_load_communications(load_id: int, *, page: int = 1, page_size: int = 50)
             provider_message_id=str(row.get("provider_message_id") or ""),
             created_at=row.get("created_at"),
         )
-        for _, row in df.iterrows()
+        for row in rows
     ]
     return PageResult(items=items, page=resolved_page, page_size=resolved_page_size, total_items=total_items, total_pages=total_pages)
 

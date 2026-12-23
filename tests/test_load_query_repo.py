@@ -133,20 +133,20 @@ def test_status_filter_is_pushed_to_sql_not_python(sqlite_loads):
     where_sql, params = load_query_repo.build_load_filters(status="Active")
     df = load_query_repo.list_loads_page(where_sql, params, sort_by="updated_at", sort_direction="desc", page=1, page_size=50)
     assert len(df) == 3
-    assert set(df["status"]) == {"Active"}
+    assert {row["status"] for row in df} == {"Active"}
 
 
 def test_service_flow_exact_match_filter(sqlite_loads):
     where_sql, params = load_query_repo.build_load_filters(service_flow="Export")
     df = load_query_repo.list_loads_page(where_sql, params, sort_by="updated_at", sort_direction="desc", page=1, page_size=50)
-    assert set(df["type"]) == {"Export"}
+    assert {row["type"] for row in df} == {"Export"}
 
 
 def test_sort_ascending_and_descending(sqlite_loads):
     where_sql, params = load_query_repo.build_load_filters()
     desc_df = load_query_repo.list_loads_page(where_sql, params, sort_by="booking_number", sort_direction="desc", page=1, page_size=50)
     asc_df = load_query_repo.list_loads_page(where_sql, params, sort_by="booking_number", sort_direction="asc", page=1, page_size=50)
-    assert list(desc_df["booking_number"]) == list(reversed(list(asc_df["booking_number"])))
+    assert [r["booking_number"] for r in desc_df] == list(reversed([r["booking_number"] for r in asc_df]))
 
 
 def test_invalid_sort_field_falls_back_to_default_not_injected():
@@ -172,7 +172,7 @@ def test_pages_do_not_overlap_or_duplicate(sqlite_loads):
     page2 = load_query_repo.list_loads_page(where_sql, params, sort_by="id", sort_direction="asc", page=2, page_size=2)
     page3 = load_query_repo.list_loads_page(where_sql, params, sort_by="id", sort_direction="asc", page=3, page_size=2)
 
-    all_ids = list(page1["id"]) + list(page2["id"]) + list(page3["id"])
+    all_ids = [r["id"] for r in page1] + [r["id"] for r in page2] + [r["id"] for r in page3]
     assert all_ids == [1, 2, 3, 4, 5]
     assert len(set(all_ids)) == len(all_ids)
 
@@ -193,7 +193,7 @@ def test_get_load_detail_row_found_and_not_found(sqlite_loads):
 def test_delivery_date_window_filter(sqlite_loads):
     where_sql, params = load_query_repo.build_load_filters(delivery_after="2026-08-13", delivery_before="2026-08-14")
     df = load_query_repo.list_loads_page(where_sql, params, sort_by="updated_at", sort_direction="desc", page=1, page_size=50)
-    assert set(df["id"]) == {3, 4}
+    assert {row["id"] for row in df} == {3, 4}
 
 
 def test_build_load_filters_binds_every_value_never_interpolates():
