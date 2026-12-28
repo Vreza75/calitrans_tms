@@ -30,6 +30,7 @@ const LOAD_LIST_ITEM = {
   invoice_status: "not_invoiced",
   driver_pay_status: "unpaid",
   updated_at: "2026-08-15T12:00:00Z",
+  row_revision: "1",
 };
 
 const LOAD_DETAIL = {
@@ -49,6 +50,7 @@ const LOAD_DETAIL = {
   delivery_need_date: null,
   document_cutoff: null,
   updated_at: "2026-08-15T12:00:00Z",
+  row_revision: "1",
 };
 
 async function mockBackend(page: Page): Promise<void> {

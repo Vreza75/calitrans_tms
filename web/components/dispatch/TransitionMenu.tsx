@@ -33,7 +33,7 @@ export function TransitionMenu({ load, onClose }: Props) {
   // opened; the offered next stage is derived from that status too, so the
   // button and the request always agree.
   const { snapshot, rebaseAfterRefresh, awaitingRefresh } = useOpenedSnapshot({
-    version: load.updated_at,
+    version: load.row_revision ?? null,
     status: load.status,
   });
   const notice = useConflictNotice(conflictKey("load", load.id));
@@ -53,7 +53,7 @@ export function TransitionMenu({ load, onClose }: Props) {
         override: options.override ?? false,
         override_reason: options.overrideReason ?? "",
         expected_status: snapshot.status,
-        expected_updated_at: snapshot.version,
+        expected_row_revision: snapshot.version,
       },
       {
         onSuccess: () => {

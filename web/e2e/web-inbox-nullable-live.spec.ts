@@ -264,7 +264,9 @@ test("Link sends the typed BIGINT load ID exactly and links only that load", asy
 
   // The exact decimal string (never a rounded JSON number), with the target
   // load's version as it was when the operator selected it (LC-01B.2).
-  expect(body).toMatch(new RegExp(`^\\{"load_id":"${data.target}","expected_updated_at":"[^"]+"\\}$`));
+  expect(body).toMatch(
+    new RegExp(`^\\{"load_id":"${data.target}","expected_row_revision":"[1-9][0-9]*","expected_load_row_revision":"[1-9][0-9]*"\\}$`),
+  );
   expect(result.status()).toBe(200);
   expect(after.intake_matched_load_id).toBe(data.target);
   await expect(page.getByText(`Matched to Load #${data.target}.`)).toBeVisible();

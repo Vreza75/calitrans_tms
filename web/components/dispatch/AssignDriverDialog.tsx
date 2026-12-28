@@ -27,7 +27,7 @@ export function AssignDriverDialog({ load, onClose }: Props) {
   // opened - not the live prop, which a realtime refresh can change under
   // an open dialog.
   const { snapshot, rebaseAfterRefresh, awaitingRefresh } = useOpenedSnapshot({
-    version: load.updated_at,
+    version: load.row_revision ?? null,
     driver: load.driver_name,
     truck: load.truck_assigned,
   });
@@ -55,7 +55,7 @@ export function AssignDriverDialog({ load, onClose }: Props) {
         // LC-01B.2: pinned at open (see snapshot above).
         expected_driver: snapshot.driver,
         expected_truck: snapshot.truck,
-        expected_updated_at: snapshot.version,
+        expected_row_revision: snapshot.version,
       },
       {
         onSuccess: () => {

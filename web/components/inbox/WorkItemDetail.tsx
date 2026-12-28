@@ -17,7 +17,7 @@ import { customerReasonMessage, reasonFromError } from "@/components/inbox/custo
 import { useAuth } from "@/lib/auth/AuthContext";
 import { ApiError, openAttachment } from "@/lib/api/client";
 import { type EntityId, parseEntityId } from "@/lib/api/identifiers";
-import { ConflictNotice, isStaleConflict } from "@/components/ConflictNotice";
+import { ConflictNotice, isStaleConflict, staleRecord } from "@/components/ConflictNotice";
 import { conflictKey, useConflictNotice } from "@/lib/state/conflictNotices";
 import { useOpenedSnapshot } from "@/lib/state/useOpenedVersion";
 import { usePinnedLoadVersion } from "@/lib/state/usePinnedLoadVersion";
@@ -59,26 +59,44 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
   const [openingAttachmentRef, setOpeningAttachmentRef] = useState<string | null>(null);
   const [attachmentError, setAttachmentError] = useState<unknown>(null);
 
-  // LC-01B.2: versions captured when the operator opened this work item or
-  // selected a target load (mount this component per work item - see the
-  // inbox page's `key`). Close is checked against the review status seen at
-  // open; update and link against the target load's version at selection.
+  // LC-01B.2 / M-02: row revisions captured when the operator opened this
+  // work item or selected a target load (mount this component per work item
+  // - see the inbox page's `key`). Close sends the work item's revision;
+  // update and link send it too, with the target load's (P2-03).
   const notice = useConflictNotice(conflictKey("work_item", workItemId));
-  const openedItem = useOpenedSnapshot(detail ? { version: detail.review_status } : null);
+  const openedItem = useOpenedSnapshot(detail ? { version: detail.row_revision ?? null } : null);
   const updateTarget = parseEntityId(updateLoadId || (detail?.matched_load_id ?? null));
   const linkTarget = parseEntityId(linkLoadId);
   const updateTargetVersion = usePinnedLoadVersion(detail?.allowed_actions.includes("update_existing_load") ? updateTarget : null);
   const linkTargetVersion = usePinnedLoadVersion(detail?.allowed_actions.includes("link_to_load") ? linkTarget : null);
 
-  function onStale(rebase: () => void) {
+  // The work item's revision as opened, unless a refusal is waiting for it
+  // to be refreshed.
+  const itemRevision = openedItem.awaitingRefresh ? null : (openedItem.snapshot?.version ?? null);
+
+  // A stale refusal names its record: re-pin that one only (the other is
+  // still what the operator saw, and its refresh may not change anything).
+  function onStale(rebaseTarget: () => void) {
     return (error: unknown) => {
       if (isStaleConflict(error)) {
         notice.set(error.message);
-        rebase();
+        if (staleRecord(error) === "work_item") openedItem.rebaseAfterRefresh();
+        else rebaseTarget();
       }
     };
   }
-  const onDone = { onSuccess: () => notice.clear() };
+  // After the operator's own successful write, adopt the refreshed revision
+  // of each record that write changed (the server bumps it), so their next
+  // action is not refused as stale. Link writes the work item and only
+  // share-locks the load; update-load writes both; close writes the item.
+  function onDone(...rebase: Array<() => void>) {
+    return {
+      onSuccess: () => {
+        notice.clear();
+        rebase.forEach((adopt) => adopt());
+      },
+    };
+  }
 
   if (isLoading) return <p role="status">Loading work item...</p>;
   if (isError || !detail) return <p role="alert" className="field-error">This work item is no longer available.</p>;
@@ -232,18 +250,26 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
               </label>
               <button
                 type="button"
-                disabled={!canManage || pending || updateTarget === null || updateTargetVersion.version === null}
+                disabled={
+                  !canManage || pending || updateTarget === null || updateTargetVersion.version === null ||
+                  itemRevision === null
+                }
                 onClick={() =>
                   updateTarget !== null &&
                   updateTargetVersion.version !== null &&
+                  itemRevision !== null &&
                   updateLoad.mutate(
                     {
                       load_id: updateTarget,
                       approved_fields: approvedFields,
                       fill_blank_only: fillBlankOnly,
-                      expected_updated_at: updateTargetVersion.version,
+                      expected_row_revision: itemRevision,
+                      expected_load_row_revision: updateTargetVersion.version,
                     },
-                    { ...onDone, onError: onStale(updateTargetVersion.rebaseAfterRefresh) },
+                    {
+                      ...onDone(openedItem.rebaseAfterRefresh, updateTargetVersion.rebaseAfterRefresh),
+                      onError: onStale(updateTargetVersion.rebaseAfterRefresh),
+                    },
                   )
                 }
               >
@@ -265,13 +291,18 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
               />
               <button
                 type="button"
-                disabled={!canManage || pending || linkTarget === null || linkTargetVersion.version === null}
+                disabled={!canManage || pending || linkTarget === null || linkTargetVersion.version === null || itemRevision === null}
                 onClick={() =>
                   linkTarget !== null &&
                   linkTargetVersion.version !== null &&
+                  itemRevision !== null &&
                   linkLoad.mutate(
-                    { load_id: linkTarget, expected_updated_at: linkTargetVersion.version },
-                    { ...onDone, onError: onStale(linkTargetVersion.rebaseAfterRefresh) },
+                    {
+                      load_id: linkTarget,
+                      expected_row_revision: itemRevision,
+                      expected_load_row_revision: linkTargetVersion.version,
+                    },
+                    { ...onDone(openedItem.rebaseAfterRefresh), onError: onStale(linkTargetVersion.rebaseAfterRefresh) },
                   )
                 }
               >
@@ -284,12 +315,12 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
           {detail.allowed_actions.includes("close_work_item") && (
             <button
               type="button"
-              disabled={!canManage || pending || !openedItem.snapshot || openedItem.awaitingRefresh}
+              disabled={!canManage || pending || itemRevision === null}
               onClick={() =>
-                openedItem.snapshot &&
+                itemRevision !== null &&
                 closeItem.mutate(
-                  { reason: "", expected_review_status: openedItem.snapshot.version },
-                  { ...onDone, onError: onStale(openedItem.rebaseAfterRefresh) },
+                  { reason: "", expected_row_revision: itemRevision },
+                  { ...onDone(openedItem.rebaseAfterRefresh), onError: onStale(openedItem.rebaseAfterRefresh) },
                 )
               }
             >

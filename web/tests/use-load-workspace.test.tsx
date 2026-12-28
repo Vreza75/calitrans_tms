@@ -93,7 +93,7 @@ describe("useUpdateLoadFields", () => {
     function Probe() {
       const update = useUpdateLoadFields(1);
       return (
-        <button type="button" onClick={() => update.mutate({ updates: { customer: "Acme" }, expected_updated_at: "2026-12-22T16:00:00.123456Z" })}>
+        <button type="button" onClick={() => update.mutate({ updates: { customer: "Acme" }, expected_row_revision: "7" })}>
           {update.isSuccess ? "done" : "save"}
         </button>
       );
@@ -102,7 +102,7 @@ describe("useUpdateLoadFields", () => {
     screen.getByRole("button").click();
 
     await waitFor(() => expect(screen.getByRole("button")).toHaveTextContent("done"));
-    expect(putMock).toHaveBeenCalledWith("/api/v1/loads/1", { updates: { customer: "Acme" }, expected_updated_at: "2026-12-22T16:00:00.123456Z" });
+    expect(putMock).toHaveBeenCalledWith("/api/v1/loads/1", { updates: { customer: "Acme" }, expected_row_revision: "7" });
     const invalidatedKeys = invalidateSpy.mock.calls.map((call) => call[0]?.queryKey);
     expect(invalidatedKeys).toContainEqual(loadKeys.lists());
     expect(invalidatedKeys).toContainEqual(loadKeys.detail(1));
@@ -117,7 +117,7 @@ describe("useSaveLoadNote", () => {
     function Probe() {
       const save = useSaveLoadNote(1);
       return (
-        <button type="button" onClick={() => save.mutate({ note: "called customer", expected_updated_at: "2026-12-22T16:00:00.123456Z" })}>
+        <button type="button" onClick={() => save.mutate({ note: "called customer", expected_row_revision: "7" })}>
           {save.isSuccess ? "done" : "save"}
         </button>
       );
@@ -126,7 +126,7 @@ describe("useSaveLoadNote", () => {
     screen.getByRole("button").click();
 
     await waitFor(() => expect(screen.getByRole("button")).toHaveTextContent("done"));
-    expect(postMock).toHaveBeenCalledWith("/api/v1/loads/1/notes", { note: "called customer", expected_updated_at: "2026-12-22T16:00:00.123456Z" });
+    expect(postMock).toHaveBeenCalledWith("/api/v1/loads/1/notes", { note: "called customer", expected_row_revision: "7" });
   });
 });
 
@@ -141,7 +141,7 @@ describe("status quick-action hooks", () => {
     function Probe() {
       const action = hook(1);
       return (
-        <button type="button" onClick={() => action.mutate({ note: "x", expected_updated_at: "2026-12-22T16:00:00.123456Z" })}>
+        <button type="button" onClick={() => action.mutate({ note: "x", expected_row_revision: "7" })}>
           {action.isSuccess ? "done" : "go"}
         </button>
       );
@@ -150,7 +150,7 @@ describe("status quick-action hooks", () => {
     screen.getByRole("button").click();
 
     await waitFor(() => expect(screen.getByRole("button")).toHaveTextContent("done"));
-    expect(postMock).toHaveBeenCalledWith(`/api/v1/loads/1/${path}`, { note: "x", expected_updated_at: "2026-12-22T16:00:00.123456Z" });
+    expect(postMock).toHaveBeenCalledWith(`/api/v1/loads/1/${path}`, { note: "x", expected_row_revision: "7" });
   });
 });
 

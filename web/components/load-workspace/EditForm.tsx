@@ -40,14 +40,14 @@ const EDITABLE_FIELDS: Array<[label: string, key: keyof LoadDetail]> = [
 // nothing is ever computed by diffing against a point-in-time copy of
 // the server's data.
 //
-// P1 fix: `expected_updated_at` used to be read from the live `load`
+// P1 fix: the expected version used to be read from the live `load`
 // prop at submit time, not the version that was current when editing
 // began. A background realtime refresh (someone else's save landing
 // between this user's first keystroke and their submit) would silently
 // swap that version out for the newer one, so the submit matched the
 // server's current row and sailed through instead of 409ing - the
 // other writer's change was overwritten with no conflict ever
-// detected. `baseVersionRef` snapshots `load.updated_at` once, on the
+// detected. `baseVersionRef` snapshots `load.row_revision` (M-02) once, on the
 // transition from no edits to the first edit, and is never touched
 // again by a prop refresh while edits are outstanding - only a
 // successful save or an explicit discard-and-reload clears it.
@@ -66,22 +66,22 @@ export function EditForm({ load, onOwnWrite }: Props) {
   }
 
   function handleChange(key: string, value: string) {
-    if (Object.keys(edits).length === 0) baseVersionRef.current = load.updated_at;
+    if (Object.keys(edits).length === 0) baseVersionRef.current = load.row_revision ?? null;
     setEdits((prev) => ({ ...prev, [key]: value }));
   }
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (Object.keys(edits).length === 0 || updateFields.isPending) return;
-    const version = baseVersionRef.current ?? load.updated_at;
+    const version = baseVersionRef.current ?? load.row_revision;
     if (!version) return;
     setConflict(false);
     updateFields.mutate(
-      { updates: edits, expected_updated_at: version },
+      { updates: edits, expected_row_revision: version },
       {
         onSuccess: (result) => {
           notice.clear();
-          onOwnWrite?.(result.updated_at);
+          onOwnWrite?.(result.row_revision);
           setEdits({});
           baseVersionRef.current = null;
         },

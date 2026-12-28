@@ -69,6 +69,7 @@ function load(overrides: Partial<LoadDetail> = {}): LoadDetail {
     container_total: null,
     created_at: null,
     updated_at: "2026-08-15T12:00:00Z",
+    row_revision: "41",
     ...overrides,
   };
 }
@@ -112,7 +113,7 @@ describe("EditForm - dirty-field tracking survives a server refresh", () => {
     await waitFor(() => expect(putMock).toHaveBeenCalled());
     const [, body] = putMock.mock.calls[0];
     expect(body.updates).toEqual({ customer: "Edited Customer" });
-    expect(body.expected_updated_at).toBe("2026-08-15T12:00:00Z");
+    expect(body.expected_row_revision).toBe("41");
   });
 
   it("preserves the unsaved edit and shows a conflict message on a 409", async () => {
@@ -135,21 +136,21 @@ describe("EditForm - dirty-field tracking survives a server refresh", () => {
   });
 
   // P1 regression: A starts editing -> B saves -> A receives a realtime
-  // refresh (load.updated_at now reflects B's save) -> A submits. The
+  // refresh (load.row_revision now reflects B's save) -> A submits. The
   // version submitted must be the one captured when A started editing,
   // not the refreshed one - otherwise A's submit would silently match
   // the server's current row and overwrite B's save with no 409 ever
   // raised.
   it("submits the version captured at edit-start, not a version refreshed in afterwards by someone else's save", async () => {
     putMock.mockResolvedValue({ ok: true, load_id: 1, status: "Ready to Dispatch" });
-    const original = load({ updated_at: "2026-08-15T12:00:00Z" });
+    const original = load({ row_revision: "41" });
     const { rerender } = renderWithClient(<EditForm load={original} />);
 
     // A starts editing.
     fireEvent.change(screen.getByLabelText("Customer"), { target: { value: "A's edit" } });
 
     // B saves concurrently; A's realtime subscription refreshes the load prop.
-    const afterBsSave = load({ updated_at: "2026-08-15T12:05:00Z", port: "B's new port" });
+    const afterBsSave = load({ row_revision: "42", port: "B's new port" });
     rerender(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <EditForm load={afterBsSave} />
@@ -161,18 +162,18 @@ describe("EditForm - dirty-field tracking survives a server refresh", () => {
 
     await waitFor(() => expect(putMock).toHaveBeenCalled());
     const [, body] = putMock.mock.calls[0];
-    expect(body.expected_updated_at).toBe("2026-08-15T12:00:00Z");
-    expect(body.expected_updated_at).not.toBe(afterBsSave.updated_at);
+    expect(body.expected_row_revision).toBe("41");
+    expect(body.expected_row_revision).not.toBe(afterBsSave.row_revision);
   });
 
   it("on a 409 from the stale-version submit, preserves A's edit without auto-retrying, and a discard action reloads B's values", async () => {
     const { ApiError } = await import("@/lib/api/client");
     putMock.mockRejectedValue(new ApiError(409, "Load was updated by someone else since you loaded it."));
-    const original = load({ updated_at: "2026-08-15T12:00:00Z" });
+    const original = load({ row_revision: "41" });
     const { rerender } = renderWithClient(<EditForm load={original} />);
 
     fireEvent.change(screen.getByLabelText("Customer"), { target: { value: "A's edit" } });
-    const afterBsSave = load({ updated_at: "2026-08-15T12:05:00Z", port: "B's new port" });
+    const afterBsSave = load({ row_revision: "42", port: "B's new port" });
     rerender(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <EditForm load={afterBsSave} />
@@ -258,7 +259,7 @@ describe("NotesEditor - same dirty-tracking/conflict behavior for the single not
     expect(screen.getByLabelText("Dispatcher Notes")).toHaveValue("my unsaved note");
   });
 
-  it("sends expected_updated_at with the note save", async () => {
+  it("sends expected_row_revision with the note save", async () => {
     postMock.mockResolvedValue({ ok: true, load_id: 1 });
     renderWithClient(<NotesEditor load={load()} />);
 
@@ -268,17 +269,17 @@ describe("NotesEditor - same dirty-tracking/conflict behavior for the single not
     await waitFor(() => expect(postMock).toHaveBeenCalled());
     expect(postMock).toHaveBeenCalledWith("/api/v1/loads/1/notes", {
       note: "called customer",
-      expected_updated_at: "2026-08-15T12:00:00Z",
+      expected_row_revision: "41",
     });
   });
 
   it("submits the version captured at edit-start, not a version refreshed afterwards by someone else's save", async () => {
     postMock.mockResolvedValue({ ok: true, load_id: 1 });
-    const original = load({ updated_at: "2026-08-15T12:00:00Z" });
+    const original = load({ row_revision: "41" });
     const { rerender } = renderWithClient(<NotesEditor load={original} />);
 
     fireEvent.change(screen.getByLabelText("Dispatcher Notes"), { target: { value: "A's note" } });
-    const afterBsSave = load({ updated_at: "2026-08-15T12:05:00Z", dispatcher_notes: "B's new note" });
+    const afterBsSave = load({ row_revision: "42", dispatcher_notes: "B's new note" });
     rerender(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <NotesEditor load={afterBsSave} />
@@ -288,18 +289,18 @@ describe("NotesEditor - same dirty-tracking/conflict behavior for the single not
 
     await waitFor(() => expect(postMock).toHaveBeenCalled());
     const [, body] = postMock.mock.calls[0];
-    expect(body.expected_updated_at).toBe("2026-08-15T12:00:00Z");
-    expect(body.expected_updated_at).not.toBe(afterBsSave.updated_at);
+    expect(body.expected_row_revision).toBe("41");
+    expect(body.expected_row_revision).not.toBe(afterBsSave.row_revision);
   });
 
   it("on a 409 preserves A's unsaved note without auto-retrying, and a discard action reloads B's note", async () => {
     const { ApiError } = await import("@/lib/api/client");
     postMock.mockRejectedValue(new ApiError(409, "Load was updated by someone else since you loaded it."));
-    const original = load({ updated_at: "2026-08-15T12:00:00Z" });
+    const original = load({ row_revision: "41" });
     const { rerender } = renderWithClient(<NotesEditor load={original} />);
 
     fireEvent.change(screen.getByLabelText("Dispatcher Notes"), { target: { value: "A's note" } });
-    const afterBsSave = load({ updated_at: "2026-08-15T12:05:00Z", dispatcher_notes: "B's new note" });
+    const afterBsSave = load({ row_revision: "42", dispatcher_notes: "B's new note" });
     rerender(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <NotesEditor load={afterBsSave} />

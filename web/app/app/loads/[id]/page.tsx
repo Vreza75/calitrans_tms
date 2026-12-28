@@ -93,7 +93,7 @@ function LoadWorkspace({ loadId }: { loadId: EntityId }) {
   // LC-01B.2: the version the operator opened the load at, for the
   // page-level quick actions. Advanced by the operator's own successful
   // writes; after a refused, stale request it adopts the refreshed version.
-  const opened = useOpenedSnapshot(data ? { version: data.updated_at } : null);
+  const opened = useOpenedSnapshot(data ? { version: data.row_revision ?? null } : null);
   const onOwnWrite = (version: string | null | undefined) => opened.repin({ version: version ?? null });
 
   return (

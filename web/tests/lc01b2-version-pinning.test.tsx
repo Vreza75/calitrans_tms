@@ -29,8 +29,8 @@ vi.mock("@/lib/api/client", () => ({
 }));
 
 const BIG = "9007199254740993"; // 2^53 + 1: Number() would make it ...992
-const V1 = "2026-12-22T16:00:00.123456Z";
-const V2 = "2026-12-22T16:00:00.123457Z"; // one microsecond later
+const V1 = "9007199254740993"; // row revisions above 2^53: Number() would merge them
+const V2 = "9007199254740994";
 
 function listItem(overrides: Partial<LoadListItem> = {}): LoadListItem {
   return {
@@ -44,7 +44,7 @@ function listItem(overrides: Partial<LoadListItem> = {}): LoadListItem {
     port: "",
     warehouse: "",
     delivery_need_date: null,
-    updated_at: V1,
+    row_revision: V1,
     ...overrides,
   } as LoadListItem;
 }
@@ -90,8 +90,9 @@ describe("useOpenedSnapshot", () => {
     expect(result.current.snapshot?.version).toBe(V2);
   });
 
-  it("compares versions as opaque strings to the microsecond", () => {
-    expect(new Date(V1).getTime()).toBe(new Date(V2).getTime()); // a Date would conflate them
+  it("compares revisions as exact strings", () => {
+    // As numbers, 2^53 + 1 collapses onto 2^53: revisions must stay strings.
+    expect(Number(V1)).toBe(Number("9007199254740992"));
     const { result, rerender } = renderHook(({ v }) => useOpenedSnapshot({ version: v }), {
       initialProps: { v: V1 },
     });
@@ -131,7 +132,7 @@ describe("AssignDriverDialog", () => {
     postMock.mockResolvedValue({ ok: true });
     const { rerender } = render(withClient(<AssignDriverDialog load={listItem()} onClose={() => {}} />));
     // A realtime refresh lands while the dialog is open.
-    rerender(withClient(<AssignDriverDialog load={listItem({ driver_name: "Cy", truck_assigned: "T-9", updated_at: V2 })} onClose={() => {}} />));
+    rerender(withClient(<AssignDriverDialog load={listItem({ driver_name: "Cy", truck_assigned: "T-9", row_revision: V2 })} onClose={() => {}} />));
 
     await screen.findByRole("option", { name: /Bea/ });
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "Bea" } });
@@ -143,7 +144,7 @@ describe("AssignDriverDialog", () => {
       truck: "T-2",
       expected_driver: "Ana",
       expected_truck: "T-1",
-      expected_updated_at: V1,
+      expected_row_revision: V1,
     });
   });
 
@@ -186,7 +187,7 @@ describe("TransitionMenu", () => {
     getMock.mockResolvedValue({ stages: ["Dispatched", "En Route to Pickup"] });
     postMock.mockResolvedValue({ ok: true });
     const { rerender } = render(withClient(<TransitionMenu load={listItem()} onClose={() => {}} />));
-    rerender(withClient(<TransitionMenu load={listItem({ status: "En Route to Pickup", updated_at: V2 })} onClose={() => {}} />));
+    rerender(withClient(<TransitionMenu load={listItem({ status: "En Route to Pickup", row_revision: V2 })} onClose={() => {}} />));
 
     fireEvent.click(await screen.findByRole("button", { name: 'Advance to "En Route to Pickup"' }));
     await waitFor(() => expect(postMock).toHaveBeenCalled());
@@ -194,7 +195,7 @@ describe("TransitionMenu", () => {
     expect(postMock.mock.calls[0][1]).toMatchObject({
       new_status: "En Route to Pickup",
       expected_status: "Dispatched",
-      expected_updated_at: V1,
+      expected_row_revision: V1,
     });
   });
 });

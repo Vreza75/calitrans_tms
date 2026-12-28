@@ -18,7 +18,7 @@ type Props = {
 // derive-during-render approach as EditForm, avoiding any stale
 // point-in-time snapshot of `load`.
 //
-// P1 fix: `baseVersionRef` snapshots `load.updated_at` on the
+// P1 fix: `baseVersionRef` snapshots `load.row_revision` (M-02) on the
 // null -> string transition (editing begins) and is preserved for the
 // whole editing session - a background realtime refresh of `load`
 // while `edit` is non-null must never swap it out, or a stale-version
@@ -38,22 +38,22 @@ export function NotesEditor({ load, onOwnWrite }: Props) {
   const note = edit ?? (load.dispatcher_notes || "");
 
   function handleChange(value: string) {
-    if (edit === null) baseVersionRef.current = load.updated_at;
+    if (edit === null) baseVersionRef.current = load.row_revision ?? null;
     setEdit(value);
   }
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (edit === null || saveNote.isPending) return;
-    const version = baseVersionRef.current ?? load.updated_at;
+    const version = baseVersionRef.current ?? load.row_revision;
     if (!version) return;
     setConflict(false);
     saveNote.mutate(
-      { note, expected_updated_at: version },
+      { note, expected_row_revision: version },
       {
         onSuccess: (result) => {
           notice.clear();
-          onOwnWrite?.(result.updated_at);
+          onOwnWrite?.(result.row_revision);
           setEdit(null);
           baseVersionRef.current = null;
         },

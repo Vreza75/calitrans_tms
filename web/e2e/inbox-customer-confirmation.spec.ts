@@ -48,7 +48,7 @@ function detail(id: string) {
     id, source_sender: "Elena Martinez <elena.martinez@example.com>", source_subject: `New booking ${id}`,
     source_received_at: "2026-12-20T12:00:00Z", original_email_body: "Please book one 40HC.",
     parsed_data: { Customer: "Example", "Booking Number": `EIW-${id.slice(-3)}` }, request_type: "New Booking",
-    matched_load_id: null, conversation_key: `conv-${id}`, review_status: "Open", confidence_score: 70,
+    matched_load_id: null, conversation_key: `conv-${id}`, review_status: "Open", row_revision: "1", confidence_score: 70,
     attachments: { current: [], prior: [] }, communication_summary: { message_count: 1, last_message_at: null },
     order_draft: { exists: false }, allowed_actions: ["create_load", "close_work_item", "link_to_load"],
   };

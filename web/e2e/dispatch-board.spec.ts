@@ -50,6 +50,7 @@ function loadItem(overrides: Record<string, unknown> = {}) {
     invoice_status: "",
     driver_pay_status: "",
     updated_at: "2026-08-15T12:00:00Z",
+    row_revision: "1",
     ...overrides,
   };
 }

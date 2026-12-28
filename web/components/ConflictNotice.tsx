@@ -19,6 +19,13 @@ export function ConflictNotice({ noticeKey }: { noticeKey: string }) {
   );
 }
 
+/** Which record's revision was stale (api/errors.py `details.record`). */
+export function staleRecord(error: unknown): "load" | "work_item" | "order_draft" | null {
+  if (!isStaleConflict(error)) return null;
+  const record = (error as { details?: { record?: unknown } }).details?.record;
+  return record === "work_item" || record === "order_draft" || record === "load" ? record : "load";
+}
+
 /** True when an API error is a refused, stale request: a 409 the server
  *  marks `details.reason = "stale_version"` (api/errors.py). Other 409s - an
  *  invalid transition, a customer-authority or ambiguity refusal - keep their

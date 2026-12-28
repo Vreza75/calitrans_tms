@@ -31,7 +31,7 @@ function ActiveDriversProbe() {
 function AssignDriverProbe({ loadId }: { loadId: number }) {
   const assign = useAssignDriver(loadId);
   return (
-    <button type="button" onClick={() => assign.mutate({ driver: "Joe Driver", truck: "T-100", expected_driver: "", expected_truck: "", expected_updated_at: "2026-12-22T16:00:00.123456Z" })}>
+    <button type="button" onClick={() => assign.mutate({ driver: "Joe Driver", truck: "T-100", expected_driver: "", expected_truck: "", expected_row_revision: "7" })}>
       {assign.isSuccess ? "done" : "assign"}
     </button>
   );
@@ -42,7 +42,7 @@ function TransitionLoadProbe({ loadId }: { loadId: number }) {
   return (
     <button
       type="button"
-      onClick={() => transition.mutate({ new_status: "En Route to Pickup", note: "", override: false, override_reason: "", expected_status: "Dispatched", expected_updated_at: "2026-12-22T16:00:00.123456Z" })}
+      onClick={() => transition.mutate({ new_status: "En Route to Pickup", note: "", override: false, override_reason: "", expected_status: "Dispatched", expected_row_revision: "7" })}
     >
       {transition.isSuccess ? "done" : "transition"}
     </button>
@@ -79,7 +79,7 @@ describe("useAssignDriver", () => {
       truck: "T-100",
       expected_driver: "",
       expected_truck: "",
-      expected_updated_at: "2026-12-22T16:00:00.123456Z",
+      expected_row_revision: "7",
     });
 
     const invalidatedKeys = invalidateSpy.mock.calls.map((call) => call[0]?.queryKey);
@@ -107,7 +107,7 @@ describe("useTransitionLoad", () => {
       override: false,
       override_reason: "",
       expected_status: "Dispatched",
-      expected_updated_at: "2026-12-22T16:00:00.123456Z",
+      expected_row_revision: "7",
     });
 
     const invalidatedKeys = invalidateSpy.mock.calls.map((call) => call[0]?.queryKey);

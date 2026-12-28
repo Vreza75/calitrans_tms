@@ -17,7 +17,7 @@ type Pin = { id: EntityId; version: string };
 export function usePinnedLoadVersion(loadId: EntityId | null) {
   const detailQuery = useLoadDetail(loadId);
   const target = detailQuery.data && loadId !== null && detailQuery.data.id === loadId ? detailQuery.data : null;
-  const currentVersion = target?.updated_at ?? null;
+  const currentVersion = target?.row_revision ?? null;
   const [pin, setPin] = useState<Pin | null>(null);
   const [awaitingRefresh, setAwaitingRefresh] = useState(false);
 

@@ -48,12 +48,12 @@ export function QuickActions({ load, openedVersion, onOwnWrite, onConflict }: Pr
   function run(action: typeof markMissingInfo) {
     if (openedVersion === null) return;
     action.mutate(
-      { note, expected_updated_at: openedVersion },
+      { note, expected_row_revision: openedVersion },
       {
         onSuccess: (result: LoadCommandResult) => {
           notice.clear();
           setNote("");
-          onOwnWrite(result.updated_at);
+          onOwnWrite(result.row_revision);
         },
         onError: (error) => {
           if (isStaleConflict(error)) {

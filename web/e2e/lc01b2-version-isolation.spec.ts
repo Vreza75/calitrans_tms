@@ -14,8 +14,10 @@ const LOAD = "9007199254740993"; // 2^53 + 1 - Number() would make it ...992
 const OTHER_LOAD = "9007199254740992"; // 2^53, adjacent
 const ITEM = "9007199254740995";
 const OTHER_ITEM = "9007199254740996";
-const V1 = "2026-12-22T16:00:00.123456Z";
-const V2 = "2026-12-22T16:00:00.123457Z"; // one microsecond later
+// Row revisions above 2^53: as JavaScript numbers V1 would collapse onto 2^53.
+const V1 = "9007199254740993";
+const V2 = "9007199254740994";
+const V3 = "9007199254740995";
 const STALE = "This load was changed by someone else. Refresh it and try again.";
 
 const DISPATCHER = {
@@ -50,7 +52,7 @@ function boardLoad(state: { driver: string; truck: string; version: string }) {
     id: LOAD, type: "Import", booking_number: "BKG-BIG", reference_number: "", container_number: "",
     customer: "Acme", port: "Port of LA", warehouse: "Main", status: "Ready to Dispatch",
     driver_name: state.driver, truck_assigned: state.truck, delivery_need_date: null, document_cutoff: null,
-    invoice_status: "", driver_pay_status: "", updated_at: state.version,
+    invoice_status: "", driver_pay_status: "", updated_at: "2026-12-22T16:00:00Z", row_revision: state.version,
   };
 }
 
@@ -68,13 +70,13 @@ async function mockBoard(page: Page) {
     const body = route.request().postDataJSON() as Record<string, unknown>;
     sent.push({ path: new URL(route.request().url()).pathname, body });
     // Behaves like the server: the version and assignment must match.
-    if (body.expected_updated_at !== server.version || body.expected_driver !== server.driver) {
+    if (body.expected_row_revision !== server.version || body.expected_driver !== server.driver) {
       return route.fulfill(conflict());
     }
     server.driver = String(body.driver);
     server.truck = String(body.truck);
-    server.version = "2026-12-22T16:00:09.000001Z";
-    return route.fulfill({ json: { ok: true, reason: "", status: "Ready to Dispatch", closeout_stage: "", updated_at: server.version } });
+    server.version = V3;
+    return route.fulfill({ json: { ok: true, reason: "", status: "Ready to Dispatch", closeout_stage: "", row_revision: server.version } });
   });
   return { server, sent };
 }
@@ -89,7 +91,7 @@ function loadDetail(id: string, version: string, status = "Ready to Dispatch") {
     billing_notes: "", dispatcher_notes: "", invoice_status: "", driver_pay_status: "", closeout_stage: "",
     steamship_line: "", vessel_name: "", terminal: "", pickup_appointment: null, delivery_appointment: null,
     empty_return_location: "", empty_return_date: null, parent_booking_key: "", container_sequence: null,
-    container_total: null, created_at: null, updated_at: version,
+    container_total: null, created_at: null, updated_at: "2026-12-22T16:00:00Z", row_revision: version,
   };
 }
 
@@ -110,9 +112,9 @@ async function mockLoads(page: Page) {
     const id = /loads\/(\d+)\//.exec(route.request().url())![1];
     const body = route.request().postDataJSON() as Record<string, unknown>;
     sent.push({ path: new URL(route.request().url()).pathname, body });
-    if (body.expected_updated_at !== versions.get(id)) return route.fulfill(conflict());
-    versions.set(id, "2026-12-22T16:00:09.000001Z");
-    return route.fulfill({ json: { ok: true, load_id: id, status: "Booking Verified", reason: "", updated_at: versions.get(id) } });
+    if (body.expected_row_revision !== versions.get(id)) return route.fulfill(conflict());
+    versions.set(id, V3);
+    return route.fulfill({ json: { ok: true, load_id: id, status: "Booking Verified", reason: "", row_revision: versions.get(id) } });
   });
   return { versions, sent, detailPaths };
 }
@@ -130,12 +132,13 @@ function summary(id: string) {
   };
 }
 
-function itemDetail(id: string, reviewStatus: string) {
+function itemDetail(id: string, reviewStatus: string, revision: string) {
   return {
     id, source_sender: "ops@example.test", source_subject: `Booking update ${id}`,
     source_received_at: "2026-12-20T12:00:00Z", original_email_body: "Please update.",
     parsed_data: { "Booking Number": `BKG-${id.slice(-3)}` }, request_type: "Booking Update",
-    matched_load_id: null, conversation_key: `conv-${id}`, review_status: reviewStatus, confidence_score: 80,
+    matched_load_id: null, conversation_key: `conv-${id}`, review_status: reviewStatus, row_revision: revision,
+    confidence_score: 80,
     attachments: { current: [], prior: [] }, communication_summary: { message_count: 1, last_message_at: null },
     order_draft: { exists: false }, allowed_actions: ["close_work_item", "link_to_load"],
   };
@@ -143,6 +146,8 @@ function itemDetail(id: string, reviewStatus: string) {
 
 async function mockInbox(page: Page) {
   const reviewStatus = new Map([[ITEM, "Open"], [OTHER_ITEM, "Open"]]);
+  const itemRevision = new Map([[ITEM, "7"], [OTHER_ITEM, "3"]]);
+  const bump = (id: string) => itemRevision.set(id, String(Number(itemRevision.get(id)) + 1));
   const sent: Sent[] = [];
   await page.route("**/api/v1/work-items/counts**", (route) => route.fulfill({ json: { counts: [] } }));
   await page.route("**/api/v1/work-items?**", (route) => route.fulfill({ json: {
@@ -157,19 +162,22 @@ async function mockInbox(page: Page) {
     const [, id, action] = /work-items\/(\d+)\/(link-load|close)$/.exec(new URL(route.request().url()).pathname)!;
     const body = route.request().postDataJSON() as Record<string, unknown>;
     sent.push({ path: new URL(route.request().url()).pathname, body });
-    if (action === "close") {
-      if (body.expected_review_status !== reviewStatus.get(id)) {
-        return route.fulfill(conflict("This work item changed since it was opened."));
-      }
-      reviewStatus.set(id, "Closed");
+    // Behaves like the server: the work item's revision must match, and
+    // every write bumps it.
+    if (body.expected_row_revision !== itemRevision.get(id)) {
+      return route.fulfill({ status: 409, json: { error: { code: "CONFLICT",
+        message: "This work item changed since it was opened.",
+        details: { reason: "stale_version", record: "work_item" } } } });
     }
+    if (action === "close") reviewStatus.set(id, "Closed");
+    bump(id);
     return route.fulfill({ json: { ok: true, work_item_id: id, detail: "" } });
   });
   await page.route(/\/api\/v1\/work-items\/\d+$/, (route) => {
     const id = /work-items\/(\d+)$/.exec(new URL(route.request().url()).pathname)![1];
-    return route.fulfill({ json: itemDetail(id, reviewStatus.get(id) ?? "Open") });
+    return route.fulfill({ json: itemDetail(id, reviewStatus.get(id) ?? "Open", itemRevision.get(id) ?? "1") });
   });
-  return { reviewStatus, sent };
+  return { reviewStatus, itemRevision, bump, sent };
 }
 
 // --- The scenarios, on desktop and phone ------------------------------------
@@ -191,7 +199,7 @@ function scenarios() {
     await expect(page.getByTestId("conflict-notice")).toContainText(STALE);
     expect(board.sent[0]).toEqual({
       path: `/api/v1/loads/${LOAD}/assign-driver`,
-      body: { driver: "Joe Driver", truck: "T-100", expected_driver: "Ana", expected_truck: "T-1", expected_updated_at: V1 },
+      body: { driver: "Joe Driver", truck: "T-100", expected_driver: "Ana", expected_truck: "T-1", expected_row_revision: V1 },
     });
     await expect(page.getByText("Driver: Someone Else")).toBeVisible(); // refreshed
 
@@ -202,7 +210,7 @@ function scenarios() {
     await page.getByRole("combobox", { name: "Driver" }).selectOption("Joe Driver");
     await page.getByRole("button", { name: "Assign", exact: true }).click();
     await expect(page.getByText("Driver: Joe Driver")).toBeVisible();
-    expect(board.sent[1].body).toMatchObject({ expected_driver: "Someone Else", expected_truck: "T-999", expected_updated_at: V2 });
+    expect(board.sent[1].body).toMatchObject({ expected_driver: "Someone Else", expected_truck: "T-999", expected_row_revision: V2 });
     await expect(page.getByTestId("conflict-notice")).toHaveCount(0); // cleared by the successful action
   });
 
@@ -219,7 +227,7 @@ function scenarios() {
     await page.getByLabel("Note (optional)").fill("checked");
     await page.getByRole("button", { name: "Mark Booking Verified" }).click();
     await expect(page.getByTestId("conflict-notice")).toContainText(STALE);
-    expect(loads.sent[0]).toEqual({ path: `/api/v1/loads/${LOAD}/verify-booking`, body: { note: "checked", expected_updated_at: V1 } });
+    expect(loads.sent[0]).toEqual({ path: `/api/v1/loads/${LOAD}/verify-booking`, body: { note: "checked", expected_row_revision: V1 } });
 
     await page.reload();
     await expect(page.getByTestId("conflict-notice")).toContainText(STALE);
@@ -234,11 +242,11 @@ function scenarios() {
     await page.goto(`/app/loads/${LOAD}`);
     await page.getByRole("button", { name: "Mark Booking Verified" }).click();
     await expect.poll(() => loads.sent.length).toBe(2);
-    expect(loads.sent[1].body).toEqual({ note: "", expected_updated_at: V2 });
+    expect(loads.sent[1].body).toEqual({ note: "", expected_row_revision: V2 });
     await expect(page.getByTestId("conflict-notice")).toHaveCount(0);
   });
 
-  test("Inbox: link sends the exact target and its version at selection; close sends the status at open; nothing carries to another item", async ({ page }) => {
+  test("Inbox: link sends the work item's revision and the exact target's at selection; own writes re-pin; close is checked; nothing carries to another item", async ({ page }) => {
     const loads = await mockLoads(page);
     const inbox = await mockInbox(page);
     await login(page);
@@ -247,15 +255,24 @@ function scenarios() {
     await page.getByLabel("Load ID to link").fill(LOAD);
     await expect(page.getByTestId("link-target")).toContainText(`Load #${LOAD}`);
     loads.versions.set(LOAD, V2); // changed after selection, before Link
+    const refetched = page.waitForResponse(
+      (r) => r.request().method() === "GET" && new URL(r.url()).pathname === `/api/v1/work-items/${ITEM}`,
+    );
     await page.getByRole("button", { name: "Link" }).click();
     await expect.poll(() => inbox.sent.length).toBe(1);
-    expect(inbox.sent[0]).toEqual({ path: `/api/v1/work-items/${ITEM}/link-load`, body: { load_id: LOAD, expected_updated_at: V1 } });
+    expect(inbox.sent[0]).toEqual({
+      path: `/api/v1/work-items/${ITEM}/link-load`,
+      body: { load_id: LOAD, expected_row_revision: "7", expected_load_row_revision: V1 },
+    });
 
-    // The work item is closed elsewhere after this operator opened it.
-    inbox.reviewStatus.set(ITEM, "Closed");
+    // The operator's own link bumped the item to "8"; the panel adopts that
+    // (no conflict). Then someone else changes the item ("9") before Close.
+    await refetched;
+    await expect(page.getByRole("button", { name: "Close", exact: true })).toBeEnabled();
+    inbox.bump(ITEM);
     await page.getByRole("button", { name: "Close", exact: true }).click();
     await expect(page.getByTestId("conflict-notice")).toContainText("changed since it was opened");
-    expect(inbox.sent[1]).toEqual({ path: `/api/v1/work-items/${ITEM}/close`, body: { reason: "", expected_review_status: "Open" } });
+    expect(inbox.sent[1]).toEqual({ path: `/api/v1/work-items/${ITEM}/close`, body: { reason: "", expected_row_revision: "8" } });
 
     // Selecting another item starts clean: no typed target, no notice.
     await page.getByRole("button", { name: new RegExp(`Booking update ${OTHER_ITEM}`) }).click();

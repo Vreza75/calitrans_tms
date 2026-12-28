@@ -10,7 +10,7 @@ import { QuickActions } from "@/components/load-workspace/QuickActions";
 import type { LoadDetail } from "@/lib/api/types";
 import { resetConflictNoticesForTests } from "@/lib/state/conflictNotices";
 
-const VERSION = "2026-12-22T16:00:00.123456Z";
+const VERSION = "41"; // the row revision the page opened at
 const onOwnWrite = vi.fn();
 const onConflict = vi.fn();
 
@@ -68,6 +68,7 @@ function load(overrides: Partial<LoadDetail> = {}): LoadDetail {
     container_total: null,
     created_at: null,
     updated_at: null,
+    row_revision: VERSION,
     ...overrides,
   };
 }
@@ -128,7 +129,7 @@ describe("QuickActions mutation wiring", () => {
     await waitFor(() => expect(postMock).toHaveBeenCalled());
     expect(postMock).toHaveBeenCalledWith("/api/v1/loads/1/mark-missing-info", {
       note: "missing BOL",
-      expected_updated_at: VERSION,
+      expected_row_revision: VERSION,
     });
   });
 
@@ -161,11 +162,11 @@ describe("QuickActions LC-01B.2 version contract", () => {
 
   it("reports the new version after a successful action", async () => {
     permissions = ["load:verify"];
-    postMock.mockResolvedValue({ ok: true, load_id: "1", status: "Ready", updated_at: "2026-12-22T16:00:01.000001Z" });
+    postMock.mockResolvedValue({ ok: true, load_id: "1", status: "Ready", row_revision: "42" });
     renderQuickActions();
     screen.getByRole("button", { name: "Mark Booking Verified" }).click();
-    await waitFor(() => expect(onOwnWrite).toHaveBeenCalledWith("2026-12-22T16:00:01.000001Z"));
-    expect(postMock).toHaveBeenCalledWith("/api/v1/loads/1/verify-booking", { note: "", expected_updated_at: VERSION });
+    await waitFor(() => expect(onOwnWrite).toHaveBeenCalledWith("42"));
+    expect(postMock).toHaveBeenCalledWith("/api/v1/loads/1/verify-booking", { note: "", expected_row_revision: VERSION });
   });
 
   it("a stale refusal leaves a persistent explanation and asks for a rebase", async () => {

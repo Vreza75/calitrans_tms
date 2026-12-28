@@ -782,11 +782,11 @@ export interface components {
             /** Expected Truck */
             expected_truck: string;
             /**
-             * Expected Updated At
-             * Format: date-time
-             * @description The record's updated_at exactly as last returned by the API, sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
              */
-            expected_updated_at: string;
+            expected_row_revision: string;
         };
         /**
          * AttachmentMetaOut
@@ -839,8 +839,12 @@ export interface components {
              * @default
              */
             reason: string;
-            /** Expected Review Status */
-            expected_review_status: string;
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
         };
         /** CommandResultOut */
         CommandResultOut: {
@@ -1105,11 +1109,17 @@ export interface components {
              */
             load_id: string;
             /**
-             * Expected Updated At
-             * Format: date-time
-             * @description The record's updated_at exactly as last returned by the API, sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
              */
-            expected_updated_at: string;
+            expected_row_revision: string;
+            /**
+             * Expected Load Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_load_row_revision: string;
         };
         /** LoadCommandResultOut */
         LoadCommandResultOut: {
@@ -1131,8 +1141,8 @@ export interface components {
              * @default
              */
             reason: string;
-            /** Updated At */
-            updated_at?: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** LoadCommunicationOut */
         LoadCommunicationOut: {
@@ -1288,6 +1298,8 @@ export interface components {
             created_at: string | null;
             /** Updated At */
             updated_at: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /**
          * LoadDocumentMetaOut
@@ -1350,13 +1362,15 @@ export interface components {
             driver_pay_status: string;
             /** Updated At */
             updated_at: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /**
          * LoadNoteOnlyIn
          * @description Shared body shape for the three status quick-actions - each takes
          *     an optional note, same as application/loads/commands.py's
          *     mark_load_missing_info/verify_load_booking/cancel_load - and, since
-         *     LC-01B.2, the load's version as the operator opened it.
+         *     LC-01B.2 / M-02, the load's row revision as the operator opened it.
          */
         LoadNoteOnlyIn: {
             /**
@@ -1365,11 +1379,11 @@ export interface components {
              */
             note: string;
             /**
-             * Expected Updated At
-             * Format: date-time
-             * @description The record's updated_at exactly as last returned by the API, sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
              */
-            expected_updated_at: string;
+            expected_row_revision: string;
         };
         /** LoadPageOut */
         LoadPageOut: {
@@ -1420,6 +1434,8 @@ export interface components {
             truck_assigned: string;
             /** Updated At */
             updated_at: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** LoadTimelineEventOut */
         LoadTimelineEventOut: {
@@ -1528,6 +1544,8 @@ export interface components {
             service_flow?: string | null;
             /** Updated At */
             updated_at?: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** OrderDraftSummaryOut */
         OrderDraftSummaryOut: {
@@ -1545,6 +1563,8 @@ export interface components {
             service_flow?: string | null;
             /** Updated At */
             updated_at?: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** QueueCountOut */
         QueueCountOut: {
@@ -1577,11 +1597,11 @@ export interface components {
             /** Note */
             note: string;
             /**
-             * Expected Updated At
-             * Format: date-time
-             * @description The record's updated_at exactly as last returned by the API, sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
              */
-            expected_updated_at: string;
+            expected_row_revision: string;
         };
         /** SortMetaOut */
         SortMetaOut: {
@@ -1616,11 +1636,11 @@ export interface components {
             /** Expected Status */
             expected_status: string;
             /**
-             * Expected Updated At
-             * Format: date-time
-             * @description The record's updated_at exactly as last returned by the API, sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
              */
-            expected_updated_at: string;
+            expected_row_revision: string;
         };
         /** TransitionResultOut */
         TransitionResultOut: {
@@ -1632,8 +1652,8 @@ export interface components {
             status: string;
             /** Closeout Stage */
             closeout_stage: string;
-            /** Updated At */
-            updated_at?: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** UpdateLoadFieldsIn */
         UpdateLoadFieldsIn: {
@@ -1642,11 +1662,11 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
-             * Expected Updated At
-             * Format: date-time
-             * @description The record's updated_at exactly as last returned by the API, sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
              */
-            expected_updated_at: string;
+            expected_row_revision: string;
         };
         /** UpdateLoadIn */
         UpdateLoadIn: {
@@ -1666,11 +1686,17 @@ export interface components {
              */
             fill_blank_only: boolean;
             /**
-             * Expected Updated At
-             * Format: date-time
-             * @description The record's updated_at exactly as last returned by the API, sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
              */
-            expected_updated_at: string;
+            expected_row_revision: string;
+            /**
+             * Expected Load Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_load_row_revision: string;
         };
         /** UpdateLoadOut */
         UpdateLoadOut: {
@@ -1696,11 +1722,11 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
-             * Expected Updated At
-             * Format: date-time
-             * @description The record's updated_at exactly as last returned by the API, sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
              */
-            expected_updated_at: string;
+            expected_row_revision: string;
         };
         /** UpdateOrderDraftOut */
         UpdateOrderDraftOut: {
@@ -1710,8 +1736,8 @@ export interface components {
             conversation_key: string;
             /** Updated Fields */
             updated_fields: string[];
-            /** Updated At */
-            updated_at?: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** ValidationError */
         ValidationError: {
@@ -1761,6 +1787,8 @@ export interface components {
             order_draft: components["schemas"]["OrderDraftSummaryOut"];
             /** Allowed Actions */
             allowed_actions: string[];
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** WorkItemPageOut */
         WorkItemPageOut: {
@@ -1828,6 +1856,8 @@ export interface components {
             service_flow: string;
             /** Attachment Count */
             attachment_count: number;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** WorkerJobStatusOut */
         WorkerJobStatusOut: {
