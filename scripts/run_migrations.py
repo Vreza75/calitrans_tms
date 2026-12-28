@@ -58,6 +58,9 @@ DATABASE_DIR = REPO_ROOT / "database"
 #                                               only; EI-1A customer-master serialization)
 #   customer_master_guard_hardening_migration.sql - ENABLE ALWAYS + no TRUNCATE on customers
 #                                               (needs customer_master_lock_migration.sql)
+#   row_revision_migration.sql               - ALTERs loads, order_intake, order_intake_drafts (M-02;
+#                                               needs schema.sql, order_intake_migration.sql,
+#                                               multi_container_migration.sql)
 MIGRATION_ORDER = [
     "schema.sql",
     "portpro_style_migration.sql",
@@ -83,6 +86,7 @@ MIGRATION_ORDER = [
     "operations_ai_feedback_idempotency_migration.sql",
     "customer_master_lock_migration.sql",
     "customer_master_guard_hardening_migration.sql",
+    "row_revision_migration.sql",
 ]
 
 
