@@ -1,5 +1,15 @@
 # Session Handoff
 
+## LC-01B.2-P2-CLOSURE: M-02 row revisions (2026-12-28)
+
+The independent review of PR #41 at `c85982c` was HOLD with four P2 findings, now closed on the same branch. The canonical record is [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md).
+
+- **Migration M-02** (`database/row_revision_migration.sql`, owner-approved, disposable databases only) adds a trigger-maintained BIGINT `row_revision` to `loads`, `order_intake` and `order_intake_drafts`, plus `row_revision_floor` as the rollback/reapply safeguard. It is certified on PostgreSQL 16.15 and 17.12.
+- All version contracts use `expected_row_revision`. Inbox link and update-load also send `expected_load_row_revision`. Revisions are checked before no-op filtering and side effects. Streamlit binds every submit to the revision captured when the form was opened.
+- Reproductions at `c85982c`, with their output, are in `docs/architecture/evidence/lc01b2_p2/`. Closure tests are in `tests/integration/operations_inbox/test_lc01b2_p2_closure.py`.
+- **Outstanding:** LC-08-SCHEMA-01 (`save_dispatch_progress` columns have no migration; not fully certified). The direct Streamlit inbox call to `update_load_from_inbox_item` does not send revisions. AUTH-READ-01 and the residual static coverage guard P3 remain.
+- The remediation needs independent review; the implementer cannot certify it.
+
 ## LC-01B.2 Exact identifiers and mandatory concurrency (2026-12-22)
 
 Branch `feat/lc-01b-2-identifiers-concurrency` from master `c819caf` (PR #40 squash). Design, coverage matrix and limitations: [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md), section 0A.

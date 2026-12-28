@@ -1,6 +1,6 @@
 # LC-01A: Operational command-boundary design
 
-**Initiative:** LOAD-LIFECYCLE-01. **Base:** `d31679f004fce8c4a3eea9f430c896b55bc576e8` (master after PR #39). **Status:** design closed (LC-01A-DESIGN-CLOSURE, 2026-12-21), with owner decisions recorded below. **LC-01B.1 merged** (PR #40, squash `c819caf`; see section 0). **LC-01B.2 implemented** on branch `feat/lc-01b-2-identifiers-concurrency` (see section 0A). LC-01B.3 not started. **References:** LOAD-LIFECYCLE-01A assessment, [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md), PR #39.
+**Initiative:** LOAD-LIFECYCLE-01. **Base:** `d31679f004fce8c4a3eea9f430c896b55bc576e8` (master after PR #39). **Status:** design closed (LC-01A-DESIGN-CLOSURE, 2026-12-21), with owner decisions recorded below. **LC-01B.1 merged** (PR #40, squash `c819caf`; see section 0). **LC-01B.2 implemented** on branch `feat/lc-01b-2-identifiers-concurrency` (see section 0A), with the **P2 closure** replacing timestamp versions by M-02 row revisions (section 0B). LC-01B.3 not started. **References:** LOAD-LIFECYCLE-01A assessment, [TMS_ARCH_03_DIRECTION.md](TMS_ARCH_03_DIRECTION.md), PR #39.
 
 ## Decisions
 
@@ -120,6 +120,19 @@ These write without passing through a human command. LC-01B.1 does not change or
 - **Promotion needs a fresh session:** the session role is still checked first, so a promoted account must sign in again to use its new permission. Demotion and disablement take effect on the next command.
 - **No account cache:** each human command adds one indexed, share-locked `app_users` read inside its existing or new transaction.
 
+## 0B. LC-01B.2-P2-CLOSURE: row revisions (supersedes 0A's version tokens)
+
+The independent review of PR #41 at `c85982cc0622fa95251ff27810d5efd597f512a5` returned HOLD with four P2 findings. All four are closed. The canonical record (design, forward and rollback SQL, test plan, acceptance criteria) is [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md).
+
+- **Version tokens are row revisions.** `loads`, `order_intake` and `order_intake_drafts` carry a trigger-maintained BIGINT `row_revision`. Every contract that section 0A describes with `expected_updated_at` or `expected_review_status` now uses `expected_row_revision`. `updated_at` is an audit timestamp only. Migration M-02 was approved by the owner on 2026-12-28.
+- **P2-03:** `link_work_item_to_load` and `update_load_from_work_item` also require the work item's revision (`expected_row_revision`), with the target load's as `expected_load_row_revision`.
+- **P2-04:** revisions are compared before no-op filtering and before any audit row, communication, domain event or outbox write.
+- **P2-02:** the Streamlit pages bind every submit to the revision captured when the form or workspace was opened (`ui_components/revision_snapshot.py`).
+- **Stale 409s** now name their record (`details.record`), so the web re-pins only the stale one.
+- **LC-08-SCHEMA-01** (outstanding, separate): `save_dispatch_progress` writes `loads` columns no repository migration creates, so it is not fully certified (L1 below).
+
+The rest of section 0A stands as the record of LC-01B.2 itself. Where it says `updated_at`, version or `expected_review_status`, read row revision.
+
 ## 0A. LC-01B.2 implementation status
 
 LC-01B.2 delivers exact load identifiers and the mandatory concurrency contracts from the section 3.3 matrix. **No migration** (the existing `updated_at` triggers are the version tokens; M-02 stays optional), no LC-01B.3 request ledger, no new state-transition rules, no new Streamlit functionality. Base `c819cafe7a453e812778e38b38aed13c10096ff6`.
@@ -167,7 +180,7 @@ Tests: **U1** `tests/test_lc01b2_contracts.py` (signature guard, OpenAPI require
 
 ### 0A.4 Limitations
 
-- **L1 `save_dispatch_progress` schema drift (pre-existing):** no repository migration creates `loads.current_location`, `eta`, `live_load_status`, `live_unload_status` or `last_driver_update`, so this command cannot run on a disposable database built from the repository schema. Its version guard is certified by a unit test with a mocked connection (U3) and its missing-version refusal on PostgreSQL (P7); the stale case on PostgreSQL is skipped with this reason. Resolving the drift needs a migration and owner approval; none was made.
+- **L1 = LC-08-SCHEMA-01, `save_dispatch_progress` schema drift (pre-existing, outstanding):** no repository migration creates `loads.current_location`, `eta`, `live_load_status`, `live_unload_status` or `last_driver_update`, so this command cannot run on a disposable database built from the repository schema. Its version guard is certified by a unit test with a mocked connection (U3) and its missing-version refusal on PostgreSQL (P7); the stale case on PostgreSQL is skipped with this reason. Resolving the drift needs a migration and owner approval; none was made.
 - **L2** Timestamp versions are equality-only and not monotonic; two writes collide only if their transactions start in the same microsecond (section 3.1). M-02 stays optional.
 - **L3** Read paths stay unaccount-bound (AUTH-READ-01, below).
 - **L4** The Streamlit pages hold the frame they rendered; a stale page is refused with the conflict message and the operator refreshes. No Streamlit UI was added.

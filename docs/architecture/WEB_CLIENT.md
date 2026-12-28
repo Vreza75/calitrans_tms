@@ -140,21 +140,26 @@ generated file.
   `web/lib/api/identifiers.ts`). Never pass one through `Number()`,
   `parseInt()` or unary `+`: 2^53 + 1 and 2^53 are the same JavaScript
   number. Route ids go through `parseEntityId`.
-- **Every state-updating request carries the version the operator saw.**
-  Load commands send `expected_updated_at` (plus `expected_status` or the
-  expected driver and truck where the matrix in
-  `docs/architecture/LC_01A_COMMAND_BOUNDARY.md` section 0A.2 says so);
-  close sends `expected_review_status`; inbox update and link send the
-  *target* load's version. The value is an opaque string: compare for
-  equality only, never parse it into a `Date` (that drops microseconds).
+- **Every state-updating request carries the row revision the operator
+  saw** (M-02, `docs/architecture/M02_ROW_REVISIONS.md`). Load commands
+  send `expected_row_revision` (plus `expected_status`, or the expected
+  driver and truck, where the matrix says so); close sends the work item's
+  `expected_row_revision`; inbox update and link send the work item's
+  `expected_row_revision` and the *target* load's
+  `expected_load_row_revision`. Revisions are decimal strings: compare for
+  equality only, never convert with `Number()` (values above 2^53 would
+  merge). `updated_at` is an audit timestamp, never a version.
 - **Pin at open, not at submit.** `useOpenedSnapshot`
   (`web/lib/state/useOpenedVersion.ts`) pins the snapshot when a dialog
   opens or a page loads; `usePinnedLoadVersion` pins a target load when
   it is selected. A realtime refresh never changes a pinned value. After
   a stale refusal the control waits for the refreshed record, then pins
   that.
-- **Stale refusals** are 409 with `details.reason = "stale_version"`
-  (`isStaleConflict` in `web/components/ConflictNotice.tsx`). Their
+- **Stale refusals** are 409 with `details.reason = "stale_version"` and
+  `details.record` naming the stale record (`isStaleConflict`,
+  `staleRecord` in `web/components/ConflictNotice.tsx`); the inbox re-pins
+  only that record. After the operator's own successful write, the panel
+  adopts the refreshed revision of each record that write changed. Their
   explanation goes to the per-record conflict store
   (`web/lib/state/conflictNotices.ts`, tab `sessionStorage`) and is shown
   by `ConflictNotice` until dismissed or until an action on that record
