@@ -3,7 +3,7 @@ from contextlib import contextmanager
 import pytest
 
 from services import dispatch_transition_service as svc
-from tests.version_support import VERSION
+from tests.version_support import REVISION
 
 
 class _FakeDb:
@@ -16,14 +16,16 @@ class _FakeDb:
         self.created_by_seen = []
         self.realtime_events = []
 
-    stale = False  # LC-01B.2: simulate a version that no longer matches
+    stale = False  # M-02: simulate a revision that no longer matches
 
-    def read_load_for_update(self, load_id: int, *, conn=None, expected_updated_at=None) -> dict | None:
+    def read_load_for_update(self, load_id: int, *, conn=None) -> dict | None:
         self.conns_seen.append(conn)
         if self.load is None:
             return None
         row = dict(self.load)
-        row["version_is_current"] = None if expected_updated_at is None else not self.stale
+        # M-02: the locked read returns the row revision - REVISION unless the
+        # test simulates someone else's write since the caller opened it.
+        row["row_revision"] = REVISION + 1 if self.stale else REVISION
         return row
 
     def update_row_fields(self, load_id: int, updates: dict, *, conn=None, actor_display_name: str = "dispatcher") -> None:
@@ -80,7 +82,7 @@ def _wire(fake, monkeypatch):
     monkeypatch.setattr(svc, "_emit_load_status_changed_event", fake.emit_status_changed_event)
     monkeypatch.setattr(svc, "_emit_load_assignment_changed_event", fake.emit_assignment_changed_event)
     monkeypatch.setattr(svc, "transaction", _fake_transaction)
-    monkeypatch.setattr(svc, "_current_version", lambda load_id, *, conn: VERSION)
+    monkeypatch.setattr(svc, "_current_revision", lambda load_id, *, conn: REVISION)
 
 
 def test_assign_and_start_writes_driver_truck_and_status_in_separate_calls(import_load, monkeypatch):
@@ -142,7 +144,7 @@ def test_forced_failure_mid_transaction_rolls_back_status_write(import_load, mon
 
     monkeypatch.setattr(svc, "_insert_assignment_audit", _boom)
     monkeypatch.setattr(svc, "transaction", _fake_transaction)
-    monkeypatch.setattr(svc, "_current_version", lambda load_id, *, conn: VERSION)
+    monkeypatch.setattr(svc, "_current_revision", lambda load_id, *, conn: REVISION)
 
     with pytest.raises(RuntimeError):
         svc.apply_transition(1, "En Route to Pickup", driver="Alex", truck="T1")

@@ -14,7 +14,7 @@ from api.schemas.identifiers import BIGINT_MAX, BIGINT_MIN, parse_identifier
 from api.schemas.work_items import WorkItemSummaryOut
 from application.loads.models import UpdateLoadResult
 from tests.auth_support import session_client
-from tests.version_support import VERSION_TEXT
+from tests.version_support import REVISION_TEXT
 
 TARGET = 9007199254740995      # Number("9007199254740995") === 9007199254740996 in JavaScript
 NEIGHBOUR = 9007199254740996
@@ -50,13 +50,14 @@ def test_update_load_passes_the_exact_string_id_to_the_command(client, monkeypat
 
     calls = []
 
-    def command(work_item_id, load_id, approved_fields, *, actor, expected_updated_at, fill_blank_only):
+    def command(work_item_id, load_id, approved_fields, *, actor, expected_row_revision, expected_load_row_revision, fill_blank_only):
         calls.append((work_item_id, load_id))
         return UpdateLoadResult(ok=True, load_id=load_id, updated_fields=["warehouse"], skipped_fields=[])
 
     monkeypatch.setattr(router_module, "update_load_from_work_item", command)
     r = client.post(f"/api/v1/work-items/{TARGET + 2}/update-load",
-                    json={"load_id": str(TARGET), "approved_fields": {"Warehouse": "W"}, "expected_updated_at": VERSION_TEXT})
+                    json={"load_id": str(TARGET), "approved_fields": {"Warehouse": "W"}, "expected_row_revision": REVISION_TEXT,
+                          "expected_load_row_revision": REVISION_TEXT})
     assert r.status_code == 200, r.text
     assert calls == [(TARGET + 2, TARGET)]
     assert type(calls[0][1]) is int
@@ -110,7 +111,7 @@ def test_responses_refuse_a_float_identifier():
                 confidence_score=0, conversation_key="", case_id=None, attachment_count=0)
     fields = set(WorkItemSummaryOut.model_fields)
     data = {k: v for k, v in base.items() if k in fields}
-    data.update({k: "" for k in fields if k not in data and k != "matched_load_id"})
+    data.update({k: "" for k in fields if k not in data and k not in ("matched_load_id", "row_revision")})
     with pytest.raises(ValidationError):
         WorkItemSummaryOut(**data, matched_load_id=float(TARGET))
     assert WorkItemSummaryOut(**data, matched_load_id=TARGET).model_dump(mode="json")["matched_load_id"] == str(TARGET)

@@ -103,10 +103,10 @@ def _load(engine, booking, container, customer):
 def _post(client, headers, intake, route, payload):
     # LC-01B.2: an operator acting now sends the target's current version.
     import db_client
-    from tests.version_support import with_current_version
+    from tests.version_support import with_current_revisions
 
     with db_client.transaction() as conn:
-        payload = with_current_version(conn, route, payload, intake)
+        payload = with_current_revisions(conn, route, payload, intake)
     return client.post(f"/api/v1/work-items/{intake}/{route}", json=payload, headers=headers)
 
 

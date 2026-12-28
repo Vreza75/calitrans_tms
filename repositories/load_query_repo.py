@@ -54,7 +54,8 @@ _LIST_COLUMNS = """
     document_cutoff,
     invoice_status,
     driver_pay_status,
-    updated_at
+    updated_at,
+    row_revision
 """
 
 _DETAIL_COLUMNS = """
@@ -93,7 +94,8 @@ _DETAIL_COLUMNS = """
     container_sequence,
     container_total,
     created_at,
-    updated_at
+    updated_at,
+    row_revision
 """
 
 

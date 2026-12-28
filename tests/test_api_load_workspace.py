@@ -19,7 +19,7 @@ from api.main import app
 from application.exceptions import AuthorizationError, ConflictError, ValidationError
 from application.loads.models import LoadCommandResult
 from tests.auth_support import session_client
-from tests.version_support import VERSION_TEXT
+from tests.version_support import REVISION_TEXT
 
 
 @pytest.fixture
@@ -52,25 +52,25 @@ def test_update_load_fields_endpoint_returns_result(client: TestClient, monkeypa
         router_module, "update_load_fields", lambda **kwargs: LoadCommandResult(ok=True, load_id=1, status="Active")
     )
 
-    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}, "expected_updated_at": VERSION_TEXT})
+    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}, "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 200
     # LC-01B.2: the exact load id travels as a decimal string, and the
     # response carries the load's new version (None from this stub).
-    assert r.json() == {"ok": True, "load_id": "1", "status": "Active", "reason": "", "updated_at": None}
+    assert r.json() == {"ok": True, "load_id": "1", "status": "Active", "reason": "", "row_revision": None}
 
 
 def test_update_load_fields_endpoint_rejects_empty_updates(client: TestClient, monkeypatch):
     """Not mocked - exercises the real command's existing ValidationError
     for an empty updates dict, proving the 422 mapping end-to-end."""
-    r = client.put("/api/v1/loads/1", json={"updates": {}, "expected_updated_at": VERSION_TEXT})
+    r = client.put("/api/v1/loads/1", json={"updates": {}, "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 422
 
 
 def test_update_load_fields_endpoint_requires_mutate_operations_role(monkeypatch):
     client = _accounting_client(monkeypatch)
-    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}, "expected_updated_at": VERSION_TEXT}, headers=ACCOUNTING_AUTH)
+    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}, "expected_row_revision": REVISION_TEXT}, headers=ACCOUNTING_AUTH)
     assert r.status_code == 403
 
 
@@ -78,7 +78,7 @@ def test_update_load_fields_endpoint_unauthenticated_returns_401(monkeypatch):
     monkeypatch.delenv("API_AUTH_DEV_MODE", raising=False)
     monkeypatch.delenv("API_AUTH_TOKENS", raising=False)
     client = TestClient(app)
-    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}, "expected_updated_at": VERSION_TEXT})
+    r = client.put("/api/v1/loads/1", json={"updates": {"Customer": "Acme"}, "expected_row_revision": REVISION_TEXT})
     assert r.status_code == 401
 
 
@@ -92,7 +92,7 @@ def test_save_load_note_endpoint_returns_result(client: TestClient, monkeypatch)
 
     monkeypatch.setattr(router_module, "save_load_note", lambda **kwargs: LoadCommandResult(ok=True, load_id=1))
 
-    r = client.post("/api/v1/loads/1/notes", json={"note": "called customer", "expected_updated_at": VERSION_TEXT})
+    r = client.post("/api/v1/loads/1/notes", json={"note": "called customer", "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 200
     assert r.json()["ok"] is True
@@ -100,7 +100,7 @@ def test_save_load_note_endpoint_returns_result(client: TestClient, monkeypatch)
 
 def test_save_load_note_endpoint_requires_mutate_operations_role(monkeypatch):
     client = _accounting_client(monkeypatch)
-    r = client.post("/api/v1/loads/1/notes", json={"note": "x", "expected_updated_at": VERSION_TEXT}, headers=ACCOUNTING_AUTH)
+    r = client.post("/api/v1/loads/1/notes", json={"note": "x", "expected_row_revision": REVISION_TEXT}, headers=ACCOUNTING_AUTH)
     assert r.status_code == 403
 
 
@@ -124,7 +124,7 @@ def test_status_quick_action_endpoints_return_result(client: TestClient, monkeyp
         router_module, command_name, lambda **kwargs: LoadCommandResult(ok=True, load_id=1, status=expected_status)
     )
 
-    r = client.post(f"/api/v1/loads/1/{path}", json={"note": "because", "expected_updated_at": VERSION_TEXT})
+    r = client.post(f"/api/v1/loads/1/{path}", json={"note": "because", "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 200
     assert r.json()["status"] == expected_status
@@ -133,7 +133,7 @@ def test_status_quick_action_endpoints_return_result(client: TestClient, monkeyp
 @pytest.mark.parametrize("path", ["mark-missing-info", "verify-booking", "cancel"])
 def test_status_quick_action_endpoints_require_mutate_operations_role(monkeypatch, path):
     client = _accounting_client(monkeypatch)
-    r = client.post(f"/api/v1/loads/1/{path}", json={"expected_updated_at": VERSION_TEXT}, headers=ACCOUNTING_AUTH)
+    r = client.post(f"/api/v1/loads/1/{path}", json={"expected_row_revision": REVISION_TEXT}, headers=ACCOUNTING_AUTH)
     assert r.status_code == 403
 
 
@@ -147,7 +147,7 @@ def test_status_quick_action_note_defaults_to_empty_string(client: TestClient, m
         lambda **kwargs: (captured.update(kwargs), LoadCommandResult(ok=True, load_id=1, status="Cancelled"))[1],
     )
 
-    r = client.post("/api/v1/loads/1/cancel", json={"expected_updated_at": VERSION_TEXT})
+    r = client.post("/api/v1/loads/1/cancel", json={"expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 200
     assert captured["note"] == ""
@@ -164,7 +164,7 @@ def test_cancel_endpoint_surfaces_authorization_error_as_403_not_500(client: Tes
 
     monkeypatch.setattr(router_module, "cancel_load", _raise)
 
-    r = client.post("/api/v1/loads/1/cancel", json={"expected_updated_at": VERSION_TEXT})
+    r = client.post("/api/v1/loads/1/cancel", json={"expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 403
     assert r.json()["error"]["code"] == "FORBIDDEN"
@@ -293,7 +293,7 @@ def test_update_load_fields_endpoint_rejects_dispatch_governed_fields(client: Te
     update_mock = mock.Mock()
     monkeypatch.setattr(router_module, "update_load_fields", update_mock)
 
-    r = client.put("/api/v1/loads/1", json={"updates": {key: "Cancelled"}, "expected_updated_at": VERSION_TEXT})
+    r = client.put("/api/v1/loads/1", json={"updates": {key: "Cancelled"}, "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 422
     update_mock.assert_not_called()
@@ -307,12 +307,12 @@ def test_update_load_fields_endpoint_still_allows_non_dispatch_fields(client: Te
         router_module, "update_load_fields", lambda **kwargs: LoadCommandResult(ok=True, load_id=1, status="Active")
     )
 
-    r = client.put("/api/v1/loads/1", json={"updates": {"customer": "Acme", "port": "Port of LA", "address": "123 Main St"}, "expected_updated_at": VERSION_TEXT})
+    r = client.put("/api/v1/loads/1", json={"updates": {"customer": "Acme", "port": "Port of LA", "address": "123 Main St"}, "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 200
 
 
-def test_update_load_fields_endpoint_passes_expected_updated_at_through(client: TestClient, monkeypatch):
+def test_update_load_fields_endpoint_passes_expected_row_revision_through(client: TestClient, monkeypatch):
     """FIX 1: the optimistic-concurrency token reaches the command."""
     from api.routers import loads as router_module
 
@@ -325,16 +325,16 @@ def test_update_load_fields_endpoint_passes_expected_updated_at_through(client: 
 
     r = client.put(
         "/api/v1/loads/1",
-        json={"updates": {"customer": "Acme"}, "expected_updated_at": "2026-08-15T12:00:00Z"},
+        json={"updates": {"customer": "Acme"}, "expected_row_revision": "7"},
     )
 
     assert r.status_code == 200
-    assert captured["expected_updated_at"] is not None
+    assert captured["expected_row_revision"] is not None
 
 
 def test_update_load_fields_endpoint_returns_409_on_stale_write(client: TestClient, monkeypatch):
     """FIX 1: two dispatchers editing the same load - the second writer's
-    stale expected_updated_at must be rejected (409), not silently
+    stale expected_row_revision must be rejected (409), not silently
     overwrite the first writer's change."""
     from api.routers import loads as router_module
 
@@ -345,7 +345,7 @@ def test_update_load_fields_endpoint_returns_409_on_stale_write(client: TestClie
 
     r = client.put(
         "/api/v1/loads/1",
-        json={"updates": {"customer": "Acme"}, "expected_updated_at": "2026-08-15T12:00:00Z"},
+        json={"updates": {"customer": "Acme"}, "expected_row_revision": "7"},
     )
 
     assert r.status_code == 409
@@ -363,13 +363,13 @@ def test_save_load_note_endpoint_returns_409_on_stale_write(client: TestClient, 
 
     r = client.post(
         "/api/v1/loads/1/notes",
-        json={"note": "called customer", "expected_updated_at": "2026-08-15T12:00:00Z"},
+        json={"note": "called customer", "expected_row_revision": "7"},
     )
 
     assert r.status_code == 409
 
 
-def test_save_load_note_endpoint_passes_expected_updated_at_through(client: TestClient, monkeypatch):
+def test_save_load_note_endpoint_passes_expected_row_revision_through(client: TestClient, monkeypatch):
     from api.routers import loads as router_module
 
     captured = {}
@@ -379,10 +379,10 @@ def test_save_load_note_endpoint_passes_expected_updated_at_through(client: Test
         lambda **kwargs: (captured.update(kwargs), LoadCommandResult(ok=True, load_id=1))[1],
     )
 
-    r = client.post("/api/v1/loads/1/notes", json={"note": "x", "expected_updated_at": "2026-08-15T12:00:00Z"})
+    r = client.post("/api/v1/loads/1/notes", json={"note": "x", "expected_row_revision": "7"})
 
     assert r.status_code == 200
-    assert captured["expected_updated_at"] is not None
+    assert captured["expected_row_revision"] is not None
 
 
 def test_attach_document_endpoint_rejects_oversized_file(client: TestClient, monkeypatch):
@@ -570,6 +570,6 @@ def test_other_routes_are_not_subject_to_the_document_upload_ingress_limit(clien
         router_module, "update_load_fields", lambda **kwargs: LoadCommandResult(ok=True, load_id=1, status="Active")
     )
 
-    r = client.put("/api/v1/loads/1", json={"updates": {"customer": "Acme"}, "expected_updated_at": VERSION_TEXT})
+    r = client.put("/api/v1/loads/1", json={"updates": {"customer": "Acme"}, "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 200

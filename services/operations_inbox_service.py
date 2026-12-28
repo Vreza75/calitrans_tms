@@ -1866,7 +1866,8 @@ def update_load_from_inbox_item(
     approved_fields: dict[str, Any],
     *,
     authorize=None,
-    expected_load_updated_at=None,
+    expected_work_item_row_revision=None,
+    expected_load_row_revision=None,
     fill_blank_only: bool = True,
     conversation_key: str = "",
     request_type: str = "Booking Update",
@@ -1907,18 +1908,22 @@ def update_load_from_inbox_item(
     with transaction() as conn:
         if authorize is not None:  # LC-01B.1: human command's current-account check, same transaction
             authorize(conn)
+        from application.common.versions import lock_load_at_revision, lock_work_item_at_revision
         from application.work_items.email_matching import require_email_load_match
 
+        if expected_work_item_row_revision is not None:
+            # P2-03: the work item's row revision as the operator opened it,
+            # under the intake row lock - first in EI-1A's lock order.
+            lock_work_item_at_revision(conn, int(work_item_id), expected_work_item_row_revision)
         require_email_load_match(conn, int(work_item_id), approved_fields=approved_fields, load_id=resolved_load_id)
-        if expected_load_updated_at is not None:
-            # LC-01B.2: the target load's version as the operator selected
-            # it, checked under the load row lock before anything is written.
-            # After the email guard, keeping EI-1A's lock order (intake row,
-            # customer master, then load row - the guard already holds the
-            # load row for email intakes).
-            from application.common.versions import lock_load_at_version
-
-            lock_load_at_version(conn, resolved_load_id, expected_load_updated_at)
+        if expected_load_row_revision is not None:
+            # P2-03: the target load's row revision as the operator selected
+            # it, under the load row lock, after the email guard (EI-1A's
+            # order: intake row, customer master, then load row) and before
+            # field filtering, the communication row or any other write
+            # (P2-04).
+            lock_load_at_revision(conn, resolved_load_id, expected_load_row_revision,
+                                  field="expected_load_row_revision")
         update_result = update_load_from_operations_pdf(
             resolved_load_id,
             approved_fields,

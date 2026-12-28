@@ -1074,6 +1074,9 @@ def update_operations_case(
     )
     order_intake_sync_sql = sa_text(
         "update order_intake set matched_load_id = coalesce(:linked_load_id, matched_load_id) where case_id = :case_id"
+        # M-02: only rows whose value changes - an UPDATE that changes nothing
+        # would still bump each work item's row revision.
+        " and matched_load_id is distinct from coalesce(:linked_load_id, matched_load_id)"
     )
 
     with transaction() as conn:

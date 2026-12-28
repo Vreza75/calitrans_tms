@@ -60,6 +60,7 @@ _LOADS_COLUMNS = """
     container_sequence integer,
     container_total integer,
     updated_at text,
+    row_revision integer not null default 1,
     created_at text
 """
 

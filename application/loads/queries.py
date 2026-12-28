@@ -27,7 +27,8 @@ _SELECT_COLUMNS = """
     status as "Status",
     driver_name as "Driver Name",
     truck_assigned as "Truck Assigned",
-    updated_at
+    updated_at,
+    row_revision
 """
 
 
@@ -43,6 +44,7 @@ def _to_summary(row) -> LoadSummary:
         driver_name=str(row.get("Driver Name") or ""),
         truck_assigned=str(row.get("Truck Assigned") or ""),
         updated_at=row.get("updated_at"),
+        row_revision=int_or_none(row.get("row_revision")),
     )
 
 
@@ -107,6 +109,7 @@ def _to_list_item(row) -> LoadListItem:
         invoice_status=str(row.get("invoice_status") or ""),
         driver_pay_status=str(row.get("driver_pay_status") or ""),
         updated_at=row.get("updated_at"),
+        row_revision=int_or_none(row.get("row_revision")),
     )
 
 
@@ -211,6 +214,7 @@ def get_load_detail(load_id: int) -> LoadDetail:
         container_total=int_or_none(row.get("container_total")),
         created_at=row.get("created_at"),
         updated_at=row.get("updated_at"),
+        row_revision=int_or_none(row.get("row_revision")),
     )
 
 

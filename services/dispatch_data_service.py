@@ -54,14 +54,15 @@ def _read_documents_for_load(load_id: int) -> pd.DataFrame:
 
 def _update_load_extra_fields(
     load_id: int, current_location: str, eta_value, live_load_status: str, live_unload_status: str, *, conn=None,
-    expected_updated_at=None,
+    expected_row_revision=None,
 ):
     """`conn` (LC-01B.1): run inside the caller's transaction (the human
     command's current-account check shares it); without it, its own.
 
-    `expected_updated_at` (LC-01B.2): when given (it requires `conn`), the
-    write only applies to that version - none matched is a ConflictError
-    (NotFoundError for a missing load) - and the new version is returned."""
+    `expected_row_revision` (M-02): when given (it requires `conn`), the
+    write only applies at that row revision - none matched is a
+    StaleVersionError (NotFoundError for a missing load) - and the new
+    revision is returned."""
     params = {
         "load_id": load_id,
         "current_location": current_location or None,
@@ -78,17 +79,17 @@ def _update_load_extra_fields(
             last_driver_update = now()
         where id = :load_id
         """
-    if expected_updated_at is not None:
+    if expected_row_revision is not None:
         from sqlalchemy import text as _text
 
-        from application.common.versions import LOAD_CHANGED
+        from application.common.versions import LOAD_CHANGED, require_revision
         from application.exceptions import NotFoundError, StaleVersionError
 
         if conn is None:
-            raise ValueError("expected_updated_at requires the caller's transaction (conn).")
+            raise ValueError("expected_row_revision requires the caller's transaction (conn).")
         written = conn.execute(
-            _text(sql + " and updated_at = cast(:expected_updated_at as timestamptz) returning updated_at"),
-            {**params, "expected_updated_at": expected_updated_at},
+            _text(sql + " and row_revision = :expected_row_revision returning row_revision"),
+            {**params, "expected_row_revision": require_revision(expected_row_revision)},
         ).first()
         if written is None:
             if conn.execute(_text("select 1 from loads where id = :load_id"), {"load_id": load_id}).first() is None:

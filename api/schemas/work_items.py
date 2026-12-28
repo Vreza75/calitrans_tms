@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, model_validator
 from pydantic_core import PydanticCustomError
 
 from api.schemas.identifiers import BigIntIdIn, BigIntIdOut
-from api.schemas.versions import VersionTokenIn
+from api.schemas.versions import RevisionIn, RevisionOut
 
 from application.work_items.models import WorkItemDetail, WorkItemPage, WorkItemSummary
 
@@ -62,6 +62,7 @@ class WorkItemSummaryOut(BaseModel):
     reference_number: str
     service_flow: str
     attachment_count: int
+    row_revision: RevisionOut | None = None  # M-02
 
     @classmethod
     def from_domain(cls, item: WorkItemSummary) -> "WorkItemSummaryOut":
@@ -157,7 +158,8 @@ class OrderDraftSummaryOut(BaseModel):
     container_number: str | None = None
     container_qty: int | None = None
     service_flow: str | None = None
-    updated_at: datetime | None = None  # LC-01B.2: version token for PUT /draft
+    updated_at: datetime | None = None  # audit timestamp only
+    row_revision: RevisionOut | None = None  # M-02: expected_row_revision for PUT /draft
 
 
 class WorkItemDetailOut(BaseModel):
@@ -176,6 +178,9 @@ class WorkItemDetailOut(BaseModel):
     communication_summary: CommunicationSummaryOut
     order_draft: OrderDraftSummaryOut
     allowed_actions: list[str]
+    # M-02: the work item's row revision; close, link and update-load send it
+    # back as expected_row_revision (P2-03).
+    row_revision: RevisionOut | None = None
 
     @classmethod
     def from_domain(cls, detail: WorkItemDetail) -> "WorkItemDetailOut":
@@ -195,19 +200,23 @@ class WorkItemDetailOut(BaseModel):
             communication_summary=CommunicationSummaryOut(**detail.communication_summary.__dict__),
             order_draft=OrderDraftSummaryOut(**detail.order_draft.__dict__),
             allowed_actions=detail.allowed_actions,
+            row_revision=detail.row_revision,
         )
 
 
 class CloseWorkItemIn(BaseModel):
     reason: str = ""
-    # LC-01B.2: the work item's review status as the operator opened it.
-    expected_review_status: str
+    # M-02: the work item's row revision as the operator opened it (replaces
+    # the review_status comparison, which a status round trip defeats).
+    expected_row_revision: RevisionIn
 
 
 class LinkLoadIn(BaseModel):
     load_id: BigIntIdIn
-    # LC-01B.2: the target load's version as the operator selected it.
-    expected_updated_at: VersionTokenIn
+    # P2-03: both revisions - the work item's as the operator opened it and
+    # the target load's as they selected it.
+    expected_row_revision: RevisionIn
+    expected_load_row_revision: RevisionIn
 
 
 class ConfirmCustomerIn(BaseModel):

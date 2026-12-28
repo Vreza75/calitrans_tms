@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, text
 
-from tests.version_support import current_load_version
+from tests.version_support import current_load_revision, current_work_item_revision
 from api.main import app
 from application.auth.password import hash_password
 from db_client import get_engine
@@ -119,7 +119,8 @@ def test_p1_01_conflicting_booking_labels_cannot_update_warehouse(env):
     response = client.post(
         f"/api/v1/work-items/{intake}/update-load",
         json={"load_id": load_id, "approved_fields": {"Warehouse": "Wrong Dock"},
-              "expected_updated_at": current_load_version(engine, load_id)},
+              "expected_row_revision": current_work_item_revision(engine, intake),
+              "expected_load_row_revision": current_load_revision(engine, load_id)},
         headers=headers,
     )
     assert response.status_code == 409, response.text

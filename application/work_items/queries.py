@@ -144,6 +144,7 @@ def get_work_item_queue_page(
             reference_number=str(row.get("reference_number") or ""),
             service_flow=str(row.get("service_flow") or ""),
             attachment_count=int(row.get("attachment_count") or 0),
+            row_revision=_exact_id(row.get("row_revision")),
         )
         for row in rows
     ]
@@ -264,6 +265,7 @@ def get_work_item_detail(work_item_id: int) -> WorkItemDetail:
             container_qty=draft_row.get("container_qty"),
             service_flow=draft_row.get("service_flow"),
             updated_at=draft_row.get("updated_at"),
+            row_revision=_exact_id(draft_row.get("row_revision")),
         )
         if draft_row
         else OrderDraftSummary(exists=False)
@@ -295,6 +297,7 @@ def get_work_item_detail(work_item_id: int) -> WorkItemDetail:
         allowed_actions=_allowed_actions(
             request_type, matched_load_id, load_action_state=_email_load_action_state(record, parsed, matched_load_id),
         ),
+        row_revision=_exact_id(record.get("row_revision")),
     )
 
 

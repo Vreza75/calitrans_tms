@@ -16,7 +16,7 @@ from application.work_items.models import (
     WorkItemSummary,
 )
 from tests.auth_support import session_client
-from tests.version_support import VERSION_TEXT
+from tests.version_support import REVISION_TEXT
 
 
 @pytest.fixture
@@ -198,10 +198,10 @@ def test_close_work_item_endpoint_validates_json_body(client: TestClient, monkey
     monkeypatch.setattr(
         router_module.work_item_commands,
         "close_work_item",
-        lambda work_item_id, *, actor, reason, expected_review_status: CommandResult(ok=True, work_item_id=work_item_id, detail="Closed"),
+        lambda work_item_id, *, actor, reason, expected_row_revision: CommandResult(ok=True, work_item_id=work_item_id, detail="Closed"),
     )
 
-    r = client.post("/api/v1/work-items/1/close", json={"reason": "handled", "expected_review_status": "Open"})
+    r = client.post("/api/v1/work-items/1/close", json={"reason": "handled", "expected_row_revision": "7"})
 
     assert r.status_code == 200
     assert r.json()["ok"] is True
@@ -311,14 +311,15 @@ def test_update_load_route_exists_and_calls_shared_command(client: TestClient, m
     monkeypatch.setattr(
         router_module,
         "update_load_from_work_item",
-        lambda work_item_id, load_id, approved_fields, *, actor, expected_updated_at, fill_blank_only: UpdateLoadResult(
+        lambda work_item_id, load_id, approved_fields, *, actor, expected_row_revision, expected_load_row_revision, fill_blank_only: UpdateLoadResult(
             ok=True, load_id=load_id, updated_fields=["Delivery Need Date"], skipped_fields=[]
         ),
     )
 
     r = client.post(
         "/api/v1/work-items/1/update-load",
-        json={"load_id": 42, "approved_fields": {"Delivery Need Date": "2026-08-10"}, "expected_updated_at": VERSION_TEXT},
+        json={"load_id": 42, "approved_fields": {"Delivery Need Date": "2026-08-10"}, "expected_row_revision": REVISION_TEXT,
+              "expected_load_row_revision": REVISION_TEXT},
     )
 
     assert r.status_code == 200
@@ -335,7 +336,7 @@ def test_invalid_transition_returns_409_not_200_with_ok_false(client: TestClient
     import services.dispatch_transition_service as dts
     monkeypatch.setattr(dts, "apply_transition", _fake_apply_transition)
 
-    r = client.post("/api/v1/loads/1/transition", json={"new_status": "Ready to Dispatch", "expected_status": "Ready to Dispatch", "expected_updated_at": VERSION_TEXT})
+    r = client.post("/api/v1/loads/1/transition", json={"new_status": "Ready to Dispatch", "expected_status": "Ready to Dispatch", "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 409
     assert r.json()["error"]["code"] == "CONFLICT"

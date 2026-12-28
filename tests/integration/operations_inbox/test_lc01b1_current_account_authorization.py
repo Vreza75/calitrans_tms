@@ -35,7 +35,7 @@ from application.auth.session_tokens import verify_session_token
 from application.exceptions import AuthorizationError
 from db_client import get_engine
 from repositories.user_repo import create_user
-from tests.version_support import current_load_version
+from tests.version_support import current_load_revision
 from tests.integration.operations_inbox.harness import (
     require_scratch_database_url,
     reset_scratch_data,
@@ -114,37 +114,38 @@ def commands(item, key):
 
     # LC-01B.2 contract arguments. Every case here must be refused by the
     # current-account check, which runs before the version is compared.
-    from tests.version_support import VERSION as V
+    from tests.version_support import REVISION as V
 
     upload = io.BytesIO(b"%PDF-1.4 synthetic")
     upload.name = "synthetic.pdf"
     return {
         "loads.transition_load": lambda a: loads.transition_load(
-            LOAD_ID, "Dispatched", actor=a, driver="D", truck="T", expected_status="New", expected_updated_at=V),
+            LOAD_ID, "Dispatched", actor=a, driver="D", truck="T", expected_status="New", expected_row_revision=V),
         "loads.create_load_from_work_item": lambda a: loads.create_load_from_work_item(
             item, {"Booking Number": "LC01B1-1", "Customer": "Synthetic Shipper"}, actor=a),
         "loads.update_load_from_work_item": lambda a: loads.update_load_from_work_item(
-            item, LOAD_ID, {"Customer": "Changed"}, actor=a, expected_updated_at=V),
+            item, LOAD_ID, {"Customer": "Changed"}, actor=a, expected_row_revision=V,
+            expected_load_row_revision=V),
         "loads.mark_load_missing_info": lambda a: loads.mark_load_missing_info(
-            actor=a, load_id=LOAD_ID, note="n", expected_updated_at=V),
-        "loads.save_load_note": lambda a: loads.save_load_note(actor=a, load_id=LOAD_ID, note="n", expected_updated_at=V),
-        "loads.verify_load_booking": lambda a: loads.verify_load_booking(actor=a, load_id=LOAD_ID, expected_updated_at=V),
-        "loads.cancel_load": lambda a: loads.cancel_load(actor=a, load_id=LOAD_ID, note="n", expected_updated_at=V),
+            actor=a, load_id=LOAD_ID, note="n", expected_row_revision=V),
+        "loads.save_load_note": lambda a: loads.save_load_note(actor=a, load_id=LOAD_ID, note="n", expected_row_revision=V),
+        "loads.verify_load_booking": lambda a: loads.verify_load_booking(actor=a, load_id=LOAD_ID, expected_row_revision=V),
+        "loads.cancel_load": lambda a: loads.cancel_load(actor=a, load_id=LOAD_ID, note="n", expected_row_revision=V),
         "loads.update_load_fields": lambda a: loads.update_load_fields(
-            actor=a, load_id=LOAD_ID, updates={"Customer": "Changed"}, expected_updated_at=V),
+            actor=a, load_id=LOAD_ID, updates={"Customer": "Changed"}, expected_row_revision=V),
         "loads.mark_load_ready_to_dispatch": lambda a: loads.mark_load_ready_to_dispatch(
             actor=a, load_id=LOAD_ID, driver_name="D", truck="T", chassis="C", phone="5551234567", message="m",
-            expected_updated_at=V),
+            expected_row_revision=V),
         "dispatch.update_dispatch_assignment": lambda a: dispatch.update_dispatch_assignment(
             actor=a, load_id=LOAD_ID, updates={"Driver Name": "D"}, expected_driver="", expected_truck="",
-            expected_updated_at=V),
+            expected_row_revision=V),
         "dispatch.apply_legacy_status_update": lambda a: dispatch.apply_legacy_status_update(
-            actor=a, load_id=LOAD_ID, updates={"Status": "Delivered"}, expected_updated_at=V),
+            actor=a, load_id=LOAD_ID, updates={"Status": "Delivered"}, expected_row_revision=V),
         "dispatch.save_dispatch_progress": lambda a: dispatch.save_dispatch_progress(
             actor=a, load_id=LOAD_ID, current_location="Here", eta_value=None, live_load_status="",
-            live_unload_status="", expected_updated_at=V),
+            live_unload_status="", expected_row_revision=V),
         "dispatch.mark_load_ready_for_billing": lambda a: dispatch.mark_load_ready_for_billing(
-            actor=a, load_id=LOAD_ID, expected_updated_at=V),
+            actor=a, load_id=LOAD_ID, expected_row_revision=V),
         "dispatch.log_dispatch_communication": lambda a: dispatch.log_dispatch_communication(
             actor=a, load_id=LOAD_ID, message_type="customer_note", direction="outbound", recipient="r",
             message_body="b"),
@@ -160,11 +161,11 @@ def commands(item, key):
             actor=a, load_id=LOAD_ID, updates={"terminal": "Bayport"}),
         "inbox.request_inbox_sync": lambda a: inbox.request_inbox_sync(actor=a),
         "order_drafts.update_order_draft": lambda a: drafts.update_order_draft(
-            key, {"booking_number": "LC01B1-2"}, actor=a, expected_updated_at=V),
+            key, {"booking_number": "LC01B1-2"}, actor=a, expected_row_revision=V),
         "work_items.close_work_item": lambda a: work_items.close_work_item(
-            item, actor=a, expected_review_status="Open"),
+            item, actor=a, expected_row_revision=V),
         "work_items.link_work_item_to_load": lambda a: work_items.link_work_item_to_load(
-            item, LOAD_ID, actor=a, expected_updated_at=V),
+            item, LOAD_ID, actor=a, expected_row_revision=V, expected_load_row_revision=V),
         "work_items.approve_container_movements": lambda a: movement_commands.approve_container_movements(
             actor=a, intake_id=item, conversation_key=key, expected_quantity=1),
         "work_items.confirm_work_item_customer": lambda a: customer_confirmation.confirm_work_item_customer(
@@ -252,7 +253,7 @@ def test_active_current_account_is_authorized(env):
     engine, client, _item, _key = env
     _email, _token, actor = account(client, role="dispatcher")
     assert save_load_note(actor=actor, load_id=LOAD_ID, note="current account ok",
-                          expected_updated_at=current_load_version(engine, LOAD_ID)).ok
+                          expected_row_revision=current_load_revision(engine, LOAD_ID)).ok
     with engine.connect() as conn:
         assert conn.execute(text('select "dispatcher_notes" from loads where id = :i'),
                             {"i": LOAD_ID}).scalar_one() == "current account ok"
@@ -264,7 +265,7 @@ def test_in_flight_role_change_blocks_the_command_until_commit_then_refuses(env)
     engine, client, _item, _key = env
     email, _token, actor = account(client, role="dispatcher")
     before = snapshot(engine)
-    version = current_load_version(engine, LOAD_ID)
+    version = current_load_revision(engine, LOAD_ID)
     outcome = {}
     change = engine.connect()
     tx = change.begin()
@@ -272,7 +273,7 @@ def test_in_flight_role_change_blocks_the_command_until_commit_then_refuses(env)
 
     def run():
         try:
-            save_load_note(actor=actor, load_id=LOAD_ID, note="must not land", expected_updated_at=version)
+            save_load_note(actor=actor, load_id=LOAD_ID, note="must not land", expected_row_revision=version)
             outcome["result"] = "written"
         except AuthorizationError:
             outcome["result"] = "refused"
@@ -313,19 +314,19 @@ def test_http_refuses_static_token_matching_active_account_and_disabled_session(
     monkeypatch.setenv("API_AUTH_TOKENS", json.dumps([{"token": "lc01b1-static", "actor": email, "role": "dispatcher"}]))
     before = snapshot(engine)
 
-    static = client.put(f"/api/v1/loads/{LOAD_ID}", json={"updates": {"Customer": "Changed"}, "expected_updated_at": current_load_version(engine, LOAD_ID)},
+    static = client.put(f"/api/v1/loads/{LOAD_ID}", json={"updates": {"Customer": "Changed"}, "expected_row_revision": current_load_revision(engine, LOAD_ID)},
                         headers={"Authorization": "Bearer lc01b1-static"})
     assert static.status_code == 403, static.text
     assert snapshot(engine) == before
 
-    allowed = client.put(f"/api/v1/loads/{LOAD_ID}", json={"updates": {"Customer": "Changed"}, "expected_updated_at": current_load_version(engine, LOAD_ID)},
+    allowed = client.put(f"/api/v1/loads/{LOAD_ID}", json={"updates": {"Customer": "Changed"}, "expected_row_revision": current_load_revision(engine, LOAD_ID)},
                          headers={"Authorization": f"Bearer {token}"})
     assert allowed.status_code == 200, allowed.text
 
     with engine.begin() as conn:
         conn.execute(text("update app_users set is_active = false where email = :e"), {"e": email})
     before = snapshot(engine)
-    disabled = client.put(f"/api/v1/loads/{LOAD_ID}", json={"updates": {"Customer": "Again"}, "expected_updated_at": current_load_version(engine, LOAD_ID)},
+    disabled = client.put(f"/api/v1/loads/{LOAD_ID}", json={"updates": {"Customer": "Again"}, "expected_row_revision": current_load_revision(engine, LOAD_ID)},
                           headers={"Authorization": f"Bearer {token}"})
     assert disabled.status_code == 403, disabled.text
     assert snapshot(engine) == before
@@ -337,5 +338,5 @@ def test_dev_mode_env_vars_grant_nothing_over_http(env, monkeypatch):
     monkeypatch.setenv("STREAMLIT_AUTH_DEV_MODE", "true")
     before = snapshot(engine)
     assert client.get("/api/v1/me").status_code == 401
-    assert client.put(f"/api/v1/loads/{LOAD_ID}", json={"updates": {"Customer": "X"}, "expected_updated_at": current_load_version(engine, LOAD_ID)}).status_code == 401
+    assert client.put(f"/api/v1/loads/{LOAD_ID}", json={"updates": {"Customer": "X"}, "expected_row_revision": current_load_revision(engine, LOAD_ID)}).status_code == 401
     assert snapshot(engine) == before

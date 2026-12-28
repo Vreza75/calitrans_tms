@@ -225,7 +225,7 @@ def transition_load_endpoint(
         override=payload.override,
         override_reason=payload.override_reason,
         expected_status=payload.expected_status,
-        expected_updated_at=payload.expected_updated_at,
+        expected_row_revision=payload.expected_row_revision,
     )
     return TransitionResultOut(**result.__dict__)
 
@@ -257,7 +257,7 @@ def assign_driver_endpoint(
         truck=payload.truck,
         expected_driver=payload.expected_driver,
         expected_truck=payload.expected_truck,
-        expected_updated_at=payload.expected_updated_at,
+        expected_row_revision=payload.expected_row_revision,
     )
     return TransitionResultOut(**result.__dict__)
 
@@ -315,7 +315,7 @@ def update_load_fields_endpoint(
     _reject_dispatch_governed_fields above)."""
     _reject_dispatch_governed_fields(payload.updates)
     result = update_load_fields(
-        actor=actor, load_id=load_id, updates=payload.updates, expected_updated_at=payload.expected_updated_at
+        actor=actor, load_id=load_id, updates=payload.updates, expected_row_revision=payload.expected_row_revision
     )
     return LoadCommandResultOut(**result.__dict__)
 
@@ -332,7 +332,7 @@ def save_load_note_endpoint(
     mirrors Streamlit's separate "Save Notes" button not requiring the
     rest of the form to be resubmitted."""
     result = save_load_note(
-        actor=actor, load_id=load_id, note=payload.note, expected_updated_at=payload.expected_updated_at
+        actor=actor, load_id=load_id, note=payload.note, expected_row_revision=payload.expected_row_revision
     )
     return LoadCommandResultOut(**result.__dict__)
 
@@ -346,7 +346,7 @@ def mark_load_missing_info_endpoint(
     load_id: BigIntIdIn, payload: LoadNoteOnlyIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> LoadCommandResultOut:
     result = mark_load_missing_info(
-        actor=actor, load_id=load_id, note=payload.note, expected_updated_at=payload.expected_updated_at
+        actor=actor, load_id=load_id, note=payload.note, expected_row_revision=payload.expected_row_revision
     )
     return LoadCommandResultOut(**result.__dict__)
 
@@ -360,7 +360,7 @@ def verify_load_booking_endpoint(
     load_id: BigIntIdIn, payload: LoadNoteOnlyIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> LoadCommandResultOut:
     result = verify_load_booking(
-        actor=actor, load_id=load_id, note=payload.note, expected_updated_at=payload.expected_updated_at
+        actor=actor, load_id=load_id, note=payload.note, expected_row_revision=payload.expected_row_revision
     )
     return LoadCommandResultOut(**result.__dict__)
 
@@ -374,7 +374,7 @@ def cancel_load_endpoint(
     load_id: BigIntIdIn, payload: LoadNoteOnlyIn, actor: AuthenticatedActor = Depends(require_auth)
 ) -> LoadCommandResultOut:
     result = cancel_load(
-        actor=actor, load_id=load_id, note=payload.note, expected_updated_at=payload.expected_updated_at
+        actor=actor, load_id=load_id, note=payload.note, expected_row_revision=payload.expected_row_revision
     )
     return LoadCommandResultOut(**result.__dict__)
 

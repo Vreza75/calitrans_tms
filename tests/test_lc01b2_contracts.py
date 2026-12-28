@@ -1,4 +1,4 @@
-"""LC-01B.2: mandatory concurrency contracts and exact identifiers.
+"""LC-01B.2 / M-02: mandatory row-revision contracts and exact identifiers.
 
 Static and unit checks (no database). The behavioural evidence - real
 PostgreSQL, stale and missing versions, zero writes, competing writers - is
@@ -11,30 +11,33 @@ from unittest import mock
 
 import pytest
 
-from application.common.versions import missing, require_expected, require_version
+from application.common.versions import require_expected, require_revision
 from application.exceptions import ConflictError, NotFoundError, ValidationError
-from tests.version_support import VERSION
+from tests.version_support import REVISION
 
 # The LC-01A matrix (docs/architecture/LC_01A_COMMAND_BOUNDARY.md, 3.3):
 # every LC-01B.2 state-update command and the contract parameters it must
 # take as required keywords (no default - a caller cannot forget them).
 MATRIX = {
-    ("application.loads.commands", "transition_load"): ["expected_updated_at"],
-    ("application.loads.commands", "update_load_fields"): ["expected_updated_at"],
-    ("application.loads.commands", "save_load_note"): ["expected_updated_at"],
-    ("application.loads.commands", "mark_load_missing_info"): ["expected_updated_at"],
-    ("application.loads.commands", "verify_load_booking"): ["expected_updated_at"],
-    ("application.loads.commands", "cancel_load"): ["expected_updated_at"],
-    ("application.loads.commands", "mark_load_ready_to_dispatch"): ["expected_updated_at"],
-    ("application.loads.commands", "update_load_from_work_item"): ["expected_updated_at"],
+    ("application.loads.commands", "transition_load"): ["expected_row_revision"],
+    ("application.loads.commands", "update_load_fields"): ["expected_row_revision"],
+    ("application.loads.commands", "save_load_note"): ["expected_row_revision"],
+    ("application.loads.commands", "mark_load_missing_info"): ["expected_row_revision"],
+    ("application.loads.commands", "verify_load_booking"): ["expected_row_revision"],
+    ("application.loads.commands", "cancel_load"): ["expected_row_revision"],
+    ("application.loads.commands", "mark_load_ready_to_dispatch"): ["expected_row_revision"],
+    # P2-03: the work item's revision and the target load's.
+    ("application.loads.commands", "update_load_from_work_item"):
+        ["expected_row_revision", "expected_load_row_revision"],
     ("application.dispatch.commands", "update_dispatch_assignment"):
-        ["expected_driver", "expected_truck", "expected_updated_at"],
-    ("application.dispatch.commands", "apply_legacy_status_update"): ["expected_updated_at"],
-    ("application.dispatch.commands", "save_dispatch_progress"): ["expected_updated_at"],
-    ("application.dispatch.commands", "mark_load_ready_for_billing"): ["expected_updated_at"],
-    ("application.work_items.commands", "close_work_item"): ["expected_review_status"],
-    ("application.work_items.commands", "link_work_item_to_load"): ["expected_updated_at"],
-    ("application.order_drafts.commands", "update_order_draft"): ["expected_updated_at"],
+        ["expected_driver", "expected_truck", "expected_row_revision"],
+    ("application.dispatch.commands", "apply_legacy_status_update"): ["expected_row_revision"],
+    ("application.dispatch.commands", "save_dispatch_progress"): ["expected_row_revision"],
+    ("application.dispatch.commands", "mark_load_ready_for_billing"): ["expected_row_revision"],
+    ("application.work_items.commands", "close_work_item"): ["expected_row_revision"],
+    ("application.work_items.commands", "link_work_item_to_load"):
+        ["expected_row_revision", "expected_load_row_revision"],
+    ("application.order_drafts.commands", "update_order_draft"): ["expected_row_revision"],
 }
 
 
@@ -65,25 +68,35 @@ def test_transition_load_status_and_assignment_contracts():
         assert name in params  # required per call shape, checked in the body
 
 
-# --- version helpers -----------------------------------------------------------
+# --- revision helpers ------------------------------------------------------------
 
-@pytest.mark.parametrize("value", [None, "", "   ", float("nan")])
-def test_missing_versions_are_detected(value):
-    assert missing(value)
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_missing_revisions_are_refused_as_required(value):
+    with pytest.raises(ValidationError, match="required"):
+        require_revision(value)
+
+
+@pytest.mark.parametrize("value", [float("nan"), 7.0, True, "07", "+7", "7.0", "-1", 0, -3, "abc", 2**63])
+def test_non_integer_or_out_of_range_revisions_are_refused(value):
     with pytest.raises(ValidationError):
-        require_version(value)
+        require_revision(value)
 
 
-def test_pandas_nat_is_a_missing_version():
+def test_pandas_missing_values_are_missing_revisions():
     import pandas as pd
 
-    assert missing(pd.NaT)
-    assert not missing(pd.Timestamp("2026-12-22T16:00:00.123456Z"))
+    for value in (pd.NaT, pd.NA):
+        with pytest.raises(ValidationError):
+            require_revision(value)
 
 
-def test_present_versions_pass_through_unchanged():
-    assert require_version(VERSION) is VERSION
-    assert require_version("2026-12-22T16:00:00.123456Z") == "2026-12-22T16:00:00.123456Z"
+def test_integer_revisions_pass_exactly():
+    import numpy as np
+
+    assert require_revision(REVISION) == 7
+    assert require_revision("9007199254740993") == 2**53 + 1
+    assert require_revision(np.int64(42)) == 42 and type(require_revision(np.int64(42))) is int
+    assert require_revision(2**63 - 1) == 2**63 - 1
 
 
 def test_expected_strings_may_be_empty_but_not_absent():
@@ -102,11 +115,11 @@ def test_transition_status_requires_expected_status(accounts):
     actor = human_actor("d@example.test", Role.DISPATCHER)
     with mock.patch("services.dispatch_transition_service.apply_transition") as apply:
         with pytest.raises(ValidationError, match="expected_status"):
-            transition_load(1, "Dispatched", actor=actor, expected_updated_at=VERSION)
+            transition_load(1, "Dispatched", actor=actor, expected_row_revision=REVISION)
         with pytest.raises(ValidationError, match="expected_driver"):
-            transition_load(1, None, actor=actor, driver="D", truck="T", expected_truck="", expected_updated_at=VERSION)
-        with pytest.raises(ValidationError, match="expected_updated_at"):
-            transition_load(1, "Dispatched", actor=actor, expected_status="New", expected_updated_at=None)
+            transition_load(1, None, actor=actor, driver="D", truck="T", expected_truck="", expected_row_revision=REVISION)
+        with pytest.raises(ValidationError, match="expected_row_revision"):
+            transition_load(1, "Dispatched", actor=actor, expected_status="New", expected_row_revision=None)
     apply.assert_not_called()
 
 
@@ -131,19 +144,20 @@ class _Conn:
 
 
 @pytest.mark.parametrize("exists, error", [(True, ConflictError), (False, NotFoundError)])
-def test_dispatch_progress_write_is_guarded_by_the_version(exists, error):
-    """save_dispatch_progress's writer (whose columns no repository migration
-    creates, so it cannot run on disposable PostgreSQL): the version is part
-    of the UPDATE, and no matching row is a conflict or not-found."""
+def test_dispatch_progress_write_is_guarded_by_the_revision(exists, error):
+    """save_dispatch_progress's writer (LC-08-SCHEMA-01: its columns are
+    created by no repository migration, so it cannot run on disposable
+    PostgreSQL and is not fully certified): the revision is part of the
+    UPDATE, and no matching row is a conflict or not-found."""
     from services.dispatch_data_service import _update_load_extra_fields
 
     conn = _Conn(exists=exists)
     with pytest.raises(error):
-        _update_load_extra_fields(1, "Here", None, "", "", conn=conn, expected_updated_at=VERSION)
-    assert "updated_at = cast(:expected_updated_at as timestamptz)" in conn.statements[0]
+        _update_load_extra_fields(1, "Here", None, "", "", conn=conn, expected_row_revision=REVISION)
+    assert "row_revision = :expected_row_revision returning row_revision" in conn.statements[0]
 
 
-def test_dispatch_progress_requires_a_version(accounts):
+def test_dispatch_progress_requires_a_revision(accounts):
     from application.dispatch.commands import save_dispatch_progress
     from application.auth.models import Role
     from tests.auth_support import human_actor
@@ -152,7 +166,7 @@ def test_dispatch_progress_requires_a_version(accounts):
     with mock.patch("db_client.transaction") as transaction:
         with pytest.raises(ValidationError):
             save_dispatch_progress(actor=actor, load_id=1, current_location="x", eta_value=None, live_load_status="",
-                                   live_unload_status="", expected_updated_at=None)
+                                   live_unload_status="", expected_row_revision=None)
     transaction.assert_not_called()
 
 
@@ -165,20 +179,40 @@ def _openapi():
 
 
 @pytest.mark.parametrize("schema, fields", [
-    ("TransitionLoadIn", ["expected_status", "expected_updated_at"]),
-    ("AssignDriverIn", ["expected_driver", "expected_truck", "expected_updated_at"]),
-    ("UpdateLoadFieldsIn", ["expected_updated_at"]),
-    ("SaveLoadNoteIn", ["expected_updated_at"]),
-    ("LoadNoteOnlyIn", ["expected_updated_at"]),
-    ("UpdateLoadIn", ["expected_updated_at"]),
-    ("LinkLoadIn", ["expected_updated_at"]),
-    ("CloseWorkItemIn", ["expected_review_status"]),
-    ("UpdateOrderDraftIn", ["expected_updated_at"]),
+    ("TransitionLoadIn", ["expected_status", "expected_row_revision"]),
+    ("AssignDriverIn", ["expected_driver", "expected_truck", "expected_row_revision"]),
+    ("UpdateLoadFieldsIn", ["expected_row_revision"]),
+    ("SaveLoadNoteIn", ["expected_row_revision"]),
+    ("LoadNoteOnlyIn", ["expected_row_revision"]),
+    ("UpdateLoadIn", ["expected_row_revision", "expected_load_row_revision"]),
+    ("LinkLoadIn", ["expected_row_revision", "expected_load_row_revision"]),
+    ("CloseWorkItemIn", ["expected_row_revision"]),
+    ("UpdateOrderDraftIn", ["expected_row_revision"]),
 ])
 def test_request_schemas_require_their_contract_fields(schema, fields):
     spec = _openapi()["components"]["schemas"][schema]
     for field in fields:
         assert field in spec.get("required", []), f"{schema}.{field} must be required"
+        if field.endswith("row_revision"):  # an exact decimal string, never a JSON number
+            assert spec["properties"][field].get("type") == "string", (schema, field)
+
+
+def test_no_request_or_response_schema_uses_a_timestamp_version():
+    """P2-01: updated_at / review_status are never a version contract."""
+    schemas = _openapi()["components"]["schemas"]
+    for name, spec in schemas.items():
+        for field in spec.get("properties", {}):
+            assert field not in ("expected_updated_at", "expected_review_status"), (name, field)
+
+
+@pytest.mark.parametrize("schema", [
+    "LoadSummaryOut", "LoadListItemOut", "LoadDetailOut", "LoadCommandResultOut", "TransitionResultOut",
+    "WorkItemSummaryOut", "WorkItemDetailOut", "OrderDraftSummaryOut", "OrderDraftOut", "UpdateOrderDraftOut",
+])
+def test_read_and_result_models_expose_row_revision_as_a_decimal_string(schema):
+    prop = _openapi()["components"]["schemas"][schema]["properties"]["row_revision"]
+    kinds = [option.get("type") for option in prop.get("anyOf", [prop])]
+    assert "string" in kinds and "number" not in kinds and "integer" not in kinds, (schema, prop)
 
 
 def test_every_load_path_parameter_is_an_exact_identifier():
@@ -232,7 +266,7 @@ def test_stale_version_is_a_marked_conflict_in_the_api_envelope():
     marked, plain = client.get("/stale"), client.get("/business")
     assert marked.status_code == plain.status_code == 409
     assert marked.json()["error"]["code"] == plain.json()["error"]["code"] == "CONFLICT"
-    assert marked.json()["error"]["details"] == {"reason": "stale_version"}
+    assert marked.json()["error"]["details"] == {"reason": "stale_version", "record": "load"}
     assert plain.json()["error"]["details"] == {}
 
 
@@ -254,5 +288,17 @@ def test_transition_refusals_map_stale_results_only(accounts, stale, expected):
         result["stale"] = True
     with mock.patch("services.dispatch_transition_service.apply_transition", return_value=result):
         with pytest.raises(ConflictError) as raised:
-            transition_load(1, "Dispatched", actor=actor, expected_status="New", expected_updated_at=VERSION)
+            transition_load(1, "Dispatched", actor=actor, expected_status="New", expected_row_revision=REVISION)
     assert type(raised.value).__name__ == expected
+
+
+@pytest.mark.parametrize("message_name, record", [
+    ("LOAD_CHANGED", "load"), ("WORK_ITEM_CHANGED", "work_item"), ("DRAFT_CHANGED", "order_draft"),
+])
+def test_stale_details_name_the_stale_record(message_name, record):
+    from api.errors import _stale_details
+    from application.common import versions
+    from application.exceptions import StaleVersionError
+
+    assert _stale_details(StaleVersionError(getattr(versions, message_name))) == {
+        "reason": "stale_version", "record": record}

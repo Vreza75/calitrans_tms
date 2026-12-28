@@ -27,7 +27,7 @@ from application.auth.session_tokens import verify_session_token
 from application.exceptions import AuthorizationError
 from db_client import get_engine
 from repositories.user_repo import create_user
-from tests.version_support import VERSION, current_load_version
+from tests.version_support import REVISION, current_load_revision
 from tests.integration.operations_inbox.harness import (
     require_scratch_database_url,
     reset_scratch_data,
@@ -79,9 +79,9 @@ def put_note(client, token, note):
     import db_client
 
     with db_client.transaction() as conn:
-        version = current_load_version(conn, LOAD_ID)
+        version = current_load_revision(conn, LOAD_ID)
     return client.put(f"/api/v1/loads/{LOAD_ID}", json={"updates": {"dispatcher_notes": note},
-                                                         "expected_updated_at": version},
+                                                         "expected_row_revision": version},
                       headers={"Authorization": f"Bearer {token}"})
 
 
@@ -139,7 +139,7 @@ def test_deleted_account_streamlit_session_stays_refused_after_email_reuse(env):
     new_account(address, "admin")
     for actor in (streamlit_actor, cookie_actor):
         with pytest.raises(AuthorizationError):
-            save_load_note(actor=actor, load_id=LOAD_ID, note="must not land", expected_updated_at=VERSION)
+            save_load_note(actor=actor, load_id=LOAD_ID, note="must not land", expected_row_revision=REVISION)
     assert notes(engine) is None
 
 
@@ -174,7 +174,7 @@ def test_concurrent_role_change_on_the_original_account_is_honoured(env):
 
     def run():
         try:
-            save_load_note(actor=actor, load_id=LOAD_ID, note="must not land", expected_updated_at=VERSION)
+            save_load_note(actor=actor, load_id=LOAD_ID, note="must not land", expected_row_revision=REVISION)
             outcome["r"] = "written"
         except AuthorizationError:
             outcome["r"] = "refused"
@@ -245,7 +245,7 @@ def test_service_identities_remain_separate(env):
     engine, _client = env
     with pytest.raises(AuthorizationError):
         save_load_note(actor=AuthenticatedActor("system:inbox-worker", Role.ADMIN), load_id=LOAD_ID, note="x",
-                       expected_updated_at=VERSION)
+                       expected_row_revision=REVISION)
     assert notes(engine) is None
 
 

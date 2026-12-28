@@ -195,6 +195,7 @@ def list_work_items_page(
         f"""
         select
             oi.id,
+            oi.row_revision,
             oi.created_at,
             oi.source_received_at,
             oi.source_subject,
@@ -313,14 +314,14 @@ DRAFT_EDITABLE_COLUMNS = {
 
 
 def update_order_draft_fields(
-    conversation_key: str, fields: dict[str, Any], *, authorize=None, expected_updated_at=None
+    conversation_key: str, fields: dict[str, Any], *, authorize=None, expected_row_revision=None
 ) -> tuple[str, Any]:
     """Whitelisted, dispatcher-confirmed draft field update. Returns
-    (outcome, new_version): "updated" with the draft's new updated_at,
+    (outcome, new_revision): "updated" with the draft's new row_revision,
     "missing" when no draft row exists (or nothing editable was supplied),
-    or "stale" when `expected_updated_at` (LC-01B.2) no longer matches - the
+    or "stale" when `expected_row_revision` (M-02) no longer matches - the
     caller decides 404 / 409. `authorize` (LC-01B.1) runs first inside the
-    transaction; the version guard is part of the UPDATE itself."""
+    transaction; the revision guard is part of the UPDATE itself."""
     updates = {k: v for k, v in fields.items() if k in DRAFT_EDITABLE_COLUMNS}
     if not updates:
         return "missing", None
@@ -329,9 +330,9 @@ def update_order_draft_fields(
     params = dict(updates)
     params["conversation_key"] = conversation_key
     version_guard = ""
-    if expected_updated_at is not None:
-        version_guard = " and updated_at = cast(:expected_updated_at as timestamptz)"
-        params["expected_updated_at"] = expected_updated_at
+    if expected_row_revision is not None:
+        version_guard = " and row_revision = :expected_row_revision"
+        params["expected_row_revision"] = int(expected_row_revision)
 
     with transaction() as conn:
         if authorize is not None:
@@ -346,7 +347,7 @@ def update_order_draft_fields(
                     dispatcher_confirmed_at = now(),
                     updated_at = now()
                 where conversation_key = :conversation_key{version_guard}
-                returning updated_at
+                returning row_revision
                 """
             ),
             params,

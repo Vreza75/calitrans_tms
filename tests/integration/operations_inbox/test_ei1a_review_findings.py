@@ -26,7 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from tests.version_support import current_load_version
+from tests.version_support import current_load_revision, current_work_item_revision
 from api.main import app
 from tests.integration.operations_inbox.test_ei1a_customer_identity import _booking, env  # noqa: F401
 from tests.integration.operations_inbox.test_ei1a_raw_customer_evidence import (
@@ -241,13 +241,14 @@ def test_f3_concurrent_updates_of_one_load_serialize_without_deadlock(env, tmp_p
 
     monkeypatch.setattr(email_matching, "require_load_ownership", held)
     results = {}
-    version = current_load_version(env.engine, load_b)
+    version = current_load_revision(env.engine, load_b)  # both operators opened load B at this revision
+    item_revisions = {index: current_work_item_revision(env.engine, intakes[index]) for index in (0, 1)}
 
     def run(index):
         response = TestClient(app).post(
             f"/api/v1/work-items/{intakes[index]}/update-load", headers=env.headers["dispatcher"],
             json={"load_id": load_b, "approved_fields": {"Warehouse": f"Dock {index}"}, "fill_blank_only": False,
-                  "expected_updated_at": version})
+                  "expected_row_revision": item_revisions[index], "expected_load_row_revision": version})
         results[index] = (response.status_code, response.text)
 
     threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]

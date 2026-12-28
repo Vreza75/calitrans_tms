@@ -139,7 +139,9 @@ def test_disabled_guard_cannot_let_an_in_flight_rename_authorize(env, admin):
     response = result["r"]
     assert response.status_code == 409 and GUARD in response.text, response.text
     after = env.snapshot()
-    unchanged = {"customer", "company_name", "updated_at"}
+    # Columns the in-flight rename itself changes (its row revision bump too,
+    # M-02); the refused command wrote nothing.
+    unchanged = {"customer", "company_name", "updated_at", "row_revision"}
     strip = lambda snap: {t: [{k: v for k, v in r.items() if k not in unchanged} for r in rows]  # noqa: E731
                           for t, rows in snap.items()}
     assert strip(after) == strip(before)

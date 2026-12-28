@@ -30,8 +30,8 @@ from application.auth.models import ORIGIN_HUMAN_SESSION, AuthenticatedActor, Ro
 from application.exceptions import AuthorizationError, ConflictError, ValidationError
 from application.loads import commands
 from services import dispatch_transition_service as svc
-from tests.version_support import VERSION
-from tests.version_support import VERSION_TEXT
+from tests.version_support import REVISION
+from tests.version_support import REVISION_TEXT
 
 
 # ---------------------------------------------------------------------------
@@ -46,11 +46,13 @@ class _FakeDb:
         self.audit_notes: list[str] = []
         self.realtime_events: list[tuple] = []
 
-    stale = False  # LC-01B.2: simulate a version that no longer matches
+    stale = False  # M-02: simulate a revision that no longer matches
 
-    def read_load_for_update(self, load_id: int, *, conn=None, expected_updated_at=None) -> dict | None:
+    def read_load_for_update(self, load_id: int, *, conn=None) -> dict | None:
         row = dict(self.load)
-        row["version_is_current"] = None if expected_updated_at is None else not self.stale
+        # M-02: the locked read returns the row revision - REVISION unless the
+        # test simulates someone else's write since the caller opened it.
+        row["row_revision"] = REVISION + 1 if self.stale else REVISION
         return row
 
     def update_row_fields(self, load_id: int, updates: dict, *, conn=None, actor_display_name: str = "dispatcher") -> None:
@@ -85,7 +87,7 @@ def _wire(fake: _FakeDb, monkeypatch) -> None:
     monkeypatch.setattr(svc, "_emit_load_status_changed_event", fake.emit_status_changed_event)
     monkeypatch.setattr(svc, "_emit_load_assignment_changed_event", fake.emit_assignment_changed_event)
     monkeypatch.setattr(svc, "transaction", _fake_transaction)
-    monkeypatch.setattr(svc, "_current_version", lambda load_id, *, conn: VERSION)
+    monkeypatch.setattr(svc, "_current_revision", lambda load_id, *, conn: REVISION)
 
 
 def _load(status: str, **overrides) -> dict:
@@ -253,7 +255,7 @@ def test_transition_load_rejects_blank_truck_with_a_driver(monkeypatch):
     monkeypatch.setattr("services.dispatch_transition_service.apply_transition", apply_transition_mock)
 
     with pytest.raises(ValidationError, match="truck"):
-        commands.transition_load(1, None, actor=_actor(), driver="Joe Driver", truck="", expected_driver="", expected_truck="", expected_updated_at=VERSION)
+        commands.transition_load(1, None, actor=_actor(), driver="Joe Driver", truck="", expected_driver="", expected_truck="", expected_row_revision=REVISION)
 
     apply_transition_mock.assert_not_called()
 
@@ -263,7 +265,7 @@ def test_transition_load_rejects_whitespace_only_truck_with_a_driver(monkeypatch
     monkeypatch.setattr("services.dispatch_transition_service.apply_transition", apply_transition_mock)
 
     with pytest.raises(ValidationError):
-        commands.transition_load(1, None, actor=_actor(), driver="Joe Driver", truck="   ", expected_driver="", expected_truck="", expected_updated_at=VERSION)
+        commands.transition_load(1, None, actor=_actor(), driver="Joe Driver", truck="   ", expected_driver="", expected_truck="", expected_row_revision=REVISION)
 
     apply_transition_mock.assert_not_called()
 
@@ -274,7 +276,7 @@ def test_transition_load_allows_truck_only_reassignment_without_a_driver(monkeyp
     apply_transition_mock = mock.Mock(return_value={"ok": True, "reason": "", "status": "New", "closeout_stage": "Not Started"})
     monkeypatch.setattr("services.dispatch_transition_service.apply_transition", apply_transition_mock)
 
-    result = commands.transition_load(1, None, actor=_actor(), driver=None, truck="T-100", expected_driver="", expected_truck="", expected_updated_at=VERSION)
+    result = commands.transition_load(1, None, actor=_actor(), driver=None, truck="T-100", expected_driver="", expected_truck="", expected_row_revision=REVISION)
 
     assert result.ok is True
     apply_transition_mock.assert_called_once()
@@ -289,7 +291,7 @@ def test_unauthorized_actor_with_blank_truck_gets_authorization_error_not_valida
     accounting = _actor(Role.ACCOUNTING)
 
     with pytest.raises(AuthorizationError):
-        commands.transition_load(1, None, actor=accounting, driver="Joe Driver", truck="", expected_driver="", expected_truck="", expected_updated_at=VERSION)
+        commands.transition_load(1, None, actor=accounting, driver="Joe Driver", truck="", expected_driver="", expected_truck="", expected_row_revision=REVISION)
 
     apply_transition_mock.assert_not_called()
 
@@ -311,7 +313,7 @@ def test_transition_load_maps_concurrency_conflict_to_conflict_error(monkeypatch
     with pytest.raises(ConflictError, match="someone else"):
         commands.transition_load(
             1, None, actor=_actor(), driver="Joe Driver", truck="T-100", expected_driver="", expected_truck="",
-            expected_updated_at=VERSION,
+            expected_row_revision=REVISION,
         )
 
     apply_transition_mock.assert_called_once()
@@ -338,7 +340,7 @@ def test_assign_driver_endpoint_rejects_blank_truck(client: TestClient, monkeypa
     apply_transition_mock = mock.Mock()
     monkeypatch.setattr("services.dispatch_transition_service.apply_transition", apply_transition_mock)
 
-    r = client.post("/api/v1/loads/1/assign-driver", json={"driver": "Joe Driver", "truck": "", "expected_driver": "", "expected_truck": "", "expected_updated_at": VERSION_TEXT})
+    r = client.post("/api/v1/loads/1/assign-driver", json={"driver": "Joe Driver", "truck": "", "expected_driver": "", "expected_truck": "", "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 422
     assert "truck" in r.json()["error"]["message"].lower()
@@ -349,7 +351,7 @@ def test_assign_driver_endpoint_rejects_missing_truck(client: TestClient, monkey
     apply_transition_mock = mock.Mock()
     monkeypatch.setattr("services.dispatch_transition_service.apply_transition", apply_transition_mock)
 
-    r = client.post("/api/v1/loads/1/assign-driver", json={"driver": "Joe Driver", "expected_driver": "", "expected_truck": "", "expected_updated_at": VERSION_TEXT})
+    r = client.post("/api/v1/loads/1/assign-driver", json={"driver": "Joe Driver", "expected_driver": "", "expected_truck": "", "expected_row_revision": REVISION_TEXT})
 
     assert r.status_code == 422
     apply_transition_mock.assert_not_called()
@@ -371,7 +373,7 @@ def test_assign_driver_endpoint_returns_409_on_stale_assignment(client: TestClie
 
     r = client.post(
         "/api/v1/loads/1/assign-driver",
-        json={"driver": "Joe Driver", "truck": "T-100", "expected_driver": "", "expected_truck": "", "expected_updated_at": VERSION_TEXT},
+        json={"driver": "Joe Driver", "truck": "T-100", "expected_driver": "", "expected_truck": "", "expected_row_revision": REVISION_TEXT},
     )
 
     assert r.status_code == 409
@@ -388,7 +390,7 @@ def test_assign_driver_endpoint_succeeds_on_pre_dispatch_status(client: TestClie
 
     r = client.post(
         "/api/v1/loads/1/assign-driver",
-        json={"driver": "Joe Driver", "truck": "T-100", "expected_driver": "", "expected_truck": "", "expected_updated_at": VERSION_TEXT},
+        json={"driver": "Joe Driver", "truck": "T-100", "expected_driver": "", "expected_truck": "", "expected_row_revision": REVISION_TEXT},
     )
 
     assert r.status_code == 200
@@ -408,7 +410,7 @@ def test_assign_driver_endpoint_still_requires_mutate_operations_role(monkeypatc
     client = TestClient(app)
     r = client.post(
         "/api/v1/loads/1/assign-driver",
-        json={"driver": "Joe Driver", "truck": "T-100", "expected_driver": "", "expected_truck": "", "expected_updated_at": VERSION_TEXT},
+        json={"driver": "Joe Driver", "truck": "T-100", "expected_driver": "", "expected_truck": "", "expected_row_revision": REVISION_TEXT},
         headers={"Authorization": "Bearer acct-token"},
     )
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import text
 
@@ -11,13 +12,12 @@ from application.auth.models import AuthenticatedActor
 from application.auth.current import authorize_current
 from application.auth.permissions import Permission, require_permission
 from application.common.versions import (
-    WORK_ITEM_CHANGED,
-    lock_load_at_version,
-    require_expected,
-    require_version,
+    lock_load_at_revision,
+    lock_work_item_at_revision,
+    require_revision,
     row_lock,
 )
-from application.exceptions import NotFoundError, StaleVersionError
+from application.exceptions import NotFoundError
 
 
 @dataclass(frozen=True)
@@ -39,7 +39,7 @@ def _require_work_item(conn, work_item_id: int, *, lock: bool = False) -> dict:
 
 
 def close_work_item(
-    work_item_id: int, *, actor: AuthenticatedActor, expected_review_status: str | None, reason: str = ""
+    work_item_id: int, *, actor: AuthenticatedActor, expected_row_revision: Any, reason: str = ""
 ) -> CommandResult:
     """Mark a work item Closed. Single transaction: the status write and
     its case-history audit row (when the item belongs to a case) commit or
@@ -50,19 +50,18 @@ def close_work_item(
     The real actor identity (actor.actor) is recorded on the case-history
     audit row, not a hardcoded placeholder.
 
-    `expected_review_status` is mandatory (LC-01B.2): the work item's status
-    as the operator opened it, compared under the row lock; a different
-    current status is a ConflictError (409) with nothing written."""
+    `expected_row_revision` is mandatory (M-02): the work item's row
+    revision as the operator opened it, compared under the row lock before
+    anything is written. It replaces the former review_status comparison,
+    which a status round trip (Open -> Attached -> Open) defeated (P2-01).
+    Stale -> StaleVersionError (409) with nothing written."""
     require_permission(actor, Permission.WORK_ITEM_MANAGE)
-    expected_review_status = require_expected(
-        expected_review_status, field="expected_review_status", subject="this work item's status"
-    )
+    require_revision(expected_row_revision, subject="this work item")
 
     with transaction() as conn:
         authorize_current(conn, actor, Permission.WORK_ITEM_MANAGE)  # LC-01B.1
         record = _require_work_item(conn, work_item_id, lock=True)
-        if str(record.get("review_status") or "").strip() != expected_review_status.strip():
-            raise StaleVersionError(WORK_ITEM_CHANGED)
+        lock_work_item_at_revision(conn, work_item_id, expected_row_revision)
         work_item_repo.update_review_status(work_item_id, "Closed", conn=conn)
 
         if record.get("case_id"):
@@ -96,7 +95,8 @@ def close_work_item(
 
 
 def link_work_item_to_load(
-    work_item_id: int, load_id: int, *, actor: AuthenticatedActor, expected_updated_at
+    work_item_id: int, load_id: int, *, actor: AuthenticatedActor, expected_row_revision: Any,
+    expected_load_row_revision: Any,
 ) -> CommandResult:
     """Attach a work item to an existing load. Single transaction: the
     order_intake link and its case-history audit row commit or roll back
@@ -106,18 +106,25 @@ def link_work_item_to_load(
     Requires Permission.WORK_ITEM_MANAGE before doing anything else - an
     unauthorized actor triggers zero reads/writes (Stage 2 closure pass).
 
-    `expected_updated_at` is mandatory (LC-01B.2): the target load's version
-    as the operator selected it. Checked inside this transaction under a
-    share lock on the load, taken after the email guard so EI-1A's lock
-    order holds (intake row, customer master, then load row); stale ->
-    ConflictError (409), missing -> NotFoundError, nothing written either
-    way."""
+    Both revisions are mandatory (LC-01B.2-P2-CLOSURE, P2-03): the work
+    item's `expected_row_revision` as the operator opened it and the target
+    load's `expected_load_row_revision` as they selected it. Checked in this
+    transaction, in EI-1A's lock order, before anything is written:
+    1. the work-item row, locked FOR UPDATE (first in EI-1A's order), so two
+       links of one item to different loads serialize and the second is
+       stale;
+    2. the EI-1A email guard (customer master, then load ownership);
+    3. the target load, share-locked.
+    Stale -> StaleVersionError (409); missing -> NotFoundError; nothing
+    written either way."""
     require_permission(actor, Permission.WORK_ITEM_MANAGE)
-    require_version(expected_updated_at)
+    require_revision(expected_row_revision, subject="this work item")
+    require_revision(expected_load_row_revision, field="expected_load_row_revision")
 
     with transaction() as conn:
         authorize_current(conn, actor, Permission.WORK_ITEM_MANAGE)  # LC-01B.1
-        record = _require_work_item(conn, work_item_id)
+        record = _require_work_item(conn, work_item_id, lock=True)
+        lock_work_item_at_revision(conn, work_item_id, expected_row_revision)
         # Unlocked existence check first (unchanged precedence: an unknown
         # load is 404 before any customer-authority decision).
         if conn.execute(text("select 1 from loads where id = :id"), {"id": int(load_id)}).first() is None:
@@ -126,7 +133,8 @@ def link_work_item_to_load(
         from application.work_items.email_matching import require_email_load_match
 
         require_email_load_match(conn, work_item_id, load_id=load_id)
-        lock_load_at_version(conn, load_id, expected_updated_at, share=True)
+        lock_load_at_revision(conn, load_id, expected_load_row_revision, share=True,
+                              field="expected_load_row_revision")
         work_item_repo.link_to_load(work_item_id, load_id, conn=conn)
 
         if record.get("case_id"):

@@ -269,8 +269,10 @@ def test_customers_then_loads_writer_in_flight_invalidates_with_zero_writes(env,
     worker.join(60)
     response = result["r"]
     assert response.status_code == 409 and "customer_confirmation_stale" in response.text, response.text
-    assert _without(env.snapshot(), {"customer", "company_name", "updated_at"}) == \
-           _without(before, {"customer", "company_name", "updated_at"})
+    # The other writer's rename (and its row revision bump, M-02) is excluded;
+    # the command itself wrote nothing.
+    assert _without(env.snapshot(), {"customer", "company_name", "updated_at", "row_revision"}) == \
+           _without(before, {"customer", "company_name", "updated_at", "row_revision"})
 
 
 def test_long_customer_write_makes_the_command_fail_retryably(env, second, monkeypatch):

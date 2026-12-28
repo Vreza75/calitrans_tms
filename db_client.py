@@ -643,7 +643,8 @@ class DispatchDatabaseClient:
                 ready_for_profittools,
                 rate,
                 created_at,
-                updated_at
+                updated_at,
+                row_revision  -- M-02: the version the Streamlit pages send back (P2-02)
             from loads
             order by updated_at desc, id desc
             """
@@ -791,12 +792,12 @@ class DispatchDatabaseClient:
         *,
         conn: Connection | None = None,
         created_by: str = "streamlit",
-        expected_updated_at: Any = None,
+        expected_row_revision: Any = None,
     ) -> Any:
-        """Update editable columns on one loads row. Returns the row's new
-        `updated_at` (its version token after this write; None when nothing
-        was written), so a command can chain a second guarded write from the
-        version its own first write produced (LC-01B.2).
+        """Update editable columns on one loads row. Returns the row's
+        `row_revision` after this call (M-02), so a command can chain a
+        second guarded write from the revision its own first write produced;
+        None only for an unguarded call that had nothing to write.
 
         `conn` is optional and defaults to None, so every existing caller
         keeps its current one-call-one-transaction behavior unchanged. Pass
@@ -811,24 +812,22 @@ class DispatchDatabaseClient:
         AuthenticatedActor.actor so status_events reflects who actually
         made the change instead of a generic per-framework label.
 
-        `expected_updated_at` is optional and defaults to None (existing
-        callers keep today's blind last-write-wins behavior). Pass the
-        row's `updated_at` value as loaded by the caller to enable an
-        optimistic lock: the UPDATE only applies `WHERE ... AND updated_at
-        = :expected_updated_at` too, so if another write already landed on
-        this row since the caller loaded it, zero rows match and this
-        raises application.exceptions.ConflictError instead of silently
-        overwriting the newer write. Driver/truck assignment call sites
-        pass this (see application/dispatch/commands.py and
-        application/loads/commands.py) after a concurrent-assignment race
-        (two dispatchers saving different drivers) was observed in
-        production with the prior blind-write behavior."""
+        `expected_row_revision` is optional and defaults to None (unguarded
+        callers keep last-write-wins behavior). Every application command
+        passes the row revision the operator opened (M-02): the UPDATE only
+        applies `WHERE ... AND row_revision = :expected_row_revision`, so if
+        another write landed since, zero rows match and this raises
+        StaleVersionError (409) instead of overwriting it. With nothing left
+        to write, a guarded call still checks the revision under a row lock
+        (P2-04): a stale request is refused even when it would change
+        nothing, and a current one returns the unchanged revision without an
+        audit row."""
         allowed_db_columns = _editable_db_columns()
         db_updates: dict[str, Any] = {}
 
         for column, value in updates.items():
             # Never allow row/system identifiers to be updated.
-            if column in {"id", "_row_id", "created_at", "updated_at", "Created Date"}:
+            if column in {"id", "_row_id", "created_at", "updated_at", "row_revision", "Created Date"}:
                 continue
 
             db_column = _column_to_db_column(column)
@@ -843,7 +842,16 @@ class DispatchDatabaseClient:
             db_updates[db_column] = _clean_value(db_column, value)
 
         if not db_updates:
-            return None
+            if expected_row_revision is None:
+                return None
+            # P2-04: the revision is validated before no-op filtering, so a
+            # stale no-op is refused and a current one writes nothing.
+            from application.common.versions import lock_load_at_revision
+
+            if conn is not None:
+                return lock_load_at_revision(conn, row_id, expected_row_revision)
+            with get_engine(get_secret("DATABASE_URL")).begin() as own_conn:
+                return lock_load_at_revision(own_conn, row_id, expected_row_revision)
 
         # Driver/truck assignment changes get their own audit trail even
         # when status doesn't change - previously these writes left no
@@ -854,15 +862,17 @@ class DispatchDatabaseClient:
 
         current_row_sql = text("select status, driver_name, truck_assigned from loads where id = :id")
         where_clause = "where id = :id"
-        if expected_updated_at is not None:
-            where_clause += " and updated_at = :expected_updated_at"
+        if expected_row_revision is not None:
+            from application.common.versions import require_revision
+
+            where_clause += " and row_revision = :expected_row_revision"
         update_sql = text(
             f"""
             update loads
             set {", ".join(f"{column} = :{column}" for column in db_updates)},
                 updated_at = now()
             {where_clause}
-            returning updated_at
+            returning row_revision
             """
         )
         audit_sql = text(
@@ -874,8 +884,8 @@ class DispatchDatabaseClient:
 
         params = dict(db_updates)
         params["id"] = row_id
-        if expected_updated_at is not None:
-            params["expected_updated_at"] = expected_updated_at
+        if expected_row_revision is not None:
+            params["expected_row_revision"] = require_revision(expected_row_revision)
 
         def _assignment_note(old_driver: Any, old_truck: Any) -> str:
             parts = []
@@ -896,13 +906,13 @@ class DispatchDatabaseClient:
 
             written = active_conn.execute(update_sql, params).first()
 
-            if expected_updated_at is not None and written is None:
+            if expected_row_revision is not None and written is None:
                 exists = active_conn.execute(text("select 1 from loads where id = :id"), {"id": row_id}).first()
                 if exists is None:
                     raise NotFoundError(f"Load {row_id} not found.")
-                raise StaleVersionError(
-                    f"Load {row_id} was updated by someone else since you loaded it. Reload and try again."
-                )
+                from application.common.versions import LOAD_CHANGED
+
+                raise StaleVersionError(LOAD_CHANGED)
             new_version = written[0] if written is not None else None
 
             status_changed = "status" in db_updates and db_updates["status"] != old_status
