@@ -54,6 +54,23 @@ from services.workflow_constants import requires_port_pin
 from services.communications.communications_service import get_load_timeline
 from ui_components.dialog_presets import DIALOG_SIZE_PRESETS as _DIALOG_SIZE_PRESETS
 from ui_components.flow_filters import apply_service_flow_filter, render_service_flow_filter
+from ui_components.revision_snapshot import mark_stale, opened_snapshot, release_snapshot, render_stale_notice
+
+# P2-02: one snapshot per open workspace - the load as the operator opened
+# it. Every action in the workspace sends its row revision and compares
+# against its driver, truck and status, never the cache-refreshed row.
+_WORKSPACE_SCOPE = "dispatch_workspace"
+_SNAPSHOT_FIELDS = ("row_revision", "Status", "Driver Name", "Truck Assigned", "Chassis", "Dispatcher Notes")
+
+
+def _opened_load(selected_load):
+    """`selected_load` with the fields the operator opened it with."""
+    load_id = int(selected_load["_row_id"])
+    opened = opened_snapshot(_WORKSPACE_SCOPE, load_id, {f: selected_load.get(f) for f in _SNAPSHOT_FIELDS})
+    view = selected_load.copy()
+    for field in _SNAPSHOT_FIELDS:
+        view[field] = opened.get(field)
+    return view
 from ui_components.status_badge import render_status_badge
 
 # Shared by both the active-scope and completed-lane search filters so the
@@ -96,7 +113,10 @@ def _close_workspace_and_refresh(refresh_callback: Callable[[], None] | None = N
     dispatcher request: any commit inside the popup returns to the board
     rather than leaving the popup open. Safe to call from callers that
     don't use the Dispatch Board's own selection key (e.g. active_status.py)
-    — popping an absent session_state key is a no-op."""
+    — popping an absent session_state key is a no-op. Also releases the
+    workspace's revision snapshot (P2-02): closing the workspace for a run
+    discards its widget state, so reopening starts from the current row."""
+    release_snapshot(_WORKSPACE_SCOPE)
     _run_refresh(refresh_callback)
     st.session_state.pop("dispatch_board_selected_row_ids", None)
     st.rerun()
@@ -159,7 +179,7 @@ def _render_operational_status_tab(
         # assignment write lands first, the transition is guarded by the
         # version that write produced - a change by anyone else in between
         # still makes the transition stale.
-        version = selected_load.get("updated_at")
+        version = selected_load.get("row_revision")
         try:
             if detail_updates:
                 version = update_dispatch_assignment(
@@ -168,7 +188,7 @@ def _render_operational_status_tab(
                     updates=detail_updates,
                     expected_driver=str(selected_load.get("Driver Name", "") or ""),
                     expected_truck=str(selected_load.get("Truck Assigned", "") or ""),
-                    expected_updated_at=version,
+                    expected_row_revision=version,
                 )
 
             if new_status != current_status:
@@ -180,14 +200,17 @@ def _render_operational_status_tab(
                     override=override,
                     override_reason=override_reason.strip(),
                     expected_status=current_status,
-                    expected_updated_at=version,
+                    expected_row_revision=version,
                 )
             else:
                 result = None
         except AuthorizationError as exc:
             st.error(str(exc))
             return
-        except (NotFoundError, ConflictError, ValidationError) as exc:
+        except ConflictError as exc:
+            mark_stale(_WORKSPACE_SCOPE, str(exc))
+            st.rerun()
+        except (NotFoundError, ValidationError) as exc:
             st.error(str(exc))
             return
 
@@ -259,12 +282,15 @@ def _render_legacy_status_tab(selected_load, load_id: int, current_status: str, 
                     actor=principal,
                     load_id=load_id,
                     updates=updates,
-                    expected_updated_at=selected_load.get("updated_at"),
+                    expected_row_revision=selected_load.get("row_revision"),
                 )
             except AuthorizationError as exc:
                 st.error(str(exc))
                 return
-            except (ConflictError, NotFoundError, ValidationError) as exc:
+            except ConflictError as exc:
+                mark_stale(_WORKSPACE_SCOPE, str(exc))
+                st.rerun()
+            except (NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
                 return
 
@@ -291,6 +317,11 @@ def render_dispatch_workspace(
     port_houston_panel_renderer: Callable | None = None,
 ) -> None:
     load_id = int(selected_load["_row_id"])
+    selected_load = _opened_load(selected_load)  # P2-02: as opened, not as refreshed
+    render_stale_notice(
+        _WORKSPACE_SCOPE, refresh=lambda: _close_workspace_and_refresh(refresh_callback),
+        key=f"dispatch_reload_{load_id}",
+    )
     booking = str(selected_load.get("Booking Number", "") or "")
     container = str(selected_load.get("Container Number", "") or "-")
     customer = str(selected_load.get("Customer", "") or "-")
@@ -387,9 +418,12 @@ def render_dispatch_workspace(
                     eta_value=eta_value,
                     live_load_status=live_load_status,
                     live_unload_status=live_unload_status,
-                    expected_updated_at=selected_load.get("updated_at"),
+                    expected_row_revision=selected_load.get("row_revision"),
                 )
-            except (AuthorizationError, ConflictError, NotFoundError, ValidationError) as exc:
+            except ConflictError as exc:
+                mark_stale(_WORKSPACE_SCOPE, str(exc))
+                st.rerun()
+            except (AuthorizationError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
             else:
                 st.success("Dispatch progress saved.")
@@ -765,9 +799,12 @@ def render_dispatch_workspace(
             new_status = "Ready for ProfitTools"
             try:
                 mark_load_ready_for_billing(
-                    actor=principal, load_id=load_id, expected_updated_at=selected_load.get("updated_at")
+                    actor=principal, load_id=load_id, expected_row_revision=selected_load.get("row_revision")
                 )
-            except (AuthorizationError, ConflictError, NotFoundError, ValidationError) as exc:
+            except ConflictError as exc:
+                mark_stale(_WORKSPACE_SCOPE, str(exc))
+                st.rerun()
+            except (AuthorizationError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
                 return
             email_sent, email_msg = _send_customer_status_update_email(
