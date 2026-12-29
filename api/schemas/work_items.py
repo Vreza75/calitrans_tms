@@ -303,3 +303,7 @@ class CommandResultOut(BaseModel):
     ok: bool
     work_item_id: BigIntIdOut
     detail: str = ""
+    # LC-01B.2-R2-CLOSURE: revisions as the command left them (link and
+    # close; link also returns the target load's, which it does not change).
+    work_item_row_revision: RevisionOut
+    load_row_revision: RevisionOut | None = None

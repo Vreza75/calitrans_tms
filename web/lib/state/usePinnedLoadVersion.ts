@@ -6,7 +6,10 @@
 // another load drops it and pins the new load's version once its detail
 // arrives, so a version can never be sent for a different load. After a
 // refused, stale request the pin moves to the refreshed version only when
-// that refresh arrives.
+// that refresh arrives. After the operator's own successful write the pin
+// moves to the revision the server returned for that load (`repinTo`) -
+// which may equal the pinned one, e.g. an update that skipped every field
+// (LC-01B.2-R2-CLOSURE, R2-P2-03).
 import { useCallback, useState } from "react";
 
 import type { EntityId } from "@/lib/api/identifiers";
@@ -35,6 +38,16 @@ export function usePinnedLoadVersion(loadId: EntityId | null) {
   }
 
   const rebaseAfterRefresh = useCallback(() => setAwaitingRefresh(true), []);
+  // Only for the load the write was sent for: a response for another target
+  // (the operator retyped the id meanwhile) changes nothing.
+  const repinTo = useCallback(
+    (id: EntityId | null | undefined, next: string | null | undefined) => {
+      if (id == null || !next || id !== loadId) return;
+      setPin({ id, version: next });
+      setAwaitingRefresh(false);
+    },
+    [loadId],
+  );
   const version = pin !== null && pin.id === loadId && !awaitingRefresh ? pin.version : null;
 
   return {
@@ -44,5 +57,6 @@ export function usePinnedLoadVersion(loadId: EntityId | null) {
     notFound: detailQuery.isError && loadId !== null,
     awaitingRefresh,
     rebaseAfterRefresh,
+    repinTo,
   };
 }

@@ -52,7 +52,7 @@ def test_update_load_passes_the_exact_string_id_to_the_command(client, monkeypat
 
     def command(work_item_id, load_id, approved_fields, *, actor, expected_row_revision, expected_load_row_revision, fill_blank_only):
         calls.append((work_item_id, load_id))
-        return UpdateLoadResult(ok=True, load_id=load_id, updated_fields=["warehouse"], skipped_fields=[])
+        return UpdateLoadResult(ok=True, load_id=load_id, updated_fields=["warehouse"], skipped_fields=[], work_item_row_revision=8, load_row_revision=5)
 
     monkeypatch.setattr(router_module, "update_load_from_work_item", command)
     r = client.post(f"/api/v1/work-items/{TARGET + 2}/update-load",

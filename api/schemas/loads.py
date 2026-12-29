@@ -96,6 +96,10 @@ class UpdateLoadOut(BaseModel):
     load_id: BigIntIdOut | None
     updated_fields: list[str] = []
     skipped_fields: list[str] = []
+    # LC-01B.2-R2-CLOSURE, R2-P2-03: revisions as this update left them -
+    # the work item always advances; the load only when a field was written.
+    work_item_row_revision: RevisionOut
+    load_row_revision: RevisionOut
 
 
 # ---------------------------------------------------------------------------

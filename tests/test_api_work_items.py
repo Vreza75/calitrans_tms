@@ -198,7 +198,7 @@ def test_close_work_item_endpoint_validates_json_body(client: TestClient, monkey
     monkeypatch.setattr(
         router_module.work_item_commands,
         "close_work_item",
-        lambda work_item_id, *, actor, reason, expected_row_revision: CommandResult(ok=True, work_item_id=work_item_id, detail="Closed"),
+        lambda work_item_id, *, actor, reason, expected_row_revision: CommandResult(ok=True, work_item_id=work_item_id, detail="Closed", work_item_row_revision=8),
     )
 
     r = client.post("/api/v1/work-items/1/close", json={"reason": "handled", "expected_row_revision": "7"})
@@ -312,7 +312,7 @@ def test_update_load_route_exists_and_calls_shared_command(client: TestClient, m
         router_module,
         "update_load_from_work_item",
         lambda work_item_id, load_id, approved_fields, *, actor, expected_row_revision, expected_load_row_revision, fill_blank_only: UpdateLoadResult(
-            ok=True, load_id=load_id, updated_fields=["Delivery Need Date"], skipped_fields=[]
+            ok=True, load_id=load_id, updated_fields=["Delivery Need Date"], skipped_fields=[], work_item_row_revision=8, load_row_revision=5
         ),
     )
 

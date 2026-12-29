@@ -13,6 +13,12 @@ S2b Active Status: after a successful save the form follows the current
     record (control: also held at the reviewed head).
 S3  Releasing one container's snapshot leaves the other container's
     snapshot and widgets alone.
+
+R2-P2-03 (API contract): update-load, link and close return the revisions
+their transaction left, so the web client re-pins to the outcome. An
+all-fields-skipped update advances the work item but not the load; an
+ordinary update advances both; an informed retry with the returned values
+succeeds, and the held pre-mutation revisions stay stale.
 """
 from __future__ import annotations
 
@@ -25,7 +31,10 @@ from streamlit.testing.v1 import AppTest
 from tests.integration.operations_inbox.test_lc01b2_concurrency import (  # noqa: F401 (fixture)
     BIG,
     LOAD,
+    assert_stale,
     env,
+    item_revision,
+    version,
 )
 
 _HEADER = """
@@ -190,3 +199,65 @@ def test_widget_key_changes_only_when_released(released):
         assert "lc01b2_opened:scope:8" in st.session_state
     finally:
         st.session_state = original
+
+
+# --- R2-P2-03: authoritative mutation outcomes ---------------------------------
+
+def _update_load(env, fields, *, item_rev, load_rev, load_id=LOAD):
+    return env["client"].post(f"/api/v1/work-items/{env['item']}/update-load", headers=env["headers"], json={
+        "load_id": str(load_id), "approved_fields": fields, "fill_blank_only": True,
+        "expected_row_revision": item_rev, "expected_load_row_revision": load_rev})
+
+
+@requires_db
+def test_all_fields_skipped_update_returns_advanced_item_and_unchanged_load(env):
+    with env["engine"].begin() as conn:
+        conn.execute(text("update loads set customer = 'Already' where id = :i"), {"i": LOAD})
+    held_item, held_load = item_revision(env), version(env)
+    first = _update_load(env, {"Customer": "Other"}, item_rev=held_item, load_rev=held_load)
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert body["updated_fields"] == [] and body["skipped_fields"]
+    assert body["load_row_revision"] == held_load == version(env)  # no load field written
+    assert int(body["work_item_row_revision"]) > int(held_item)
+    assert body["work_item_row_revision"] == item_revision(env)
+    # Update Load stays usable: the next request with the returned values succeeds ...
+    again = _update_load(env, {"Customer": "Other"}, item_rev=body["work_item_row_revision"],
+                         load_rev=body["load_row_revision"])
+    assert again.status_code == 200, again.text
+    # ... and the pre-mutation item revision is stale.
+    assert_stale(_update_load(env, {"Customer": "Other"}, item_rev=held_item, load_rev=held_load))
+
+
+@requires_db
+def test_ordinary_update_returns_both_advanced_revisions(env):
+    with env["engine"].begin() as conn:
+        conn.execute(text("update loads set customer = null where id = :i"), {"i": LOAD})
+    held_item, held_load = item_revision(env), version(env)
+    response = _update_load(env, {"Customer": "Filled"}, item_rev=held_item, load_rev=held_load)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["updated_fields"]
+    assert body["load_row_revision"] == version(env) and int(body["load_row_revision"]) > int(held_load)
+    assert body["work_item_row_revision"] == item_revision(env)
+    stale_load = _update_load(env, {"Customer": "Filled"}, item_rev=body["work_item_row_revision"], load_rev=held_load)
+    assert_stale(stale_load)
+    assert stale_load.json()["error"]["details"]["record"] == "load"
+    retry = _update_load(env, {"Customer": "Filled"}, item_rev=body["work_item_row_revision"],
+                         load_rev=body["load_row_revision"])
+    assert retry.status_code == 200, retry.text
+
+
+@requires_db
+def test_link_and_close_return_the_revisions_they_left(env):
+    held_item, held_load = item_revision(env), version(env)
+    link = env["client"].post(f"/api/v1/work-items/{env['item']}/link-load", headers=env["headers"], json={
+        "load_id": str(LOAD), "expected_row_revision": held_item, "expected_load_row_revision": held_load})
+    assert link.status_code == 200, link.text
+    assert link.json()["work_item_row_revision"] == item_revision(env)
+    assert link.json()["load_row_revision"] == held_load == version(env)
+    close = env["client"].post(f"/api/v1/work-items/{env['item']}/close", headers=env["headers"], json={
+        "reason": "done", "expected_row_revision": link.json()["work_item_row_revision"]})
+    assert close.status_code == 200, close.text
+    assert close.json()["work_item_row_revision"] == item_revision(env)
+    assert close.json()["load_row_revision"] is None

@@ -77,7 +77,7 @@ def test_boundary_round_trip_is_exact_and_canonical():
         text = str(n)
         assert parse_identifier(text) == n
         # Response serialization emits the one canonical spelling.
-        wire = CommandResultOut(ok=True, work_item_id=n).model_dump(mode="json")["work_item_id"]
+        wire = CommandResultOut(ok=True, work_item_id=n, work_item_row_revision=n).model_dump(mode="json")["work_item_id"]
         assert wire == text
         assert parse_identifier(wire) == n
 
@@ -151,7 +151,7 @@ def test_null_stays_null_at_the_boundary():
     from api.schemas.loads import CreateLoadOut, UpdateLoadOut
     from api.schemas.work_items import AttachmentMetaOut
 
-    for model in (CreateLoadOut(ok=False, load_id=None), UpdateLoadOut(ok=False, load_id=None)):
+    for model in (CreateLoadOut(ok=False, load_id=None), UpdateLoadOut(ok=False, load_id=None, work_item_row_revision=1, load_row_revision=1)):
         body = model.model_dump(mode="json")
         assert body["load_id"] is None
         assert '"load_id":null' in model.model_dump_json()
@@ -159,7 +159,7 @@ def test_null_stays_null_at_the_boundary():
     assert meta.model_dump(mode="json")["source_work_item_id"] is None
     rng = random.Random(SEED + 4)
     for n in rng.sample(IDENTIFIERS, 200):  # populated beside null: string, never a number
-        assert UpdateLoadOut(ok=True, load_id=n).model_dump(mode="json")["load_id"] == str(n)
+        assert UpdateLoadOut(ok=True, load_id=n, work_item_row_revision=n, load_row_revision=1).model_dump(mode="json")["load_id"] == str(n)
 
 
 # --- service-layer helpers ------------------------------------------------

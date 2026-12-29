@@ -29,6 +29,9 @@ class UpdateLoadResult:
     updated_fields: list[str] = field(default_factory=list)
     skipped_fields: list[str] = field(default_factory=list)
     reason: str = ""
+    # LC-01B.2-R2-CLOSURE, R2-P2-03: revisions as this update left them.
+    work_item_row_revision: int | None = None
+    load_row_revision: int | None = None
 
 
 @dataclass(frozen=True)

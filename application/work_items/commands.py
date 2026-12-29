@@ -25,6 +25,16 @@ class CommandResult:
     ok: bool
     work_item_id: int
     detail: str = ""
+    # LC-01B.2-R2-CLOSURE, R2-P2-03: the revisions the command's transaction
+    # left, read under its locks, so a client re-pins to the outcome instead
+    # of waiting for a refetch to show a "different" revision.
+    work_item_row_revision: int | None = None
+    load_row_revision: int | None = None
+
+
+def _revision(conn, table: str, record_id: int) -> int:
+    assert table in ("order_intake", "loads")
+    return conn.execute(text(f"select row_revision from {table} where id = :id"), {"id": int(record_id)}).scalar_one()
 
 
 def _require_work_item(conn, work_item_id: int, *, lock: bool = False) -> dict:
@@ -90,8 +100,9 @@ def close_work_item(
             actor=actor.actor,
             metadata={"review_status": "Closed"},
         )
+        item_revision = _revision(conn, "order_intake", work_item_id)
 
-    return CommandResult(ok=True, work_item_id=int(work_item_id), detail="Closed")
+    return CommandResult(ok=True, work_item_id=int(work_item_id), detail="Closed", work_item_row_revision=item_revision)
 
 
 def link_work_item_to_load(
@@ -145,5 +156,10 @@ def link_work_item_to_load(
                 actor=actor.actor,
                 conn=conn,
             )
+        item_revision = _revision(conn, "order_intake", work_item_id)
+        load_revision = _revision(conn, "loads", load_id)  # share-locked: unchanged by the link
 
-    return CommandResult(ok=True, work_item_id=int(work_item_id), detail=f"Linked to load {load_id}")
+    return CommandResult(
+        ok=True, work_item_id=int(work_item_id), detail=f"Linked to load {load_id}",
+        work_item_row_revision=item_revision, load_row_revision=load_revision,
+    )

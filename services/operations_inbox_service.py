@@ -1954,6 +1954,19 @@ def update_load_from_inbox_item(
                 "conversation_key": conversation_key,
             },
         )
+        # LC-01B.2-R2-CLOSURE, R2-P2-03: the revisions this transaction
+        # leaves, read while it still holds both row locks - authoritative
+        # for the caller whether or not any load field was written (an
+        # all-fields-skipped update advances the work item, not the load).
+        revisions = conn.execute(
+            text(
+                "select (select row_revision from order_intake where id = :intake_id) as work_item_row_revision,"
+                " (select row_revision from loads where id = :load_id) as load_row_revision"
+            ),
+            {"intake_id": int(work_item_id), "load_id": resolved_load_id},
+        ).mappings().one()
+        update_result["work_item_row_revision"] = revisions["work_item_row_revision"]
+        update_result["load_row_revision"] = revisions["load_row_revision"]
 
     resolved_case_id = int_or_none(case_id)
     if resolved_case_id is not None:

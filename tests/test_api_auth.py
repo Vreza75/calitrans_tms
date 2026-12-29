@@ -124,7 +124,7 @@ def test_dispatcher_role_can_perform_permitted_mutation(configured_client: TestC
 
     def _fake_close(work_item_id, *, actor, reason, expected_row_revision):
         captured_actor["actor"] = actor.actor
-        return CommandResult(ok=True, work_item_id=work_item_id, detail="Closed")
+        return CommandResult(ok=True, work_item_id=work_item_id, detail="Closed", work_item_row_revision=8)
 
     monkeypatch.setattr(router_module.work_item_commands, "close_work_item", _fake_close)
 
@@ -240,7 +240,7 @@ def test_dispatcher_role_can_update_load(configured_client: TestClient, monkeypa
         router_module,
         "update_load_from_work_item",
         lambda work_item_id, load_id, approved_fields, *, actor, expected_row_revision, expected_load_row_revision, fill_blank_only=True: UpdateLoadResult(
-            ok=True, load_id=load_id, updated_fields=["Customer"], skipped_fields=[]
+            ok=True, load_id=load_id, updated_fields=["Customer"], skipped_fields=[], work_item_row_revision=8, load_row_revision=5
         ),
     )
 
@@ -261,7 +261,7 @@ def test_dispatcher_role_can_link_load(configured_client: TestClient, monkeypatc
     monkeypatch.setattr(
         router_module.work_item_commands,
         "link_work_item_to_load",
-        lambda work_item_id, load_id, actor, expected_row_revision, expected_load_row_revision: CommandResult(ok=True, work_item_id=work_item_id, detail="Linked"),
+        lambda work_item_id, load_id, actor, expected_row_revision, expected_load_row_revision: CommandResult(ok=True, work_item_id=work_item_id, detail="Linked", work_item_row_revision=8, load_row_revision=5),
     )
 
     r = configured_client.post(

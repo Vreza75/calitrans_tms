@@ -277,6 +277,8 @@ def update_load_from_work_item(
         load_id=result.get("load_id"),
         updated_fields=list(result.get("updated_fields") or []),
         skipped_fields=list(result.get("skipped_fields") or []),
+        work_item_row_revision=result.get("work_item_row_revision"),
+        load_row_revision=result.get("load_row_revision"),
     )
 
 

@@ -85,15 +85,22 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
       }
     };
   }
-  // After the operator's own successful write, adopt the refreshed revision
-  // of each record that write changed (the server bumps it), so their next
-  // action is not refused as stale. Link writes the work item and only
-  // share-locks the load; update-load writes both; close writes the item.
-  function onDone(...rebase: Array<() => void>) {
+  // After the operator's own successful write, pin the revisions the server
+  // returned for it - the authoritative outcome, read under the write's
+  // locks - so the next action is neither refused nor left waiting for a
+  // refetch to show a "different" revision (R2-P2-03: an update that skips
+  // every field advances the work item but not the load). Conflict recovery
+  // (onStale) still waits for the refresh. A response without a revision
+  // (never from this API) falls back to waiting for the refreshed record -
+  // never to the cached, pre-write one.
+  type Outcome = { work_item_row_revision?: string | null; load_row_revision?: string | null };
+  function onDone(adopt: (result: Outcome) => void) {
     return {
-      onSuccess: () => {
+      onSuccess: (result: Outcome) => {
         notice.clear();
-        rebase.forEach((adopt) => adopt());
+        if (result?.work_item_row_revision) openedItem.repin({ version: result.work_item_row_revision });
+        else openedItem.rebaseAfterRefresh();
+        adopt(result ?? {});
       },
     };
   }
@@ -267,7 +274,11 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
                       expected_load_row_revision: updateTargetVersion.version,
                     },
                     {
-                      ...onDone(openedItem.rebaseAfterRefresh, updateTargetVersion.rebaseAfterRefresh),
+                      ...onDone((result) =>
+                        result.load_row_revision
+                          ? updateTargetVersion.repinTo(updateTarget, result.load_row_revision)
+                          : updateTargetVersion.rebaseAfterRefresh(),
+                      ),
                       onError: onStale(updateTargetVersion.rebaseAfterRefresh),
                     },
                   )
@@ -302,7 +313,10 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
                       expected_row_revision: itemRevision,
                       expected_load_row_revision: linkTargetVersion.version,
                     },
-                    { ...onDone(openedItem.rebaseAfterRefresh), onError: onStale(linkTargetVersion.rebaseAfterRefresh) },
+                    {
+                      ...onDone((result) => linkTargetVersion.repinTo(linkTarget, result.load_row_revision)),
+                      onError: onStale(linkTargetVersion.rebaseAfterRefresh),
+                    },
                   )
                 }
               >
@@ -320,7 +334,7 @@ export function WorkItemDetail({ workItemId }: { workItemId: EntityId }) {
                 itemRevision !== null &&
                 closeItem.mutate(
                   { reason: "", expected_row_revision: itemRevision },
-                  { ...onDone(openedItem.rebaseAfterRefresh), onError: onStale(openedItem.rebaseAfterRefresh) },
+                  { ...onDone(() => undefined), onError: onStale(openedItem.rebaseAfterRefresh) },
                 )
               }
             >

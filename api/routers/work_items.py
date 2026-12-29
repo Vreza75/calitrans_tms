@@ -189,6 +189,8 @@ def update_load(
         load_id=result.load_id,
         updated_fields=result.updated_fields,
         skipped_fields=result.skipped_fields,
+        work_item_row_revision=result.work_item_row_revision,
+        load_row_revision=result.load_row_revision,
     )
 
 

@@ -861,6 +861,14 @@ export interface components {
              * @default
              */
             detail: string;
+            /**
+             * Work Item Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            work_item_row_revision: string;
+            /** Load Row Revision */
+            load_row_revision?: string | null;
         };
         /** CommunicationSummaryOut */
         CommunicationSummaryOut: {
@@ -1714,6 +1722,18 @@ export interface components {
              * @default []
              */
             skipped_fields: string[];
+            /**
+             * Work Item Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            work_item_row_revision: string;
+            /**
+             * Load Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            load_row_revision: string;
         };
         /** UpdateOrderDraftIn */
         UpdateOrderDraftIn: {

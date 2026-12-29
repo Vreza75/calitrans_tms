@@ -16,6 +16,7 @@ import {
   setConflictNotice,
 } from "@/lib/state/conflictNotices";
 import { useOpenedSnapshot } from "@/lib/state/useOpenedVersion";
+import { usePinnedLoadVersion } from "@/lib/state/usePinnedLoadVersion";
 
 const getMock = vi.fn();
 const postMock = vi.fn();
@@ -197,5 +198,41 @@ describe("TransitionMenu", () => {
       expected_status: "Dispatched",
       expected_row_revision: V1,
     });
+  });
+});
+
+// LC-01B.2-R2-CLOSURE, R2-P2-03: after the operator's own successful write
+// the pin follows the revision the server returned for that load - also
+// when it did not change (an update that skipped every field).
+describe("usePinnedLoadVersion", () => {
+  function wrapper({ children }: { children: React.ReactNode }) {
+    return withClient(<>{children}</>);
+  }
+  const NEIGHBOUR = "9007199254740994";
+
+  it("waiting for a refresh never returns when the load revision did not change; repinTo does", async () => {
+    getMock.mockResolvedValue({ id: BIG, row_revision: V1 });
+    const { result } = renderHook(() => usePinnedLoadVersion(BIG), { wrapper });
+    await waitFor(() => expect(result.current.version).toBe(V1));
+
+    act(() => result.current.rebaseAfterRefresh()); // the pre-R2 success path
+    expect(result.current.version).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(result.current.version).toBeNull(); // the same V1 is not "different": stuck
+
+    act(() => result.current.repinTo(BIG, V1)); // the returned, unchanged revision
+    expect(result.current.version).toBe(V1);
+    act(() => result.current.repinTo(BIG, V2)); // an ordinary update's new revision
+    expect(result.current.version).toBe(V2);
+  });
+
+  it("ignores a returned revision for another load or a missing one", async () => {
+    getMock.mockResolvedValue({ id: BIG, row_revision: V1 });
+    const { result } = renderHook(() => usePinnedLoadVersion(BIG), { wrapper });
+    await waitFor(() => expect(result.current.version).toBe(V1));
+    act(() => result.current.repinTo(NEIGHBOUR, V2));
+    expect(result.current.version).toBe(V1);
+    act(() => result.current.repinTo(BIG, null));
+    expect(result.current.version).toBe(V1);
   });
 });
