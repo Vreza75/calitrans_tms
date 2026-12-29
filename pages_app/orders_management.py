@@ -520,7 +520,7 @@ def _render_order_detail_editor(
     opened = opened_snapshot(snapshot_scope, selected_row_id, {"row_revision": selected_load.get("row_revision")})
     opened_revision = opened["row_revision"]
     form_key = f"order_detail_editor_{safe_context}_{selected_row_id}_r{opened_revision}"
-    render_stale_notice(snapshot_scope, refresh=refresh_data, key=f"{form_key}_reload")
+    render_stale_notice(snapshot_scope, selected_row_id, refresh=refresh_data, key=f"{form_key}_reload")
 
     header_cols = st.columns([4, 1])
     with header_cols[0]:
@@ -616,12 +616,12 @@ def _render_order_detail_editor(
                 expected_row_revision=opened_revision,
             )
         except ConflictError as exc:
-            mark_stale(snapshot_scope, str(exc))
+            mark_stale(snapshot_scope, selected_row_id, str(exc))
             st.rerun()
         except (AuthorizationError, NotFoundError, ValidationError) as exc:
             st.error(str(exc))
         else:
-            release_snapshot(snapshot_scope)
+            release_snapshot(snapshot_scope, selected_row_id)
             st.session_state.pop("orders_management_selected_row_id", None)
             st.session_state.pop("orders_management_selected_context", None)
             refresh_data()
@@ -646,12 +646,12 @@ def _render_order_detail_editor(
                     expected_row_revision=opened_revision,
                 )
             except ConflictError as exc:
-                mark_stale(snapshot_scope, str(exc))
+                mark_stale(snapshot_scope, selected_row_id, str(exc))
                 st.rerun()
             except (AuthorizationError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
             else:
-                release_snapshot(snapshot_scope)
+                release_snapshot(snapshot_scope, selected_row_id)
                 st.session_state.pop("orders_management_selected_row_id", None)
                 st.session_state.pop("orders_management_selected_context", None)
                 refresh_data()
@@ -674,12 +674,12 @@ def _render_order_detail_editor(
                     expected_row_revision=opened_revision,
                 )
             except ConflictError as exc:
-                mark_stale(snapshot_scope, str(exc))
+                mark_stale(snapshot_scope, selected_row_id, str(exc))
                 st.rerun()
             except (AuthorizationError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
             else:
-                release_snapshot(snapshot_scope)
+                release_snapshot(snapshot_scope, selected_row_id)
                 st.session_state.pop("orders_management_selected_row_id", None)
                 st.session_state.pop("orders_management_selected_context", None)
                 refresh_data()
@@ -698,12 +698,12 @@ def _render_order_detail_editor(
                     actor=principal, load_id=selected_row_id, expected_row_revision=opened_revision
                 )
             except ConflictError as exc:
-                mark_stale(snapshot_scope, str(exc))
+                mark_stale(snapshot_scope, selected_row_id, str(exc))
                 st.rerun()
             except (AuthorizationError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
             else:
-                release_snapshot(snapshot_scope)
+                release_snapshot(snapshot_scope, selected_row_id)
                 st.session_state.pop("orders_management_selected_row_id", None)
                 st.session_state.pop("orders_management_selected_context", None)
                 refresh_data()
@@ -730,7 +730,7 @@ def _render_ready_to_dispatch_panel(
     opened = opened_snapshot(snapshot_scope, selected_row_id, {"row_revision": selected_load.get("row_revision")})
     opened_revision = opened["row_revision"]
     panel_key = f"ready_to_dispatch_{safe_context}_{selected_row_id}_r{opened_revision}"
-    render_stale_notice(snapshot_scope, refresh=refresh_data, key=f"{panel_key}_reload")
+    render_stale_notice(snapshot_scope, selected_row_id, refresh=refresh_data, key=f"{panel_key}_reload")
 
     st.markdown("### Ready to Dispatch")
     st.caption(
@@ -857,13 +857,13 @@ def _render_ready_to_dispatch_panel(
         except AuthorizationError as exc:
             st.error(str(exc))
         except ConflictError as exc:
-            mark_stale(snapshot_scope, str(exc))
+            mark_stale(snapshot_scope, selected_row_id, str(exc))
             st.rerun()
         except (NotFoundError, ValidationError) as exc:
             st.error(str(exc))
         else:
             if result.ok:
-                release_snapshot(snapshot_scope)
+                release_snapshot(snapshot_scope, selected_row_id)
                 st.session_state.pop("orders_management_selected_row_id", None)
                 st.session_state.pop("orders_management_selected_context", None)
                 refresh_data()
