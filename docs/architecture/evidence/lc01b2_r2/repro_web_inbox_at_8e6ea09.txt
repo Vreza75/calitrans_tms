@@ -1,0 +1,26 @@
+# R2-P2-03 and R2-P3-01 reproduction
+# Component and hooks: web/components/inbox/WorkItemDetail.tsx, web/lib/state/* as committed at
+# 8e6ea09bf2b8b4676f797f1c31d8be4b36e7e69c (unchanged); spec: web/e2e/lc01b2-version-isolation.spec.ts as
+# updated in this closure (mock enforces both revision contracts, supports update-load, returns revisions).
+# command: cd web && npx playwright test --config playwright.local.config.ts --reporter=list e2e/lc01b2-version-isolation.spec.ts
+
+R2-P2-03 - Update Load disabled after an all-fields-skipped success (desktop and phone):
+  ✘  5 desktop › Inbox: Update Load stays usable after an all-fields-skipped update and after an ordinary update
+  ✘ 10 phone   › Inbox: Update Load stays usable after an all-fields-skipped update and after an ordinary update
+    Error: expect(locator).toBeEnabled() failed
+    Expected: enabled
+    Received: disabled
+    > 348 |     await expect(updateButton).toBeEnabled();     (step 1: after the skipped-fields success)
+  Cause: the success handler waited for the target load's refetch to show a *different* revision
+  (rebaseAfterRefresh); an all-fields-skipped update leaves the load revision unchanged, so the pin
+  never returned and the button stayed disabled.
+
+  Other scenarios at that head: 8 passed (stale target + informed retry, stale item + informed retry,
+  dispatch, load workspace) - conflict recovery was already correct.
+
+R2-P3-01 - the mock accepted a stale target: at 8e6ea09 the inbox scenario set the target load to V2
+after selection and asserted that the link sent with V1 *succeeded* (spec lines 257-266 at that head:
+"loads.versions.set(LOAD, V2); // changed after selection, before Link" followed by a successful link
+and an own-write re-pin). The mock's link/close handler compared only expected_row_revision (the work
+item); expected_load_row_revision was never checked, so the browser suite could not detect a client that
+sent a stale target. The updated mock refuses it (409, details.record = "load").

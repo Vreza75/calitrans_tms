@@ -140,11 +140,25 @@ function itemDetail(id: string, reviewStatus: string, revision: string) {
     matched_load_id: null, conversation_key: `conv-${id}`, review_status: reviewStatus, row_revision: revision,
     confidence_score: 80,
     attachments: { current: [], prior: [] }, communication_summary: { message_count: 1, last_message_at: null },
-    order_draft: { exists: false }, allowed_actions: ["close_work_item", "link_to_load"],
+    order_draft: { exists: false }, allowed_actions: ["close_work_item", "link_to_load", "update_existing_load"],
   };
 }
 
-async function mockInbox(page: Page) {
+const nextRevision = (v: string) => String(BigInt(v) + BigInt(1)); // exact: never through Number
+
+const staleItem = () => ({ status: 409, json: { error: { code: "CONFLICT",
+  message: "This work item changed since it was opened.", details: { reason: "stale_version", record: "work_item" } } } });
+const staleLoad = () => ({ status: 409, json: { error: { code: "CONFLICT",
+  message: "This load changed since it was selected.", details: { reason: "stale_version", record: "load" } } } });
+
+// Behaves like the server (LC-01B.2-R2-CLOSURE, R2-P3-01): link and
+// update-load check the work item's revision first, then the target load's
+// against `loadVersions` (EI-1A order); close checks the work item. Every
+// accepted write bumps the work item; update-load bumps the load only when
+// it writes a field (`update.skipAll` models fill-blank-only skipping every
+// field). Responses carry the revisions the write left, like the API.
+async function mockInbox(page: Page, loadVersions: Map<string, string>) {
+  const update = { skipAll: false };
   const reviewStatus = new Map([[ITEM, "Open"], [OTHER_ITEM, "Open"]]);
   const itemRevision = new Map([[ITEM, "7"], [OTHER_ITEM, "3"]]);
   const bump = (id: string) => itemRevision.set(id, String(Number(itemRevision.get(id)) + 1));
@@ -158,26 +172,34 @@ async function mockInbox(page: Page) {
   await page.route(/\/api\/v1\/work-items\/\d+\/attachments$/, (route) => route.fulfill({ json: { current: [], prior: [] } }));
   await page.route(/\/api\/v1\/work-items\/\d+\/customer-confirmation/, (route) =>
     route.fulfill({ json: { work_item_id: "0", applicable: false, state: "not_applicable", candidates: [] } }));
-  await page.route(/\/api\/v1\/work-items\/\d+\/(link-load|close)$/, (route) => {
-    const [, id, action] = /work-items\/(\d+)\/(link-load|close)$/.exec(new URL(route.request().url()).pathname)!;
+  await page.route(/\/api\/v1\/work-items\/\d+\/(link-load|update-load|close)$/, (route) => {
+    const [, id, action] = /work-items\/(\d+)\/(link-load|update-load|close)$/.exec(new URL(route.request().url()).pathname)!;
     const body = route.request().postDataJSON() as Record<string, unknown>;
     sent.push({ path: new URL(route.request().url()).pathname, body });
-    // Behaves like the server: the work item's revision must match, and
-    // every write bumps it.
-    if (body.expected_row_revision !== itemRevision.get(id)) {
-      return route.fulfill({ status: 409, json: { error: { code: "CONFLICT",
-        message: "This work item changed since it was opened.",
-        details: { reason: "stale_version", record: "work_item" } } } });
+    if (body.expected_row_revision !== itemRevision.get(id)) return route.fulfill(staleItem());
+    if (action === "close") {
+      reviewStatus.set(id, "Closed");
+      bump(id);
+      return route.fulfill({ json: { ok: true, work_item_id: id, detail: "Closed",
+        work_item_row_revision: itemRevision.get(id), load_row_revision: null } });
     }
-    if (action === "close") reviewStatus.set(id, "Closed");
+    const loadId = String(body.load_id);
+    if (body.expected_load_row_revision !== loadVersions.get(loadId)) return route.fulfill(staleLoad());
     bump(id);
-    return route.fulfill({ json: { ok: true, work_item_id: id, detail: "" } });
+    if (action === "link-load") {
+      return route.fulfill({ json: { ok: true, work_item_id: id, detail: `Linked to load ${loadId}`,
+        work_item_row_revision: itemRevision.get(id), load_row_revision: loadVersions.get(loadId) } });
+    }
+    if (!update.skipAll) loadVersions.set(loadId, nextRevision(loadVersions.get(loadId)!));
+    return route.fulfill({ json: { ok: true, load_id: loadId,
+      updated_fields: update.skipAll ? [] : ["Booking Number"], skipped_fields: update.skipAll ? ["Booking Number"] : [],
+      work_item_row_revision: itemRevision.get(id), load_row_revision: loadVersions.get(loadId) } });
   });
   await page.route(/\/api\/v1\/work-items\/\d+$/, (route) => {
     const id = /work-items\/(\d+)$/.exec(new URL(route.request().url()).pathname)![1];
     return route.fulfill({ json: itemDetail(id, reviewStatus.get(id) ?? "Open", itemRevision.get(id) ?? "1") });
   });
-  return { reviewStatus, itemRevision, bump, sent };
+  return { reviewStatus, itemRevision, bump, sent, update };
 }
 
 // --- The scenarios, on desktop and phone ------------------------------------
@@ -246,33 +268,38 @@ function scenarios() {
     await expect(page.getByTestId("conflict-notice")).toHaveCount(0);
   });
 
-  test("Inbox: link sends the work item's revision and the exact target's at selection; own writes re-pin; close is checked; nothing carries to another item", async ({ page }) => {
+  test("Inbox: link sends the work item's revision and the exact target's at selection; a stale target is refused and the informed retry succeeds; own writes re-pin; close is checked; nothing carries to another item", async ({ page }) => {
     const loads = await mockLoads(page);
-    const inbox = await mockInbox(page);
+    const inbox = await mockInbox(page, loads.versions);
     await login(page);
     await page.goto(`/app/inbox?id=${ITEM}`);
 
     await page.getByLabel("Load ID to link").fill(LOAD);
     await expect(page.getByTestId("link-target")).toContainText(`Load #${LOAD}`);
     loads.versions.set(LOAD, V2); // changed after selection, before Link
-    const refetched = page.waitForResponse(
-      (r) => r.request().method() === "GET" && new URL(r.url()).pathname === `/api/v1/work-items/${ITEM}`,
-    );
     await page.getByRole("button", { name: "Link" }).click();
     await expect.poll(() => inbox.sent.length).toBe(1);
     expect(inbox.sent[0]).toEqual({
       path: `/api/v1/work-items/${ITEM}/link-load`,
       body: { load_id: LOAD, expected_row_revision: "7", expected_load_row_revision: V1 },
     });
+    // Stale target: refused, explained; the target re-pins to the refreshed
+    // load and the work item keeps the revision the operator opened.
+    await expect(page.getByTestId("conflict-notice")).toContainText("changed since it was selected");
+    await expect(page.getByRole("button", { name: "Link" })).toBeEnabled();
+    await page.getByRole("button", { name: "Link" }).click();
+    await expect.poll(() => inbox.sent.length).toBe(2);
+    expect(inbox.sent[1].body).toEqual({ load_id: LOAD, expected_row_revision: "7", expected_load_row_revision: V2 });
+    await expect(page.getByTestId("conflict-notice")).toHaveCount(0);
 
-    // The operator's own link bumped the item to "8"; the panel adopts that
-    // (no conflict). Then someone else changes the item ("9") before Close.
-    await refetched;
+    // The operator's own link bumped the item to "8"; the panel adopts the
+    // returned revision (no conflict). Then someone else changes the item
+    // ("9") before Close.
     await expect(page.getByRole("button", { name: "Close", exact: true })).toBeEnabled();
     inbox.bump(ITEM);
     await page.getByRole("button", { name: "Close", exact: true }).click();
     await expect(page.getByTestId("conflict-notice")).toContainText("changed since it was opened");
-    expect(inbox.sent[1]).toEqual({ path: `/api/v1/work-items/${ITEM}/close`, body: { reason: "", expected_row_revision: "8" } });
+    expect(inbox.sent[2]).toEqual({ path: `/api/v1/work-items/${ITEM}/close`, body: { reason: "", expected_row_revision: "8" } });
 
     // Selecting another item starts clean: no typed target, no notice.
     await page.getByRole("button", { name: new RegExp(`Booking update ${OTHER_ITEM}`) }).click();
@@ -284,6 +311,55 @@ function scenarios() {
     // Returning to the first item still explains its refused close.
     await page.goto(`/app/inbox?id=${ITEM}`);
     await expect(page.getByTestId("conflict-notice")).toContainText("changed since it was opened");
+  });
+
+  test("Inbox: a stale work item is refused on link and the informed retry succeeds with the refreshed item and the same target", async ({ page }) => {
+    const loads = await mockLoads(page);
+    const inbox = await mockInbox(page, loads.versions);
+    await login(page);
+    await page.goto(`/app/inbox?id=${ITEM}`);
+    await page.getByLabel("Load ID to link").fill(LOAD);
+    await expect(page.getByTestId("link-target")).toContainText(`Load #${LOAD}`);
+    inbox.bump(ITEM); // someone else changed the work item ("8")
+    await page.getByRole("button", { name: "Link" }).click();
+    await expect(page.getByTestId("conflict-notice")).toContainText("changed since it was opened");
+    expect(inbox.sent[0].body).toEqual({ load_id: LOAD, expected_row_revision: "7", expected_load_row_revision: V1 });
+    await expect(page.getByRole("button", { name: "Link" })).toBeEnabled();
+    await page.getByRole("button", { name: "Link" }).click();
+    await expect.poll(() => inbox.sent.length).toBe(2);
+    expect(inbox.sent[1].body).toEqual({ load_id: LOAD, expected_row_revision: "8", expected_load_row_revision: V1 });
+    await expect(page.getByTestId("conflict-notice")).toHaveCount(0);
+  });
+
+  test("Inbox: Update Load stays usable after an all-fields-skipped update and after an ordinary update", async ({ page }) => {
+    const loads = await mockLoads(page);
+    const inbox = await mockInbox(page, loads.versions);
+    await login(page);
+    await page.goto(`/app/inbox?id=${ITEM}`);
+    await page.getByLabel("Load ID to update").fill(LOAD);
+    await expect(page.getByTestId("update-target")).toContainText(`Load #${LOAD}`);
+    const updateButton = page.getByRole("button", { name: "Update Load" });
+
+    // 1. Every field skipped: the item advances ("8"), the load does not (V1).
+    inbox.update.skipAll = true;
+    await updateButton.click();
+    await expect.poll(() => inbox.sent.length).toBe(1);
+    expect(inbox.sent[0].body).toMatchObject({ load_id: LOAD, expected_row_revision: "7", expected_load_row_revision: V1 });
+    await expect(updateButton).toBeEnabled();
+
+    // 2. An ordinary update from there: both advance (item "9", load V2).
+    inbox.update.skipAll = false;
+    await updateButton.click();
+    await expect.poll(() => inbox.sent.length).toBe(2);
+    expect(inbox.sent[1].body).toMatchObject({ expected_row_revision: "8", expected_load_row_revision: V1 });
+    await expect(updateButton).toBeEnabled();
+
+    // 3. And again, with what that update returned.
+    await updateButton.click();
+    await expect.poll(() => inbox.sent.length).toBe(3);
+    expect(inbox.sent[2].body).toMatchObject({ expected_row_revision: "9", expected_load_row_revision: V2 });
+    await expect(page.getByTestId("conflict-notice")).toHaveCount(0);
+    await expect(updateButton).toBeEnabled();
   });
 }
 
