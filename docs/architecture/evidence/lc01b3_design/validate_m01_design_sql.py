@@ -173,8 +173,8 @@ check("L1 claim and outcome commit together; BIGINT exact", agg == BIG and res["
 # L2 a claim without an outcome cannot commit
 try:
     with engine.begin() as c:
-        c.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
-                       " values (:a, :r, 'dispatch.log_communication', 1, :h)"), {"a": acct, "r": uuid7(), "h": h})
+        c.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash)"
+                       " values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h)"), {"a": acct, "r": uuid7(), "h": h})
     code = None
 except Exception as exc:  # noqa: BLE001
     code = sqlstate(exc)
@@ -194,8 +194,8 @@ for name, sql in (("account", "update command_requests set account_id = :o where
 
 # L4 same request id, other account: a different request (per-account scope)
 with engine.begin() as c:
-    x = c.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash, result, completed_at)"
-                       " values (:o, :r, 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"
+    x = c.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash, result, completed_at)"
+                       " values ('load', 1, :o, :r, 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"
                        " on conflict (account_id, request_id) do nothing returning id"), {"o": other, "r": rid, "h": h}).scalar()
 check("L4 a request id is scoped to its account", x is not None)
 
@@ -207,16 +207,16 @@ def second():
         c.execute(text("set application_name = 'm01_second'")); c.commit()
         with c.begin():
             won = c.execute(text(
-                "insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
-                " values (:a, :r, 'dispatch.log_communication', 1, :h)"
+                "insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash)"
+                " values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h)"
                 " on conflict (account_id, request_id) do nothing returning id"), {"a": acct, "r": rid2, "h": h}).scalar()
             outcome["won"] = won
             outcome["seen"] = c.execute(text("select result from command_requests where account_id = :a and request_id = :r"),
                                         {"a": acct, "r": rid2}).scalar()
         c.execute(text("reset all")); c.commit()
 first = engine.connect(); ftx = first.begin()
-fid = first.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
-                         " values (:a, :r, 'dispatch.log_communication', 1, :h) returning id"), {"a": acct, "r": rid2, "h": h}).scalar_one()
+fid = first.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash)"
+                         " values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h) returning id"), {"a": acct, "r": rid2, "h": h}).scalar_one()
 t = threading.Thread(target=second); t.start()
 waited = False
 for _ in range(500):
@@ -233,14 +233,14 @@ check("L5 a concurrent duplicate waits, then replays the committed outcome (one 
 # L6 if the first claimant rolls back, the waiting duplicate executes instead
 rid3 = uuid7(); outcome.clear()
 first = engine.connect(); ftx = first.begin()
-first.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
-                   " values (:a, :r, 'dispatch.log_communication', 1, :h)"), {"a": acct, "r": rid3, "h": h})
+first.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash)"
+                   " values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h)"), {"a": acct, "r": rid3, "h": h})
 def second_completes():
     with engine.connect() as c:
         with c.begin():
             won = c.execute(text(
-                "insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
-                " values (:a, :r, 'dispatch.log_communication', 1, :h)"
+                "insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash)"
+                " values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h)"
                 " on conflict (account_id, request_id) do nothing returning id"), {"a": acct, "r": rid3, "h": h}).scalar()
             if won:
                 c.execute(text("update command_requests set result = '{}'::jsonb, completed_at = now() where id = :i"), {"i": won})
@@ -262,8 +262,8 @@ check("L7 deleting an account with ledger rows is refused (23503)", code == "235
 def claim_error(request_id, *, created_at=None):
     try:
         with engine.begin() as c:
-            c.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash,"
-                           " result, completed_at, created_at) values (:a, :r, 'dispatch.log_communication', 1, :h,"
+            c.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash,"
+                           " result, completed_at, created_at) values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h,"
                            " '{}'::jsonb, now(), coalesce(cast(:t as timestamptz), now()))"),
                       {"a": acct, "r": request_id, "h": h, "t": created_at})
         return None
@@ -294,8 +294,8 @@ with engine.connect() as c:
     assert authorized == acct
     time.sleep(0.35)
     try:
-        c.execute(text("insert into command_requests(account_id, request_id, command, hash_version, request_hash,"
-                       " result, completed_at) values (:a, :r, 'dispatch.log_communication', 1, :h, '{}'::jsonb,"
+        c.execute(text("insert into command_requests(aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash,"
+                       " result, completed_at) values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h, '{}'::jsonb,"
                        " clock_timestamp())"), {"a": acct, "r": late_id, "h": h})
         late_code = None
     except Exception as exc:  # noqa: BLE001
@@ -306,8 +306,8 @@ check("E6 account authorized before expiry but claim afterward is refused", late
 with engine.begin() as c:
     opened = c.execute(text("select clock_timestamp() ")).scalar_one()
     admitted_id = uuid7(int((opened.timestamp() - 24 * 3600 + 0.5) * 1000))
-    claim = c.execute(text("insert into command_requests(account_id, request_id, command, hash_version, request_hash)"
-                           " values (:a, :r, 'dispatch.log_communication', 1, :h) returning id, created_at, issued_at"),
+    claim = c.execute(text("insert into command_requests(aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash)"
+                           " values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h) returning id, created_at, issued_at"),
                       {"a": acct, "r": admitted_id, "h": h}).one()
     time.sleep(0.65)
     c.execute(text("update command_requests set result = '{}'::jsonb, completed_at = clock_timestamp() where id = :id"),
@@ -320,8 +320,8 @@ check("E7 admitted before expiry may complete afterward",
 
 try:
     with engine.begin() as c:
-        c.execute(text("insert into command_requests(account_id, request_id, command, hash_version, request_hash)"
-                       " values (:a, :r, 'dispatch.log_communication', 1, :h)"
+        c.execute(text("insert into command_requests(aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash)"
+                       " values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h)"
                        " on conflict (account_id, request_id) do nothing returning id"),
                   {"a": acct, "r": admitted_id, "h": h})
     replay_code = None
@@ -339,51 +339,36 @@ with engine.connect() as c:
 check("E9 inclusive window boundaries and adjacent milliseconds are exact",
       tuple(states) == ("valid", "request_clock_skew", "valid", "request_expired"), str(tuple(states)))
 
-# P1-P3 the retention guard: no row is purged while its id could still be accepted
-try:
-    with engine.begin() as c:
-        c.execute(text("delete from command_requests where account_id = :a"), {"a": acct})
-    code = None
-except Exception as exc:  # noqa: BLE001
-    code = sqlstate(exc)
-check("P1 rows whose ids were issued under 25 h ago cannot be deleted", code == "23000", str(code))
-# Backdate two rows for the purge checks: the stamp trigger and (revision 4) the
-# commit-deadline check are bypassed for this setup only, each change in its own
-# transaction (ALTER cannot run with pending deferred events). A row created days
-# ago would otherwise - correctly - fail the one-hour commit deadline.
-with engine.begin() as c:
+# K1-K2 revision 5: the ledger is retained - no row is deleted at any age, no TRUNCATE
+with engine.begin() as c:  # an 8-day-old row (stamp bypassed for this setup only, own transactions)
     c.execute(text("alter table command_requests disable trigger trg_command_requests_stamp"))
 with engine.begin() as c:
-    c.execute(text("alter table command_requests disable trigger trg_command_requests_completed"))
-with engine.begin() as c:
-    for days in (8, 2):
-        old_ms = ms_ago(days * 86400)
-        c.execute(text("insert into command_requests (account_id, request_id, issued_at, created_at, command,"
-                       " hash_version, request_hash, result, completed_at) values (:a, :r, to_timestamp(:ms / 1000.0),"
-                       " to_timestamp(:ms / 1000.0), 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"),
-                  {"a": acct, "r": uuid7(old_ms), "ms": old_ms, "h": h})
+    old_ms = ms_ago(8 * 86400)
+    c.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, issued_at,"
+                   " created_at, command, hash_version, request_hash, result, completed_at) values ('load', 1, :a, :r,"
+                   " to_timestamp(:ms / 1000.0), to_timestamp(:ms / 1000.0), 'dispatch.log_communication', 1, :h,"
+                   " '{}'::jsonb, now())"), {"a": acct, "r": uuid7(old_ms), "ms": old_ms, "h": h})
 with engine.begin() as c:
     c.execute(text("alter table command_requests enable trigger trg_command_requests_stamp"))
-with engine.begin() as c:
-    c.execute(text("alter table command_requests enable trigger trg_command_requests_completed"))
-with engine.begin() as c:
-    purged = c.execute(text("delete from command_requests where created_at < now() - interval '7 days'")).rowcount
-    kept = c.execute(text("select count(*) from command_requests where created_at < now() - interval '1 day'")).scalar_one()
-check("P2 the 7-day purge removes rows past the horizon and keeps younger ones", purged == 1 and kept == 1,
-      f"purged {purged}, older-than-1-day kept {kept}")
-with engine.begin() as c:
-    two_days = c.execute(text("delete from command_requests where created_at < now() - interval '1 day'")).rowcount
-check("P3 any row past 25 h may be purged (the guard is the floor, not the policy)", two_days == 1)
-
-# L8 retention purge by age is allowed (bounded by the guard above)
-check("L8 retention purge by DELETE is permitted outside the guard window", purged == 1)
+codes = []
+for statement in ("delete from command_requests where account_id = :a",
+                  "delete from command_requests where created_at < now() - interval '7 days'",
+                  "truncate command_requests"):
+    try:
+        with engine.begin() as c:
+            c.execute(text(statement), {"a": acct})
+        codes.append(None)
+    except Exception as exc:  # noqa: BLE001
+        codes.append(sqlstate(exc))
+check("K1 no ledger row can be deleted, young or 8 days old", codes[:2] == ["23000", "23000"], str(codes[:2]))
+check("K2 TRUNCATE is refused", codes[2] == "23000", str(codes[2]))
 
 # RT retaining rollback: deregisters only; the table and its rows stay; re-application is a no-op
 with engine.begin() as c:
     c.execute(text("insert into schema_migrations (filename) values ('command_request_ledger_migration.sql')"
                    " on conflict do nothing"))
-    c.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash, result, completed_at)"
-                   " values (:a, :r, 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"),
+    c.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, hash_version, request_hash, result, completed_at)"
+                   " values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"),
               {"a": acct, "r": uuid7(), "h": h})
     rows_before = c.execute(text("select count(*) from command_requests")).scalar_one()
 with engine.begin() as c:
@@ -396,56 +381,126 @@ with engine.begin() as c:
 check("RT retaining rollback keeps the ledger rows; re-application changes nothing",
       table_exists(engine) and rows_after == rows_before >= 1 and registered == 0, f"{rows_before} -> {rows_after}")
 
-# X1-X8 revision 4: commit deadline and closed claims
+# Y1-Y2 revision 5: nothing depends on transaction lifetime or on when deferred checks run
 with engine.connect() as c:
-    t0 = c.execute(text("select clock_timestamp()")).scalar_one()
-    xb = tuple(c.execute(text(
-        "select command_request_close_window_state(:i, :i + interval '25 hours'),"
-        " command_request_close_window_state(:i, :i + interval '25 hours' + interval '1 millisecond'),"
-        " command_request_close_window_state(:i, :i - interval '5 minutes' - interval '1 millisecond'),"
-        " command_request_commit_state(:i, :i + interval '1 hour'),"
-        " command_request_commit_state(:i, :i + interval '1 hour' + interval '1 millisecond')"), {"i": t0}).one())
-check("X1 close window inclusive to issue + 25 h; commit deadline inclusive to admission + 1 h",
-      xb == ("valid", "request_expired", "request_clock_skew", "valid", "request_commit_deadline"), str(xb))
+    tx = c.begin()
+    try:
+        c.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command,"
+                       " hash_version, request_hash) values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h)"),
+                  {"a": acct, "r": uuid7(), "h": h})
+        c.execute(text("set constraints all immediate"))
+        code = None
+    except Exception as exc:  # noqa: BLE001
+        code = sqlstate(exc)
+    tx.rollback()
+check("Y1 firing the deferred check early on a claim without its outcome fails at once (data check, not time)",
+      code == "23000", str(code))
+with engine.connect() as c:
+    tx = c.begin()
+    c.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command,"
+                   " hash_version, request_hash) values ('load', 1, :a, :r, 'dispatch.log_communication', 1, :h)"),
+              {"a": acct, "r": uuid7(), "h": h})
+    c.execute(text("update command_requests set result = '{}'::jsonb, completed_at = clock_timestamp()"
+                   " where account_id = :a and result is null"), {"a": acct})
+    c.execute(text("set constraints all immediate"))
+    c.execute(text("select pg_sleep(1)"))
+    tx.commit()
+with engine.connect() as c:
+    no_deadline = c.execute(text("select to_regproc('command_request_commit_state') is null")).scalar_one()
+check("Y2 no commit deadline exists to bypass; a completed claim commits whenever its transaction ends", no_deadline)
 
-with engine.begin() as c:
-    c.execute(text("alter table command_requests disable trigger trg_command_requests_stamp"))
-late_admit = time.time() - 7200
-try:
+# I1-I14 revision 5: one command identity on claim/replay, close, repeated close and lookup
+LOAD_ID, OTHER_LOAD = 9007199254740993, 9007199254740995
+
+
+def fn(sql_text, **params):
+    try:
+        with engine.begin() as c:
+            return tuple(c.execute(text(sql_text), params).one()), None
+    except Exception as exc:  # noqa: BLE001
+        return None, sqlstate(exc)
+
+
+def claim_fn(rid, command="dispatch.log_communication", load=LOAD_ID, hsh=h, complete=True):
     with engine.begin() as c:
-        c.execute(text("insert into command_requests (account_id, request_id, issued_at, created_at, command,"
-                       " hash_version, request_hash, result, completed_at) values (:a, :r, to_timestamp(:i),"
-                       " to_timestamp(:c), 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"),
-                  {"a": acct, "r": uuid7(int((late_admit - 3600) * 1000)), "i": late_admit - 3600, "c": late_admit, "h": h})
-    code = None
-except Exception as exc:  # noqa: BLE001
-    code = sqlstate(exc)
-with engine.begin() as c:
-    c.execute(text("alter table command_requests enable trigger trg_command_requests_stamp"))
-check("X2 a claim committing more than 1 h after admission fails at commit (P4E04), leaving no row", code == "P4E04", str(code))
+        row = tuple(c.execute(text("select * from command_request_claim(:a, :r, :cmd, 1::smallint, :h, 'load', :l)"),
+                              {"a": acct, "r": rid, "cmd": command, "h": hsh, "l": load}).one())
+        if row[0] == "claimed" and complete:
+            c.execute(text("update command_requests set result = '{\"n\": 1}'::jsonb, completed_at = clock_timestamp()"
+                           " where id = :i"), {"i": row[1]})
+        return row
 
 
-def close_claim(c, rid):
-    return c.execute(text("insert into command_requests (account_id, request_id, command, kind, result, completed_at)"
-                          " values (:a, :r, 'dispatch.log_communication', 'closed', '{\"closed\": true}'::jsonb,"
-                          " clock_timestamp()) on conflict (account_id, request_id) do nothing returning id"),
-                     {"a": acct, "r": rid}).scalar()
+def claim_err(rid, **kw):
+    try:
+        claim_fn(rid, **kw)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        return sqlstate(exc)
 
 
-for committed in (True, False):
+def close_fn(rid, command="dispatch.log_communication", load=LOAD_ID):
+    return fn("select * from command_request_close(:a, :r, :cmd, 'load', :l)", a=acct, r=rid, cmd=command, l=load)
+
+
+def lookup_fn(rid, command="dispatch.log_communication", load=LOAD_ID):
+    return fn("select * from command_request_lookup(:a, :r, :cmd, 'load', :l)", a=acct, r=rid, cmd=command, l=load)
+
+
+rid_i = uuid7()
+first_claim = claim_fn(rid_i)
+replay = claim_fn(rid_i)
+check("I1 claim, then an exact retry replays the recorded outcome", first_claim[0] == "claimed"
+      and replay[0] == "replay" and replay[2] == {"n": 1}, str(replay))
+check("I2 the same id under another command, another load or another hash is refused (P4E05)",
+      [claim_err(rid_i, command="documents.attach"), claim_err(rid_i, load=OTHER_LOAD), claim_err(rid_i, hsh=bytes(32))]
+      == ["P4E05", "P4E05", "P4E05"])
+check("I3 lookup returns the outcome only for the same identity",
+      lookup_fn(rid_i) == (("committed", {"n": 1}), None)
+      and lookup_fn(rid_i, command="documents.attach")[1] == "P4E05" and lookup_fn(rid_i, load=OTHER_LOAD)[1] == "P4E05")
+check("I4 close returns a committed outcome only for the same identity (command and load)",
+      close_fn(rid_i) == (("committed", {"n": 1}), None)
+      and close_fn(rid_i, command="documents.attach")[1] == "P4E05" and close_fn(rid_i, load=OTHER_LOAD)[1] == "P4E05")
+rid_c = uuid7()
+first_close = close_fn(rid_c)
+check("I5 close of an unknown id records 'closed'; a repeated close acknowledges only the same identity",
+      first_close == (("closed", {"closed": True}), None) and close_fn(rid_c) == (("already_closed", {"closed": True}), None)
+      and close_fn(rid_c, command="documents.attach")[1] == "P4E05" and close_fn(rid_c, load=OTHER_LOAD)[1] == "P4E05")
+check("I6 an original arriving after close: same identity P4E06 (request_closed), other identity P4E05",
+      claim_err(rid_c) == "P4E06" and claim_err(rid_c, command="documents.attach") == "P4E05")
+check("I7 lookup: unknown id 'no_record'; closed id 'closed' for its identity only",
+      lookup_fn(uuid7())[0][0] == "no_record" and lookup_fn(rid_c)[0][0] == "closed"
+      and lookup_fn(rid_c, command="documents.attach")[1] == "P4E05")
+old_close = close_fn(uuid7(ms_ago(30 * 3600)))
+far_close = close_fn(uuid7(ms_ago(30 * 86400)))
+skew_close = close_fn(uuid7(ms_ago(-6 * 60)))
+check("I8 close is admitted 30 h and 30 days after issue; a future-dated id is refused (P4E02)",
+      old_close[0] and old_close[0][0] == "closed" and far_close[0] and far_close[0][0] == "closed"
+      and skew_close[1] == "P4E02", f"{old_close}, {far_close}, {skew_close}")
+
+for name, close_cmd, commit_original, expect in (
+        ("I9 close waiting for an in-flight original of the same identity returns its outcome once it commits",
+         "dispatch.log_communication", True, ("committed", {"n": 7})),
+        ("I10 close waiting for an in-flight original of another command is refused once it commits (P4E05)",
+         "documents.attach", True, "P4E05"),
+        ("I11 close waiting for an in-flight original that rolls back closes the id", "dispatch.log_communication",
+         False, ("closed", {"closed": True}))):
     rid_x = uuid7()
     original = engine.connect(); otx = original.begin()
-    original.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
-                          " values (:a, :r, 'dispatch.log_communication', 1, :h)"), {"a": acct, "r": rid_x, "h": h})
+    original.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command,"
+                          " hash_version, request_hash) values ('load', :l, :a, :r, 'dispatch.log_communication', 1, :h)"),
+                     {"l": LOAD_ID, "a": acct, "r": rid_x, "h": h})
     out = {}
 
     def closer():
         with engine.connect() as c:
             c.execute(text("set application_name = 'm01_closer'")); c.commit()
-            with c.begin():
-                out["closed"] = close_claim(c, rid_x)
-                out["row"] = c.execute(text("select kind, result from command_requests where account_id = :a"
-                                            " and request_id = :r"), {"a": acct, "r": rid_x}).first()
+            try:
+                with c.begin():
+                    out["row"] = tuple(c.execute(text("select * from command_request_close(:a, :r, :cmd, 'load', :l)"),
+                                                 {"a": acct, "r": rid_x, "cmd": close_cmd, "l": LOAD_ID}).one())
+            except Exception as exc:  # noqa: BLE001
+                out["code"] = sqlstate(exc)
             c.execute(text("reset all")); c.commit()
     t = threading.Thread(target=closer); t.start()
     waited = False
@@ -455,63 +510,43 @@ for committed in (True, False):
                               " and wait_event_type = 'Lock'")).scalar_one():
                 waited = True; break
         time.sleep(0.01)
-    if committed:
+    if commit_original:
         original.execute(text("update command_requests set result = '{\"n\": 7}'::jsonb, completed_at = clock_timestamp()"
                               " where account_id = :a and request_id = :r"), {"a": acct, "r": rid_x})
         otx.commit()
     else:
         otx.rollback()
     original.close(); t.join(30)
-    if committed:
-        check("X3 close waits for an in-flight original; when it commits, close records nothing and sees its outcome",
-              waited and out.get("closed") is None and tuple(out.get("row") or ()) == ("command", {"n": 7}), str(out))
-    else:
-        check("X4 close waits for an in-flight original; when it rolls back, the id is closed",
-              waited and out.get("closed") is not None and (out.get("row") or (None,))[0] == "closed", str(out))
-        closed_id = rid_x
-
-with engine.begin() as c:
-    late = c.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
-                          " values (:a, :r, 'dispatch.log_communication', 1, :h)"
-                          " on conflict (account_id, request_id) do nothing returning id"),
-                     {"a": acct, "r": closed_id, "h": h}).scalar()
-check("X5 an original arriving after its id was closed cannot claim it", late is None)
-
-try:
-    with engine.begin() as c:
-        close_claim(c, uuid7(ms_ago(25 * 3600 + 60)))
-    code = None
-except Exception as exc:  # noqa: BLE001
-    code = sqlstate(exc)
-try:
-    with engine.begin() as c:
-        ok_late = close_claim(c, uuid7(ms_ago(24 * 3600 + 1800))) is not None
-except Exception:  # noqa: BLE001
-    ok_late = False
-check("X6 close is admitted at issue + 24.5 h and refused after issue + 25 h (P4E01)", code == "P4E01" and ok_late,
-      f"{code}, {ok_late}")
+    got = out.get("row") or out.get("code")
+    check(name, waited and got == expect, f"waited={waited}, got={got}")
 
 codes = []
-for sql_text in ("insert into command_requests (account_id, request_id, command, kind, hash_version, request_hash, result,"
-                 " completed_at) values (:a, :r, 'dispatch.log_communication', 'closed', 1, :h, '{}'::jsonb, now())",
-                 "insert into command_requests (account_id, request_id, command, result, completed_at)"
-                 " values (:a, :r, 'dispatch.log_communication', '{}'::jsonb, now())"):
+for sql_text in ("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, kind,"
+                 " hash_version, request_hash, result, completed_at) values ('load', 1, :a, :r,"
+                 " 'dispatch.log_communication', 'closed', 1, :h, '{}'::jsonb, now())",
+                 "insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command, result,"
+                 " completed_at) values ('load', 1, :a, :r, 'dispatch.log_communication', '{}'::jsonb, now())",
+                 "insert into command_requests (account_id, request_id, command, hash_version, request_hash, result,"
+                 " completed_at) values (:a, :r, 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"):
     try:
         with engine.begin() as c:
             c.execute(text(sql_text), {"a": acct, "r": uuid7(), "h": h})
         codes.append(None)
     except Exception as exc:  # noqa: BLE001
         codes.append(sqlstate(exc))
-check("X7 a closed row carries no hash; a command row must carry one", codes == ["23514", "23514"], str(codes))
-
-try:
-    with engine.begin() as c:
-        c.execute(text("update command_requests set kind = 'command' where account_id = :a and request_id = :r"),
-                  {"a": acct, "r": closed_id})
-    code = None
-except Exception as exc:  # noqa: BLE001
-    code = sqlstate(exc)
-check("X8 a closed id cannot be turned back into a command", code == "23000", str(code))
+check("I12 a closed row carries no hash; a command row must; every row carries its aggregate identity",
+      codes == ["23514", "23514", "23502"], str(codes))
+updates = []
+for sql_text in ("update command_requests set kind = 'command' where account_id = :a and request_id = :r",
+                 "update command_requests set command = 'documents.attach' where account_id = :a and request_id = :r",
+                 "update command_requests set aggregate_id = 5 where account_id = :a and request_id = :r"):
+    try:
+        with engine.begin() as c:
+            c.execute(text(sql_text), {"a": acct, "r": rid_c})
+        updates.append(None)
+    except Exception as exc:  # noqa: BLE001
+        updates.append(sqlstate(exc))
+check("I13 kind, command and aggregate are immutable", updates == ["23000", "23000", "23000"], str(updates))
 
 # S1-S2 storage, measured: the ledger row against a compact tombstone (account, request id)
 with engine.begin() as c:
@@ -544,9 +579,9 @@ print(f"MEASURED ledger {per_row:.0f} bytes/row (table + 4 indexes, 20,000 repre
 check("S1 storage measured for the ledger and for a compact tombstone", per_row > 0 and tomb > 0)
 # The 20,000 measurement rows are synthetic setup; remove them with the guard bypassed
 # for this cleanup only, each step in its own transaction.
-for statement in ("alter table command_requests disable trigger trg_command_requests_retention_guard",
+for statement in ("alter table command_requests disable trigger trg_command_requests_retained",
                   "delete from command_requests where command = 'loads.mark_ready_to_dispatch'",
-                  "alter table command_requests enable trigger trg_command_requests_retention_guard"):
+                  "alter table command_requests enable trigger trg_command_requests_retained"):
     with engine.begin() as c:
         c.execute(text(statement))
 

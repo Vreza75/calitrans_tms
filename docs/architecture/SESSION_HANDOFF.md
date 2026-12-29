@@ -1,5 +1,13 @@
 # Session Handoff
 
+## LC-01B.3-M01-R5-DESIGN-CLOSURE (2026-12-29)
+
+Revision 5 of the M-01 design (PR #42, draft, design only) resolves the two findings held against revision 4 (`a661a7d`):
+- **R5-1:** the commit deadline was bypassable with `SET CONSTRAINTS ... IMMEDIATE`, so it is removed. The MVP **retains every ledger row**: no purge, `DELETE` and `TRUNCATE` refused. Close is admitted at any age and serializes on the unique key.
+- **R5-2:** close could return another command's or load's outcome. Every row now stores `(command, aggregate_type, aggregate_id)`, and database functions for claim, close and lookup compare it on every path (`P4E05`).
+
+Evidence: both findings reproduced at `a661a7d`; revision 5 meets all 9 probes and passes 45 of 45 validator checks (17.12 and 16.15); 24 contract scenarios. New decisions: R5-D1 (retention without purge, superseding the 7-day retention and 25-hour guard) and R5-D2 (identity rule). Record: section 10 of `LC_01B3_M01_REQUEST_LEDGER.md`.
+
 ## LC-01B.3-M01-DESIGN-P2-CLOSURE (2026-12-29)
 
 **Revision 4 (completion).** Built on the owner's revision 3 (`ac5dd1d`).

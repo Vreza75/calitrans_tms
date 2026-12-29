@@ -2,7 +2,10 @@
 (unresolved request identity) and P2-03 (SMS reconciliation).
 
 This is a *reference model* of the contracts in LC_01B3_M01_REQUEST_LEDGER.md
-(sections 4.1, 4.3, 4.6) with one test per scenario. It is not runtime code
+(sections 4.1, 4.3, 4.6) with one test per scenario. Revision 5: the ledger is
+retained (no purge), there is no commit deadline, close is admitted at any age
+after issue, and every path that returns or acknowledges an outcome compares
+the stored command identity (command, aggregate type, aggregate id). It is not runtime code
 and proves nothing about an implementation; it makes the required behaviour
 precise and executable, and the implementation's tests (section 6, step 3)
 must reproduce these scenarios against the real client, API and database.
@@ -20,14 +23,14 @@ from dataclasses import dataclass, field
 import pytest
 
 HOUR = 3600.0
-WINDOW, CLOSE_WINDOW, SKEW, COMMIT_DEADLINE, RETENTION = 24 * HOUR, 25 * HOUR, 300.0, HOUR, 7 * 24 * HOUR
+WINDOW, SKEW = 24 * HOUR, 300.0
 
 
 # --------------------------------------------------------------------------- server model (section 4.1, 4.3)
 @dataclass
 class Row:
     kind: str                 # "command" | "closed"
-    command: str
+    identity: tuple           # (command, aggregate type, aggregate id)
     request_hash: str | None
     result: dict | None
     admitted_at: float
@@ -36,7 +39,8 @@ class Row:
 @dataclass
 class Server:
     """Ledger semantics only: account-scoped key, admission window at the claim
-    instant, one-hour commit deadline, closed claims, purge, read-only lookup."""
+    instant (command claims only), closed claims at any age, retained rows,
+    identity-checked replay, close and lookup."""
     now: float = 0.0
     rows: dict = field(default_factory=dict)          # (account, rid) -> Row (committed)
     in_flight: dict = field(default_factory=dict)     # (account, rid) -> Row (admitted, uncommitted)
@@ -60,9 +64,9 @@ class Server:
             return {"status": 422, "error": "request_clock_skew"}
         return None
 
-    def begin_command(self, account, rid, command, request_hash, effect):
+    def begin_command(self, account, rid, identity, request_hash, effect):
         """Claim admitted now; the effect commits later (commit_command)."""
-        refused = self._authorize(account, command) or self._window(rid, WINDOW)
+        refused = self._authorize(account, identity[0]) or self._window(rid, WINDOW)
         if refused:
             return refused
         key = (account, rid)
@@ -70,15 +74,13 @@ class Server:
             return {"status": "waiting"}  # the real claim blocks on the unique key
         row = self.rows.get(key)
         if row:
-            return self._conflict(row, command, request_hash)
-        self.in_flight[key] = Row("command", command, request_hash, {"effect": effect}, self.now)
+            return self._conflict(row, identity, request_hash)
+        self.in_flight[key] = Row("command", identity, request_hash, {"effect": effect}, self.now)
         return {"status": "admitted"}
 
     def commit_command(self, account, rid):
         key = (account, rid)
-        row = self.in_flight.pop(key)
-        if self.now > row.admitted_at + COMMIT_DEADLINE:
-            return {"status": 503, "error": "request_commit_deadline"}  # rolled back, nothing written
+        row = self.in_flight.pop(key)   # no deadline: an admitted claim may commit at any later time
         if key in self.rows:  # a close won the key meanwhile: impossible, the close waits; kept as a guard
             raise AssertionError("two claims committed for one key")
         self.rows[key] = row
@@ -88,45 +90,49 @@ class Server:
     def rollback_command(self, account, rid):
         self.in_flight.pop((account, rid))
 
-    def command(self, account, rid, command, request_hash, effect):
-        started = self.begin_command(account, rid, command, request_hash, effect)
+    def command(self, account, rid, identity, request_hash, effect):
+        started = self.begin_command(account, rid, identity, request_hash, effect)
         return self.commit_command(account, rid) if started["status"] == "admitted" else started
 
     @staticmethod
-    def _conflict(row, command, request_hash):
+    def _conflict(row, identity, request_hash):
+        if row.identity != identity:
+            return {"status": 422, "error": "request_id_reused"}          # P4E05, nothing disclosed
         if row.kind == "closed":
-            return {"status": 409, "error": "request_closed"}
-        if row.command != command or row.request_hash != request_hash:
+            return {"status": 409, "error": "request_closed"}             # P4E06
+        if row.request_hash != request_hash:
             return {"status": 422, "error": "request_id_reused"}
         return {"status": 200, "result": row.result, "replayed": True}
 
-    def close(self, account, rid, command):
-        refused = self._authorize(account, command) or self._window(rid, CLOSE_WINDOW)
+    def close(self, account, rid, identity):
+        refused = self._authorize(account, identity[0])
+        if not refused and self.now < self._issued(rid) - SKEW:
+            refused = {"status": 422, "error": "request_clock_skew"}       # no upper bound on a close
         if refused:
             return refused
         key = (account, rid)
         if key in self.in_flight:
-            return {"status": "waiting"}
+            return {"status": "waiting"}                                 # the real close blocks on the unique key
         row = self.rows.get(key)
         if row:
+            if row.identity != identity:
+                return {"status": 422, "error": "request_id_reused"}      # P4E05, nothing disclosed
             if row.kind == "closed":
-                return {"status": 200, "state": "closed"}
+                return {"status": 200, "state": "already_closed"}
             return {"status": 200, "state": "committed", "result": row.result}
-        self.rows[key] = Row("closed", command, None, {"closed": True}, self.now)
+        self.rows[key] = Row("closed", identity, None, {"closed": True}, self.now)
         return {"status": 200, "state": "closed"}
 
-    def lookup(self, account, rid, command):
-        refused = self._authorize(account, command)
+    def lookup(self, account, rid, identity):
+        refused = self._authorize(account, identity[0])
         if refused:
             return refused
         row = self.rows.get((account, rid))  # never another account's row: the key includes the account
-        if row is None or row.command != command:
-            return {"status": 404, "state": "no_retained_record"}
+        if row is None:
+            return {"status": 404, "state": "no_record"}                 # not proof: an original may be in flight
+        if row.identity != identity:
+            return {"status": 422, "error": "request_id_reused"}
         return {"status": 200, "state": "closed" if row.kind == "closed" else "committed", "result": row.result}
-
-    def purge(self):
-        self.rows = {k: r for k, r in self.rows.items()
-                     if not (r.admitted_at < self.now - RETENTION and self.now >= self._issued(k[1]) + CLOSE_WINDOW)}
 
 
 # --------------------------------------------------------------------------- client model (section 4.1)
@@ -174,7 +180,12 @@ class PendingRegister:
         return next(r for r in self.records() if r["request_id"] == rid)
 
 
-NEW_ACTION_ALLOWED = {"committed", "definitively_refused", "closed_not_executed", "operator_reviewed"}
+NEW_ACTION_ALLOWED = {"committed", "expired_with_outcome", "definitively_refused", "closed_not_executed",
+                      "operator_reviewed"}
+
+
+def identity_of(entry):
+    return (entry["command"], entry["aggregate"]["type"], entry["aggregate"]["id"])
 
 
 def can_start_new_action(entry) -> bool:
@@ -186,30 +197,34 @@ def exact_retry_allowed(entry, reentered_payload) -> bool:
 
 
 def recover(server: Server, register: PendingRegister, rid, *, close_if_unknown=False):
-    """Revision-4 recovery: lookup first; while valid, optionally close."""
+    """Revision-5 recovery: lookup first (identity-checked); otherwise close,
+    which is admitted at any age and is the only definitive answer."""
     entry = register.get(rid)
-    found = server.lookup(register.account_id, rid, entry["command"])
+    identity = identity_of(entry)
+    found = server.lookup(register.account_id, rid, identity)
     if found["status"] == 403:
         return "forbidden"
-    issued = rid[1]
+    if found["status"] == 422:
+        register.set_state(rid, "identity_mismatch")      # never shown as this request's outcome
+        return "identity_mismatch"
+    expired = server.now > rid[1] + WINDOW
     if found["status"] == 200:
-        state = {"committed": "committed", "closed": "closed_not_executed"}[found["state"]]
-        if found["state"] == "committed" and server.now > issued + WINDOW:
-            state = "expired_with_outcome"
+        state = {"committed": "expired_with_outcome" if expired else "committed",
+                 "closed": "closed_not_executed"}[found["state"]]
         register.set_state(rid, state)
         return state
-    if server.now <= issued + CLOSE_WINDOW:
-        if not close_if_unknown:
-            register.set_state(rid, "outcome_unknown")
-            return "outcome_unknown"
-        closed = server.close(register.account_id, rid, entry["command"])
-        if closed["status"] == "waiting":
-            return "waiting"
-        state = "closed_not_executed" if closed["state"] == "closed" else "committed"
-        register.set_state(rid, state)
-        return state
-    register.set_state(rid, "expired_without_recoverable_outcome")
-    return "expired_without_recoverable_outcome"
+    if not close_if_unknown:
+        register.set_state(rid, "outcome_unknown")
+        return "outcome_unknown"
+    closed = server.close(register.account_id, rid, identity)
+    if closed["status"] == "waiting":
+        return "waiting"
+    if closed["status"] == 422:
+        register.set_state(rid, "identity_mismatch")
+        return "identity_mismatch"
+    state = "committed" if closed["state"] == "committed" else "closed_not_executed"
+    register.set_state(rid, state)
+    return state
 
 
 # --------------------------------------------------------------------------- fixtures
@@ -217,10 +232,11 @@ ACCOUNT, OTHER = "17", "18"
 CMD = "dispatch.log_communication"
 PAYLOAD = {"load_id": "9007199254740993", "message_body": "Gate 4, PIN 5521", "phone": "+15555550123",
            "expected_row_revision": "12"}
+IDENT = (CMD, "load", "9007199254740993")
 
 
 def server_at(now=1_000_000.0):
-    return Server(now=now, permissions={ACCOUNT: {CMD}, OTHER: {CMD}})
+    return Server(now=now, permissions={ACCOUNT: {CMD, "documents.attach"}, OTHER: {CMD}})
 
 
 def submit(server, register, nonce="a", payload=PAYLOAD):
@@ -234,8 +250,8 @@ def test_s0_model_sanity_exact_retry_replays_without_a_second_execution():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    first = server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1")
-    again = server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-2")
+    first = server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    again = server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2")
     assert first["status"] == again["status"] == 200 and again["replayed"]
     assert server.executions == [(ACCOUNT, "row-1")]
 
@@ -243,7 +259,7 @@ def test_s0_model_sanity_exact_retry_replays_without_a_second_execution():
 def test_s1_commit_then_lost_response_dialog_close_refresh_remount_recover_the_same_id():
     server, storage = server_at(), Storage()
     rid = submit(server, PendingRegister(storage, ACCOUNT))
-    server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1")  # committed; response lost
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")  # committed; response lost
     remounted = PendingRegister(storage, ACCOUNT)                      # dialog closed, page refreshed, remounted
     assert [r["request_id"] for r in remounted.records()] == [rid]
     assert recover(server, remounted, rid) == "committed"
@@ -253,19 +269,19 @@ def test_s1_commit_then_lost_response_dialog_close_refresh_remount_recover_the_s
 def test_s2_another_account_on_the_same_device_neither_sees_nor_resolves_it():
     server, storage = server_at(), Storage()
     rid = submit(server, PendingRegister(storage, ACCOUNT))
-    server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1")
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
     other = PendingRegister(storage, OTHER)
     assert other.records() == []
-    assert server.lookup(OTHER, rid, CMD)["status"] == 404               # the key includes the account
-    assert server.close(OTHER, rid, CMD)["state"] == "closed"            # closes OTHER's own key only
-    assert server.lookup(ACCOUNT, rid, CMD)["state"] == "committed"      # the first account's outcome is intact
+    assert server.lookup(OTHER, rid, IDENT)["status"] == 404               # the key includes the account
+    assert server.close(OTHER, rid, IDENT)["state"] == "closed"            # closes OTHER's own key only
+    assert server.lookup(ACCOUNT, rid, IDENT)["state"] == "committed"      # the first account's outcome is intact
     assert PendingRegister(storage, ACCOUNT).records()                   # still recoverable by its owner
 
 
 def test_s3_same_account_sign_in_recovery_and_lost_permission():
     server, storage = server_at(), Storage()
     rid = submit(server, PendingRegister(storage, ACCOUNT))
-    server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1")
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
     signed_in_again = PendingRegister(storage, ACCOUNT)                  # token expired; same account signs in
     assert recover(server, signed_in_again, rid) == "committed"
     server.permissions[ACCOUNT] = set()                                  # role lost the permission
@@ -294,7 +310,7 @@ def test_s5_exact_retry_only_with_the_original_inputs():
     entry = reg.get(rid)
     assert not exact_retry_allowed(entry, {**PAYLOAD, "message_body": "Gate 4, PIN 5512"})
     assert exact_retry_allowed(entry, dict(PAYLOAD))
-    assert server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1")["status"] == 200
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")["status"] == 200
 
 
 def test_s6_a_new_action_is_separate_and_only_after_a_definitive_state():
@@ -307,15 +323,15 @@ def test_s6_a_new_action_is_separate_and_only_after_a_definitive_state():
     assert can_start_new_action(reg.get(rid))
     fresh = submit(server, reg, nonce="b")
     assert fresh != rid                                                  # a fresh id, labelled as a new action
-    assert server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "late")["error"] == "request_closed"
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "late")["error"] == "request_closed"
 
 
 def test_s7_close_while_the_original_is_in_flight_yields_one_execution():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    assert server.begin_command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1")["status"] == "admitted"
-    assert server.lookup(ACCOUNT, rid, CMD)["state"] == "no_retained_record"   # revision 3's blind spot
+    assert server.begin_command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")["status"] == "admitted"
+    assert server.lookup(ACCOUNT, rid, IDENT)["state"] == "no_record"            # revision 3's blind spot
     assert recover(server, reg, rid, close_if_unknown=True) == "waiting"       # the close waits on the key
     server.now += 1
     server.commit_command(ACCOUNT, rid)
@@ -330,7 +346,7 @@ def test_s8_original_arriving_after_close_never_executes():
     reg.set_state(rid, "outcome_unknown")
     assert recover(server, reg, rid, close_if_unknown=True) == "closed_not_executed"
     server.now += 60
-    assert server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1") == {"status": 409, "error": "request_closed"}
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1") == {"status": 409, "error": "request_closed"}
     assert server.executions == []
 
 
@@ -338,36 +354,64 @@ def test_s9_expired_with_retained_outcome_is_viewable_never_re_executed():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1")
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
     server.now += WINDOW + 1
-    assert server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-2")["error"] == "request_expired"
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2")["error"] == "request_expired"
     assert recover(server, reg, rid) == "expired_with_outcome"
     assert server.executions == [(ACCOUNT, "row-1")]
 
 
-def test_s10_expired_and_purged_requires_operator_review_before_a_new_action():
+def test_s10_expired_without_a_record_is_resolved_definitively_by_close():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    server.command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1")
-    server.now += RETENTION + CLOSE_WINDOW
-    server.purge()
-    assert recover(server, reg, rid) == "expired_without_recoverable_outcome"
-    assert not can_start_new_action(reg.get(rid))
-    reg.set_state(rid, "operator_reviewed")                               # audited review of the load's record
+    server.now += 30 * 24 * HOUR                                          # a month later; rows are retained
+    assert recover(server, reg, rid) == "outcome_unknown"                 # lookup alone is not proof
+    assert recover(server, reg, rid, close_if_unknown=True) == "closed_not_executed"
     assert can_start_new_action(reg.get(rid))
 
 
-def test_s11_commit_after_the_deadline_writes_nothing_and_close_is_refused_after_25_hours():
+def test_s11_an_original_in_flight_for_any_time_still_resolves_to_one_execution():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    server.begin_command(ACCOUNT, rid, CMD, fingerprint(PAYLOAD), "row-1")
-    server.now += COMMIT_DEADLINE + 1
-    assert server.commit_command(ACCOUNT, rid)["error"] == "request_commit_deadline"
-    assert server.executions == []
-    server.now = rid[1] + CLOSE_WINDOW + 1
-    assert server.close(ACCOUNT, rid, CMD)["error"] == "request_expired"
+    server.begin_command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.now += 30 * HOUR                                               # far past any assumed transaction lifetime
+    assert recover(server, reg, rid, close_if_unknown=True) == "waiting"  # close admitted, waits on the key
+    assert server.commit_command(ACCOUNT, rid)["status"] == 200           # no deadline: it may commit
+    assert recover(server, reg, rid, close_if_unknown=True) == "expired_with_outcome"
+    assert server.executions == [(ACCOUNT, "row-1")]
+
+
+def test_s12_close_never_returns_another_commands_or_another_loads_outcome():
+    server, storage = server_at(), Storage()
+    rid = submit(server, PendingRegister(storage, ACCOUNT))
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    for other in (("documents.attach", "load", "9007199254740993"), (CMD, "load", "9007199254740995")):
+        assert server.close(ACCOUNT, rid, other) == {"status": 422, "error": "request_id_reused"}
+        assert server.lookup(ACCOUNT, rid, other) == {"status": 422, "error": "request_id_reused"}
+        assert server.command(ACCOUNT, rid, other, fingerprint(PAYLOAD), "x")["error"] == "request_id_reused"
+    assert server.close(ACCOUNT, rid, IDENT)["state"] == "committed"
+
+
+def test_s13_a_repeated_close_is_acknowledged_only_for_the_same_identity():
+    server = server_at()
+    rid = ("c", server.now)
+    assert server.close(ACCOUNT, rid, IDENT)["state"] == "closed"
+    assert server.close(ACCOUNT, rid, IDENT)["state"] == "already_closed"
+    assert server.close(ACCOUNT, rid, ("documents.attach", "load", "9007199254740993"))["error"] == "request_id_reused"
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "late")["error"] == "request_closed"
+
+
+def test_s14_close_waiting_for_a_concurrent_original_of_another_command_is_refused():
+    server = server_at()
+    rid = ("x", server.now)
+    attach = ("documents.attach", "load", "9007199254740993")
+    server.begin_command(ACCOUNT, rid, attach, "h-doc", "doc-1")
+    assert server.close(ACCOUNT, rid, IDENT)["status"] == "waiting"
+    server.commit_command(ACCOUNT, rid)
+    assert server.close(ACCOUNT, rid, IDENT) == {"status": 422, "error": "request_id_reused"}
+    assert server.executions == [(ACCOUNT, "doc-1")]
 
 
 # --------------------------------------------------------------------------- P2-03 reconciliation model (section 4.6)

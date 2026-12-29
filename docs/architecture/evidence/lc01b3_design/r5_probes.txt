@@ -1,0 +1,98 @@
+# R5 findings probes (probe_m01_r5.py) against the SQL embedded in each revision of the record
+# disposable PostgreSQL, synthetic data; command: python docs/architecture/evidence/lc01b3_design/probe_m01_r5.py <record at ref> <label>
+
+## a661a7d - revision 4, the reviewed head (PostgreSQL 17.12)
+record a661a7d; server 17.12; database close function: False; commit deadline: True
+MEETS R5-1a commit 1.2 s past the one-hour deadline, deferred check at commit
+      observed: refused at commit, SQLSTATE P4E04
+      required: refused P4E04 (the deadline as designed)
+FAILS R5-1b same, after SET CONSTRAINTS ALL IMMEDIATE
+      observed: COMMITTED
+      required: refused: a safety property must not depend on when the deferred check runs
+FAILS R5-1c close an unresolved id 30 h after issue
+      observed: refused, SQLSTATE P4E01
+      required: admitted at any age: close waits on the unique key for any in-flight original (R5-2d) instead of trusting a transaction-lifetime bound
+MEETS R5-1d delete a committed ledger row
+      observed: refused, SQLSTATE 23000
+      required: refused: the ledger is retained, so close never reports 'not executed' for an executed request
+FAILS R5-2a close as documents.attach for an id committed by dispatch.log_communication
+      observed: returned ('committed', {'n': 1})
+      required: refused P4E05 (identity mismatch); nothing disclosed or written
+FAILS R5-2b close with the same command but another load
+      observed: returned ('committed', {'n': 1})
+      required: refused P4E05
+FAILS R5-2c repeated close acknowledgement under a different command
+      observed: returned ('already_closed', {'closed': True})
+      required: refused P4E05; only the same identity gets 'already closed'
+FAILS R5-2d close under another command waiting for a concurrent original that then commits
+      observed: waited, then returned ('committed', {'n': 9})
+      required: waits, then refused P4E05
+MEETS R5-2e control: close with the matching identity
+      observed: returned ('committed', {'n': 1})
+      required: returns ('committed', original outcome)
+MEETS R5-2f control: repeated close with the matching identity
+      observed: returned ('already_closed', {'closed': True})
+      required: returns ('already_closed', ...)
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+
+## revision 5 (PostgreSQL 17)
+record revision-5; server 17.12; database close function: True; commit deadline: False
+MEETS R5-1a/b no commit deadline exists; commit 1.2 s past an hour, with and without SET CONSTRAINTS
+      observed: COMMITTED; COMMITTED
+      required: no safety property depends on transaction lifetime (checked by R5-1c and R5-1d)
+MEETS R5-1c close an unresolved id 30 h after issue
+      observed: returned ('closed', {'closed': True})
+      required: admitted at any age: close waits on the unique key for any in-flight original (R5-2d) instead of trusting a transaction-lifetime bound
+MEETS R5-1d delete a committed ledger row
+      observed: refused, SQLSTATE 23000
+      required: refused: the ledger is retained, so close never reports 'not executed' for an executed request
+MEETS R5-2a close as documents.attach for an id committed by dispatch.log_communication
+      observed: refused, SQLSTATE P4E05
+      required: refused P4E05 (identity mismatch); nothing disclosed or written
+MEETS R5-2b close with the same command but another load
+      observed: refused, SQLSTATE P4E05
+      required: refused P4E05
+MEETS R5-2c repeated close acknowledgement under a different command
+      observed: refused, SQLSTATE P4E05
+      required: refused P4E05; only the same identity gets 'already closed'
+MEETS R5-2d close under another command waiting for a concurrent original that then commits
+      observed: waited, then refused, SQLSTATE P4E05
+      required: waits, then refused P4E05
+MEETS R5-2e control: close with the matching identity
+      observed: returned ('committed', {'n': 1})
+      required: returns ('committed', original outcome)
+MEETS R5-2f control: repeated close with the matching identity
+      observed: returned ('already_closed', {'closed': True})
+      required: returns ('already_closed', ...)
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+
+## revision 5 (PostgreSQL 16)
+record revision-5; server 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1); database close function: True; commit deadline: False
+MEETS R5-1a/b no commit deadline exists; commit 1.2 s past an hour, with and without SET CONSTRAINTS
+      observed: COMMITTED; COMMITTED
+      required: no safety property depends on transaction lifetime (checked by R5-1c and R5-1d)
+MEETS R5-1c close an unresolved id 30 h after issue
+      observed: returned ('closed', {'closed': True})
+      required: admitted at any age: close waits on the unique key for any in-flight original (R5-2d) instead of trusting a transaction-lifetime bound
+MEETS R5-1d delete a committed ledger row
+      observed: refused, SQLSTATE 23000
+      required: refused: the ledger is retained, so close never reports 'not executed' for an executed request
+MEETS R5-2a close as documents.attach for an id committed by dispatch.log_communication
+      observed: refused, SQLSTATE P4E05
+      required: refused P4E05 (identity mismatch); nothing disclosed or written
+MEETS R5-2b close with the same command but another load
+      observed: refused, SQLSTATE P4E05
+      required: refused P4E05
+MEETS R5-2c repeated close acknowledgement under a different command
+      observed: refused, SQLSTATE P4E05
+      required: refused P4E05; only the same identity gets 'already closed'
+MEETS R5-2d close under another command waiting for a concurrent original that then commits
+      observed: waited, then refused, SQLSTATE P4E05
+      required: waits, then refused P4E05
+MEETS R5-2e control: close with the matching identity
+      observed: returned ('committed', {'n': 1})
+      required: returns ('committed', original outcome)
+MEETS R5-2f control: repeated close with the matching identity
+      observed: returned ('already_closed', {'closed': True})
+      required: returns ('already_closed', ...)
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

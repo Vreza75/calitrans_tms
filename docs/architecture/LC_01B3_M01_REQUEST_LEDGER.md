@@ -2,8 +2,14 @@
 
 Canonical design record for **LC-01B.3** (command-specific retry protection) and migration **M-01**. **Design only.** The owner recorded decisions D1 to D10 on 2026-12-29 (section 8). D1 is subject to independent design review, which this revision is prepared for. Nothing here is implemented: no migration file is in `database/` or in `scripts/run_migrations.py`'s `MIGRATION_ORDER`, and no application code changes.
 
+**Revision 5 (LC-01B.3-M01-R5-DESIGN-CLOSURE)** resolves the two findings held against revision 4 (`a661a7d`), section 10:
+- **R5-1: no transaction-lifetime assumption.** Revision 4's one-hour commit deadline was a deferred constraint check, and `SET CONSTRAINTS ... IMMEDIATE` fires it early: the check passes and the transaction commits later (reproduced). Revision 5 removes the deadline and everything that relied on it. **The MVP retains every ledger row:** no automatic purge; `DELETE` and `TRUNCATE` are refused by triggers. Close is admitted at any age after issue, and serializes with an in-flight original on the unique key, not by a time bound. Purging can therefore never revive an ID, and close never reports "not executed" for a request that executed. This supersedes the 7-day retention and the 25-hour delete guard (decision R5-D1).
+- **R5-2: one command identity on every path.** Revision 4's close returned whatever row held the key, so it could return another command's or another load's outcome, or acknowledge another command's close, including after waiting for a concurrent original (reproduced). Revision 5 stores the command identity, `(command, aggregate_type, aggregate_id)`, on every row (`NOT NULL`, immutable). It compares that identity in the database on claim and replay, close, repeated close and lookup: the functions `command_request_claim`, `command_request_close` and `command_request_lookup` (section 3.2, part 6). A mismatch is refused with `P4E05` and discloses nothing.
+
+Everything else accepted earlier is preserved: authorization before replay, the single admission instant, the 24-hour command window and 5-minute skew, M-02 and EI-1A compatibility, and the SMS rules. Sections 3.1, 4.1, 4.3, 4.7, 6, 7 and 8 are updated; text marked *(superseded in revision 5)* is kept for the review trail.
+
 **Revision 4 (LC-01B.3-M01-DESIGN-P2-CLOSURE, completion)** keeps every revision-3 change and closes residual gaps the probes found in it (section 9):
-- **Commit deadline (P2-01).** An admitted claim must commit within one hour of its admission instant, or the transaction fails at commit (`P4E04`). Every row that will ever exist has therefore committed by issue + 25 hours, which is what the 25-hour delete guard assumes. Revision 3 left completion time unbounded.
+- *(superseded in revision 5: removed, see R5-1)* **Commit deadline (P2-01).** An admitted claim must commit within one hour of its admission instant, or the transaction fails at commit (`P4E04`). Every row that will ever exist has therefore committed by issue + 25 hours, which is what the 25-hour delete guard assumes. Revision 3 left completion time unbounded.
 - **Closing an unresolved request (P2-02).** An operator who cannot reproduce the original inputs can close the request ID without any content. The close waits on the unique key for an in-flight original. It then either returns that original's committed outcome or forecloses the ID, so the original can never execute afterwards and a new action is safe. Revision 3 offered only a read-only lookup, which cannot see an in-flight original; acting on "no outcome" could execute twice.
 - **SMS evidence integrity (P2-03).** A provider SID can belong to at most one internal message, and the absence of a provider match proves neither delivery nor non-delivery. Operator resolutions are enumerated and audited.
 
@@ -18,7 +24,7 @@ Revision 2 (LC-01B.3-DESIGN-REVIEW) applied the owner decisions and added:
 
 - **Base:** `dcad062e4afb29c3913c4101368565f5bd9a1368` (master, PR #41 squash).
 - **References:** [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md) (sections 1, 3.2–3.4, 4, 5), [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), PR #40 (current-account authorization) and PR #41 (exact identifiers, mandatory row revisions, migration locking).
-- **Evidence:** revision 2's SQL passed 28 checks on disposable PostgreSQL 17.12 and 16.15. Revision 4's SQL, read directly from sections 3.2 to 3.4, passes 40 checks on disposable PostgreSQL 17.12 and 16.15. The admission probes reproduce the reviewed defect at `e219f10`, show which cases revision 3 closes and which it leaves open, and show all closed at revision 4 ([evidence/lc01b3_design/](evidence/lc01b3_design/), section 9).
+- **Evidence:** revision 5's SQL, read directly from sections 3.2 to 3.4, passes 45 of 45 checks on disposable PostgreSQL 17.12 and 16.15. The R5 probes reproduce both findings at `a661a7d` and meet all 9 at revision 5. The synthetic contract model passes 24 scenarios ([evidence/lc01b3_design/](evidence/lc01b3_design/), section 10). Earlier revisions' evidence is kept for the trail.
 
 Numbers are **measured** unless marked **estimated**.
 
@@ -35,7 +41,7 @@ Numbers are **measured** unless marked **estimated**.
   - the remaining paths are out of scope.
 - **M-01 is one small new table.** It is written in the command's own transaction, after current-account authorization and before any operational lock. A committed row always carries its outcome; a failed request leaves no row. Concurrent duplicates wait on the unique key and replay the winner's outcome.
 - **The migration touches no hot table.** It takes `SHARE ROW EXCLUSIVE` on `app_users` for the foreign key (measured), which every command's `FOR SHARE` account check does not conflict with (measured). It uses PR #41's bounded all-or-nothing `NOWAIT` acquisition.
-- **Purging cannot revive a request.** A request ID is a UUIDv7 that carries its issue time. The database stamps one claim-admission instant with `clock_timestamp()` and refuses a claim outside the 24-hour age and 5-minute future-skew window, including an expired `ON CONFLICT` replay. A transaction that started before expiry but claims after it is refused; a claim admitted before expiry can complete afterward. The table refuses to delete a row until 25 hours after its ID was issued. Purging after 7 days cannot make an obsolete ID valid (section 4.7).
+- **No request can be revived.** A request ID is a UUIDv7 that carries its issue time. The database stamps one claim-admission instant with `clock_timestamp()` and refuses a command claim outside `[issued − 5 min, issued + 24 h]`. Ledger rows are **retained**: no automatic purge, and `DELETE` and `TRUNCATE` are refused (revision 5). Neither expiry nor deletion can ever make an obsolete ID valid, and close is always definitive (section 4.7).
 - **External delivery is a separate guarantee.** M-01 makes the command and its enqueue exactly-once per request. Delivery is "at most one automatic send, then reconcile" (D4, section 4.6). Twilio's documented message create has no idempotency key, so the design does not rely on one (D5, verified).
 
 ## 1. Existing capability inventory
@@ -46,7 +52,7 @@ Numbers are **measured** unless marked **estimated**.
 | --- | --- | --- | --- |
 | Unique `idempotency_key` + `ON CONFLICT DO NOTHING` | `outbox_events` (`database/outbox_migration.sql`, `repositories/outbox_repo.py`) | One outbox event per key; enqueue in the business transaction | **Reused.** Covered commands derive the key from the ledger row (`<event>:request:<ledger id>`) instead of a time bucket |
 | Same | `domain_events` (`database/domain_events_migration.sql`, `repositories/domain_event_repo.py`) | One domain event per key | Reused unchanged |
-| Same | `worker_jobs` (`database/worker_jobs_migration.sql`) | One job per key; `request_inbox_sync` buckets by sync interval | Reused unchanged; the retention purge would be a worker job |
+| Same | `worker_jobs` (`database/worker_jobs_migration.sql`) | One job per key; `request_inbox_sync` buckets by sync interval | Reused unchanged (no purge job in the revision-5 MVP) |
 | Unique `idempotency_key` | `operations_ai_feedback` (`database/operations_ai_feedback_idempotency_migration.sql`) | One feedback row per key | Unchanged; not a human operational command |
 | `ux_loads_source_intake_id`, `ux_loads_source_intake_movement` | `loads` (`loads_source_intake_idempotency_migration.sql`, `source_movement_identity_migration.sql`) | One load per intake, or per intake and movement slot (EI-1A creation, multi-container approval) | Unchanged: already durable and audit-checked |
 | Audit-proven retry | `confirm_work_item_customer` (`application/work_items/customer_confirmation.py`) | An identical retry (same customer, evidence fingerprint, actor, role that can still confirm) returns the recorded confirmation (`recorded=False`) | Unchanged. **Pattern reused:** authorize first, then compare, then replay |
@@ -104,19 +110,20 @@ The class column follows LC_01A section 3.3: U state update, C creation, A appen
 | `issued_at` | `timestamptz not null` | Derived from the UUIDv7 by the database (`command_request_issued_at`), never supplied by the client |
 | `command` | `text`, dotted lowercase name | For example `dispatch.log_communication` |
 | `hash_version`, `request_hash` | `smallint`, `bytea` (32 bytes) | Canonical request hash (section 4.2). The raw parameters are never stored |
-| `aggregate_type`, `aggregate_id` | `text`, `bigint` (both or neither) | For example `load`, an exact BIGINT; diagnostics and purge only, no foreign key |
+| `aggregate_type`, `aggregate_id` | `text not null`, `bigint not null` | Part of the **command identity** `(command, aggregate_type, aggregate_id)`, compared on every path (revision 5); for example `load` and an exact BIGINT; no foreign key |
 | `result` | `jsonb` | The recorded outcome: identifiers, revisions, statuses only; BIGINTs as decimal strings |
-| `created_at`, `completed_at` | `timestamptz` | `created_at` is the database's claim-admission `clock_timestamp()`, whatever the client sends; retention by `created_at` |
+| `created_at`, `completed_at` | `timestamptz` | `created_at` is the database's claim-admission `clock_timestamp()`, whatever the client sends |
 
 Integrity, enforced by the database and checked by the evidence script:
 - request IDs must be UUIDv7 (E1);
 - a claim is accepted only from 5 minutes before to 24 hours after the ID's issue time, measured once at the database `BEFORE INSERT` admission instant (E2 to E4); `created_at` and `issued_at` are stamped by the database (E5);
-- no row can be deleted until 25 hours after its ID was issued (P1), so purging never reopens an ID;
+- no row can ever be deleted, and `TRUNCATE` is refused (revision 5: K1, K2), so no ID is ever reopened;
+- command identity `(command, aggregate_type, aggregate_id)` is stored on every row and compared on claim and replay, close, repeated close and lookup (I1 to I11);
 - identity columns are immutable;
 - the outcome is written once;
 - a claim cannot commit without its outcome (deferred constraint trigger);
 - an account with ledger rows cannot be deleted (deactivation is the supported path);
-- retention `DELETE` by age is allowed.
+- *(superseded in revision 5)* retention `DELETE` by age.
 
 ### 3.2 Forward SQL (`database/command_request_ledger_migration.sql`, proposed)
 
@@ -137,18 +144,24 @@ Integrity, enforced by the database and checked by the evidence script:
 -- minutes before to 24 hours after that moment. The BEFORE INSERT trigger
 -- stamps and checks one admission instant, including ON CONFLICT attempts;
 -- application errors are mapped from its SQLSTATE before any ledger lookup.
--- A row cannot be deleted until 25 hours after its id was issued - by then
--- the id can never be accepted again - so purging old rows can never make
--- an obsolete request id valid. No tombstones are kept.
+-- (Revision 2 to 4 bounded deletion at issue + 25 hours; revision 5
+-- retains every row instead - see below.) No tombstones are needed.
 --
--- Revision 4 (P2 closure): an admitted claim must commit within 1 hour of
--- its admission instant (P4E04 at commit), so every row that will ever
--- exist has committed by issue + 25 hours - the delete guard's bound. A
--- client that has lost the original inputs can *close* an unresolved
--- request id (kind 'closed'; no hash, no content) until issue + 25 hours:
--- the close waits on the unique key for any in-flight original and either
--- returns its committed outcome or forecloses the id, so the original can
--- never execute afterwards.
+-- Revision 5 (R5 closure): no safety property depends on how long a
+-- transaction lives, and no ledger row is ever deleted.
+-- * Retention (MVP): rows are kept indefinitely; DELETE and TRUNCATE are
+--   refused (section 3). Purging can therefore never revive an obsolete id,
+--   and close never reports "not executed" for a request that executed.
+--   Revision 4's one-hour commit deadline - a deferred check that
+--   SET CONSTRAINTS ... IMMEDIATE runs early - and its 25-hour delete guard
+--   are removed. Any future purge is a separate, owner-approved design.
+-- * Close is admitted at any age after issue: it waits on the unique key
+--   for an in-flight original instead of trusting a lifetime bound.
+-- * Command identity - (command, aggregate_type, aggregate_id) - is stored
+--   on every row and compared by the database on every path that returns or
+--   acknowledges an outcome: claim/replay, close, repeated close and lookup
+--   (functions in section 6). A mismatch is refused (P4E05) and discloses
+--   nothing.
 --
 -- The row is inserted by the command's own transaction, after the current
 -- account is authorized and before any operational lock, and completed in
@@ -227,8 +240,8 @@ create table if not exists command_requests (
         constraint command_requests_hash_version_positive check (hash_version >= 1),
     request_hash bytea
         constraint command_requests_hash_sha256 check (octet_length(request_hash) = 32),
-    aggregate_type text,
-    aggregate_id bigint,
+    aggregate_type text not null,
+    aggregate_id bigint not null,
     result jsonb,
     created_at timestamptz not null default now(),
     completed_at timestamptz,
@@ -237,9 +250,8 @@ create table if not exists command_requests (
         check ((kind = 'command') = (hash_version is not null and request_hash is not null)),
     constraint command_requests_claimed_in_window
         check (created_at >= issued_at - interval '5 minutes'
-               and created_at <= issued_at + case when kind = 'closed' then interval '25 hours'
-                                                  else interval '24 hours' end),
-    constraint command_requests_aggregate_pair check ((aggregate_type is null) = (aggregate_id is null))
+               and (kind = 'closed' or created_at <= issued_at + interval '24 hours')),
+    constraint command_requests_aggregate_type_format check (aggregate_type ~ '^[a-z][a-z0-9_]*$')
 );
 
 create index if not exists idx_command_requests_created_at on command_requests (created_at);
@@ -264,23 +276,6 @@ returns text language sql immutable strict parallel safe as $$
     end
 $$;
 
--- Closing an unresolved id is admitted for one hour longer: until every
--- admitted original has either committed or can no longer commit (P4E04).
-create or replace function command_request_close_window_state(issued_at timestamptz, admitted_at timestamptz)
-returns text language sql immutable strict parallel safe as $$
-    select case
-        when admitted_at > issued_at + interval '25 hours' then 'request_expired'
-        when admitted_at < issued_at - interval '5 minutes' then 'request_clock_skew'
-        else 'valid'
-    end
-$$;
-
--- An admitted claim commits within one hour of admission, or not at all.
-create or replace function command_request_commit_state(admitted_at timestamptz, committing_at timestamptz)
-returns text language sql immutable strict parallel safe as $$
-    select case when committing_at > admitted_at + interval '1 hour' then 'request_commit_deadline' else 'valid' end
-$$;
-
 create or replace function command_requests_stamp() returns trigger
 language plpgsql as $$
 declare
@@ -295,10 +290,10 @@ begin
     end if;
     new.created_at := clock_timestamp();
     new.issued_at := command_request_issued_at(new.request_id);
-    window_state := case when new.kind = 'closed'
-                         then command_request_close_window_state(new.issued_at, new.created_at)
-                         else command_request_window_state(new.issued_at, new.created_at) end;
-    if window_state = 'request_expired' then
+    window_state := command_request_window_state(new.issued_at, new.created_at);
+    -- A close has no upper bound (it only resolves, never executes); the
+    -- future-skew bound applies to every row.
+    if window_state = 'request_expired' and new.kind = 'command' then
         raise exception using errcode = 'P4E01', message = 'request_expired';
     end if;
     if window_state = 'request_clock_skew' then
@@ -313,22 +308,24 @@ create trigger trg_command_requests_stamp
     before insert on command_requests
     for each row execute function command_requests_stamp();
 
--- 3. A row outlives every moment its id could be accepted -------------------------
-create or replace function command_requests_retention_guard() returns trigger
+-- 3. Retained: no row is ever deleted (MVP) ------------------------------------
+create or replace function command_requests_retained() returns trigger
 language plpgsql as $$
 begin
-    if now() < old.issued_at + interval '25 hours' then
-        raise exception using errcode = 'integrity_constraint_violation',
-            message = 'M-01: a command request cannot be purged until 25 hours after its id was issued';
-    end if;
-    return old;
+    raise exception using errcode = 'integrity_constraint_violation',
+        message = 'M-01: command requests are retained; deletion is not part of this design';
 end
 $$;
 
-drop trigger if exists trg_command_requests_retention_guard on command_requests;
-create trigger trg_command_requests_retention_guard
+drop trigger if exists trg_command_requests_retained on command_requests;
+create trigger trg_command_requests_retained
     before delete on command_requests
-    for each row execute function command_requests_retention_guard();
+    for each row execute function command_requests_retained();
+
+drop trigger if exists trg_command_requests_retained_truncate on command_requests;
+create trigger trg_command_requests_retained_truncate
+    before truncate on command_requests
+    for each statement execute function command_requests_retained();
 
 -- 4. Identity and outcome are written once ----------------------------------------
 create or replace function command_requests_guard() returns trigger
@@ -369,13 +366,10 @@ declare
 begin
     -- A deferred trigger sees the row as of its event; read the row as the
     -- transaction leaves it.
-    select result, completed_at, created_at into final from command_requests where id = new.id;
+    select result, completed_at into final from command_requests where id = new.id;
     if found and (final.result is null or final.completed_at is null) then
         raise exception using errcode = 'integrity_constraint_violation',
             message = 'M-01: a command request must record its outcome in the transaction that claims it';
-    end if;
-    if found and command_request_commit_state(final.created_at, clock_timestamp()) <> 'valid' then
-        raise exception using errcode = 'P4E04', message = 'request_commit_deadline';
     end if;
     return null;
 end
@@ -386,6 +380,112 @@ create constraint trigger trg_command_requests_completed
     after insert or update on command_requests
     deferrable initially deferred
     for each row execute function command_requests_completed();
+
+-- 6. One identity on every path that returns or acknowledges an outcome --------------
+-- The command's own transaction calls command_request_claim after
+-- authorize_current and before any operational lock. A conflicting insert
+-- waits on the unique key for an in-flight original; after it commits, the
+-- stored identity is compared before anything is returned.
+create or replace function command_request_claim(
+    p_account_id integer, p_request_id uuid, p_command text, p_hash_version smallint, p_request_hash bytea,
+    p_aggregate_type text, p_aggregate_id bigint)
+returns table (request_state text, claim_id bigint, recorded_result jsonb)
+language plpgsql as $$
+declare
+    existing command_requests;
+begin
+    insert into command_requests (account_id, request_id, command, hash_version, request_hash,
+                                  aggregate_type, aggregate_id)
+    values (p_account_id, p_request_id, p_command, p_hash_version, p_request_hash, p_aggregate_type, p_aggregate_id)
+    on conflict (account_id, request_id) do nothing
+    returning id into claim_id;
+    if claim_id is not null then
+        request_state := 'claimed';
+        return next;
+        return;
+    end if;
+    select * into strict existing from command_requests cr
+     where cr.account_id = p_account_id and cr.request_id = p_request_id;
+    if existing.command is distinct from p_command
+       or existing.aggregate_type is distinct from p_aggregate_type
+       or existing.aggregate_id is distinct from p_aggregate_id then
+        raise exception using errcode = 'P4E05', message = 'request_id_reused';
+    end if;
+    if existing.kind = 'closed' then
+        raise exception using errcode = 'P4E06', message = 'request_closed';
+    end if;
+    if existing.hash_version is distinct from p_hash_version
+       or existing.request_hash is distinct from p_request_hash then
+        raise exception using errcode = 'P4E05', message = 'request_id_reused';
+    end if;
+    request_state := 'replay';
+    claim_id := existing.id;
+    recorded_result := existing.result;
+    return next;
+end
+$$;
+
+-- Close: resolves an unresolved id without content. It is admitted at any
+-- age after issue and returns an outcome only for the same identity.
+create or replace function command_request_close(
+    p_account_id integer, p_request_id uuid, p_command text, p_aggregate_type text, p_aggregate_id bigint)
+returns table (request_state text, recorded_result jsonb)
+language plpgsql as $$
+declare
+    inserted_id bigint;
+    existing command_requests;
+begin
+    insert into command_requests (account_id, request_id, command, kind, aggregate_type, aggregate_id,
+                                  result, completed_at)
+    values (p_account_id, p_request_id, p_command, 'closed', p_aggregate_type, p_aggregate_id,
+            jsonb_build_object('closed', true), clock_timestamp())
+    on conflict (account_id, request_id) do nothing
+    returning id into inserted_id;
+    if inserted_id is not null then
+        request_state := 'closed';
+        recorded_result := jsonb_build_object('closed', true);
+        return next;
+        return;
+    end if;
+    select * into strict existing from command_requests cr
+     where cr.account_id = p_account_id and cr.request_id = p_request_id;
+    if existing.command is distinct from p_command
+       or existing.aggregate_type is distinct from p_aggregate_type
+       or existing.aggregate_id is distinct from p_aggregate_id then
+        raise exception using errcode = 'P4E05', message = 'request_id_reused';
+    end if;
+    request_state := case when existing.kind = 'closed' then 'already_closed' else 'committed' end;
+    recorded_result := existing.result;
+    return next;
+end
+$$;
+
+-- Lookup: read-only. 'no_record' is not proof of non-execution (an original
+-- may still be in flight); only close gives a definitive answer.
+create or replace function command_request_lookup(
+    p_account_id integer, p_request_id uuid, p_command text, p_aggregate_type text, p_aggregate_id bigint)
+returns table (request_state text, recorded_result jsonb)
+language plpgsql stable as $$
+declare
+    existing command_requests;
+begin
+    select * into existing from command_requests cr
+     where cr.account_id = p_account_id and cr.request_id = p_request_id;
+    if not found then
+        request_state := 'no_record';
+        return next;
+        return;
+    end if;
+    if existing.command is distinct from p_command
+       or existing.aggregate_type is distinct from p_aggregate_type
+       or existing.aggregate_id is distinct from p_aggregate_id then
+        raise exception using errcode = 'P4E05', message = 'request_id_reused';
+    end if;
+    request_state := case when existing.kind = 'closed' then 'closed' else 'committed' end;
+    recorded_result := existing.result;
+    return next;
+end
+$$;
 ```
 
 ### 3.3 Rollback (default: retain the table)
@@ -404,6 +504,8 @@ Because the forward script is idempotent, re-applying it is then a no-op. The re
 ### 3.4 Rollback (destructive; only with written owner approval)
 
 Dropping the table also removes its foreign-key triggers on `app_users`, which needs **`ACCESS EXCLUSIVE` on `app_users`** (measured, R1). While that lock is held, every command's account check waits. The script therefore takes both tables at once, `NOWAIT`, never upgrading from a weaker lock, and within the same bounded budget. Run it only when no requests are in flight, and only once no pre-drop request ID can still be accepted: at least **25 hours** after the application rollback (the acceptance window plus margin).
+
+**Revision 5 consequence.** The ledger is the only record that resolves an unresolved request ID. After a drop, close and lookup can no longer distinguish "executed" from "never executed" for any pre-drop ID: a re-created ledger would close such an ID as "not executed" even if it ran. The destructive rollback therefore requires every client to discard pre-drop pending operations into **operator review** (section 4.1), never close. The `TRUNCATE` trigger does not block `DROP TABLE`. This rollback remains owner-approved only.
 
 <!-- m01:rollback-drop -->
 ```sql
@@ -451,10 +553,11 @@ drop table if exists command_requests;
 drop function if exists command_requests_guard();
 drop function if exists command_requests_completed();
 drop function if exists command_requests_stamp();
-drop function if exists command_requests_retention_guard();
+drop function if exists command_request_claim(integer, uuid, text, smallint, bytea, text, bigint);
+drop function if exists command_request_close(integer, uuid, text, text, bigint);
+drop function if exists command_request_lookup(integer, uuid, text, text, bigint);
+drop function if exists command_requests_retained();
 drop function if exists command_request_window_state(timestamptz, timestamptz);
-drop function if exists command_request_close_window_state(timestamptz, timestamptz);
-drop function if exists command_request_commit_state(timestamptz, timestamptz);
 drop function if exists command_request_issued_at(uuid);
 delete from schema_migrations where filename = 'command_request_ledger_migration.sql';
 commit;
@@ -483,7 +586,7 @@ Before transmitting any of the three covered commands, the client durably record
 
 The states are **submitting**, **outcome unknown**, **committed**, **definitively refused**, **expired with outcome**, and **expired without recoverable outcome**. A network error, timeout, tab refresh, remount, dialog closure or supported same-account sign-in recovery leaves an unresolved record in **outcome unknown**; UI state must not mint a replacement ID for it. First try an authorized, account-scoped, read-only lookup by ID and original command. It is offered only for a locally retained pending record with its original client fingerprint, returns only the recorded result and status, and performs current-account authorization before reading the ledger. The server also checks the stored command; it never returns another account's outcome. If a committed result exists, show it, mark **committed** (or **expired with outcome**) and make no write. If no result exists and the ID is still valid, allow an **exact retry with the same ID** only after the operator re-enters or reselects the original inputs and the new client fingerprint equals the persisted one; the server still compares its canonical hash on replay. A file must be reselected and rehashed; no file bytes are retained. A mismatch cannot reuse the ID.
 
-After expiry, the command endpoint always returns `request_expired` and never executes or replays. The separate read-only lookup may return a retained outcome for up to seven days; it cannot extend the write window. If no outcome is retained (including after purge), show **expired without recoverable outcome** and direct the operator to the authorized load, document, communication and audit views for manual reconciliation. Do not offer an automatic retry or silently create a new ID. An intentional new execution requires a separate, explicit operator action after reviewing the existing business record; it receives a fresh ID and is labeled as a new action, not a retry. The operator can explicitly resolve an unknown record after reconciliation; dialog closure and form reload are not resolution.
+After expiry, the command endpoint always returns `request_expired` and never executes or replays. The separate read-only lookup may return a retained outcome at any later time (revision 5 retains every row); it cannot extend the write window. If no outcome is retained (including after purge), show **expired without recoverable outcome** and direct the operator to the authorized load, document, communication and audit views for manual reconciliation. Do not offer an automatic retry or silently create a new ID. An intentional new execution requires a separate, explicit operator action after reviewing the existing business record; it receives a fresh ID and is labeled as a new action, not a retry. The operator can explicitly resolve an unknown record after reconciliation; dialog closure and form reload are not resolution.
 
 Web uses first-party same-origin persistence for this minimal record. Temporary governed Streamlit callers need equivalent first-party browser persistence before M-01 is enabled for them; `st.session_state` alone cannot meet refresh or sign-in recovery. The implementation must test both clients across refresh, remount, dialog close, sign-out and same-account sign-in. The account-scoped lookup is limited to these three covered commands and does not authorize a business mutation.
 
@@ -496,8 +599,12 @@ A read-only lookup cannot see an original that is still executing: its claim is 
   - if the original commits, the close inserts nothing and returns the original's outcome, so the operation is **committed**;
   - if the original rolls back or never arrived, the closed row commits, and the operation is **closed (not executed)**.
 - **A closed ID can never execute.** An original that arrives later conflicts with the closed row, and the command returns **409 `request_closed`** with zero writes (probe F).
-- **Close window.** Closing is admitted until **issue + 25 hours**, one hour beyond command admission, so it can still serialize with an original admitted just before 24 hours. That original must commit within one hour of admission (`P4E04`), so after issue + 25 hours no original can still be executing.
-- **After issue + 25 hours,** the read-only lookup alone decides. A committed or closed row gives a definitive answer. "No retained row" means no definitive proof remains: the ID may have been purged. That leads to operator review, as in revision 3.
+- **Close window (revision 5).** Closing is admitted **at any age** after issue; only the 5-minute future skew applies. It needs no time bound, because it serializes with an in-flight original on the unique key, however long that original runs. *(Revision 4 bounded it at issue + 25 hours.)* Closing was admitted until **issue + 25 hours**, one hour beyond command admission, so it can still serialize with an original admitted just before 24 hours. That original must commit within one hour of admission (`P4E04`), so after issue + 25 hours no original can still be executing.
+- **Lookup is never proof of non-execution.** `no_record` may mean an original is still in flight, so only close gives a definitive answer, at any time. Ledger rows are retained, so a committed or closed row is always found.
+- **Identity on every path (revision 5).** Close, repeated close, lookup and replay compare the stored `(command, aggregate_type, aggregate_id)`.
+  - A different command or load gets `P4E05` (422 `request_id_reused`), with nothing returned or written; this holds after waiting for a concurrent original too.
+  - A repeated close with the same identity returns `already_closed`.
+  - A command claim on a closed ID with the same identity gets `P4E06` (409 `request_closed`).
 
 **Lifecycle states (revision 4)** add **closed (not executed)** to revision 3's states.
 - **From outcome unknown,** the client tries the lookup first. Then, while the ID is still valid, either an exact retry (inputs re-entered and the fingerprint matches) or, at the operator's choice, **close**.
@@ -551,8 +658,8 @@ COMMIT                                                          -- all of 1-5, o
 - **No deadlock.** The waiter holds only the account's `FOR SHARE` row lock and its uncommitted ledger tuple. The first transaction never needs either exclusively, because no command writes `app_users`.
 - **Refusals are not recorded.** A refusal (403, 404, 409, 422) or error rolls everything back, ledger row included. A retry with the same ID re-evaluates under the current account and state. With M-02 a 409 stays a 409, because revisions only grow. Recording refusals is not proposed (D9).
 - **Authorization precedes replay.** A disabled account, or one whose role lost the permission, gets 403 even for a recorded request ID, because step 1 runs first.
-- **Closed IDs.** If the conflicting row is `kind = 'closed'`, the command returns 409 `request_closed` and writes nothing. A closed ID is never replayed as a success and never executed.
-- **Commit deadline.** The completion trigger refuses a commit later than admission + 1 hour (`P4E04`). The command maps it to a retryable 503 with nothing written; a retry of the same ID within the window is then admitted afresh.
+- **Closed IDs and identity.** `command_request_claim` compares the stored identity first: a different command or load gets 422 `request_id_reused` (`P4E05`). A closed row of the same identity gets 409 `request_closed` (`P4E06`). Nothing is written either way. A closed ID is never replayed as a success and never executed.
+- *(superseded in revision 5)* There is no commit deadline. An admitted claim may commit whenever its transaction ends, and no safety property depends on transaction lifetime or on when a deferred check runs. The completion check depends only on data, so firing it early on a claim without an outcome fails at once (Y1).
 - **Two-permission command.** `mark_load_ready_to_dispatch` retains both current-account permission checks before the claim or replay; a previously issued session cannot replay after losing either capability.
 - **The account is enforced by the key.** Another account cannot reach the row at all. A session whose `account_id` is not an integer is refused in step 1 (PR #40 `SESSION_NOT_BOUND`).
 
@@ -623,7 +730,7 @@ Handler outcome classification (D4 approved; processor change only, no DDL, sinc
 | A different account signs in on the same device | Its UI hides the first account's pending operation; the server refuses lookup or retry under that account; minimal local metadata remains available for the original account's recovery |
 | An unresolved upload is re-opened after refresh | No bytes or filename are persisted. Lookup is attempted first; if no outcome and still within the window, a reselected file must match the original fingerprint before the same ID is retried |
 | The ID has expired while its ledger row remains | Command returns `request_expired` with zero writes; authorized read-only lookup returns its original outcome |
-| The ID has expired and the row was purged | Command returns `request_expired`; lookup reports outcome unavailable; operator reviews business and audit records before a separately labeled new action |
+| The ID has expired and no row exists | The command returns `request_expired`; lookup returns `no_record` (not proof); **close** gives the definitive answer: the retained committed outcome, or `closed` (revision 5: rows are never purged) |
 | Two intentional same-text SMS requests share sender, recipient and send-date filters | Both are distinct ledger and outbox events. Provider candidates alone cannot choose which SID belongs to either; both uncertain records remain unresolved until request-specific or manual evidence resolves them |
 | Twilio times out after possible acceptance and the worker restarts | Event becomes `uncertain`; no automatic second send. Reconciliation either proves a unique request-specific association, records a manual resolution, or leaves it uncertain |
 | Operator intentionally resends after reviewing an uncertain event | A fresh ID and event are created; the original event remains auditable and is not silently marked delivered |
@@ -631,6 +738,27 @@ Handler outcome classification (D4 approved; processor change only, no DDL, sinc
 Customer email (LC-07) will use the same layers. An SMTP timeout after `DATA` is `uncertain`, reconciled through the sent message's `Message-ID` in the sent folder.
 
 ### 4.7 Retention, purge safety, privacy and storage
+
+**Revision 5 recommendation (R5-D1): retain every ledger row in the MVP.** There is no automatic purge; `DELETE` and `TRUNCATE` are refused by triggers (K1, K2). Three designs were evaluated against the requirement that nothing may depend on a maximum transaction lifetime:
+
+| | **A. Retain, no purge (recommended MVP)** | B. Purge to tombstones after N days | C. Revision 4: commit deadline + 7-day purge |
+| --- | --- | --- | --- |
+| Safety assumption | None | None, if the tombstone keeps the full identity and the unique key | A maximum transaction lifetime, enforced by a deferred check that `SET CONSTRAINTS` defeats (R5-1b) |
+| Close definitive at any age | Yes, the row is always there | Yes, if close and claim consult the tombstone | No: bounded at issue + 25 h; after a purge, a close could report "not executed" for an executed request |
+| Expired ID revived | Never (window, and no deletion) | Never | Never, but only if the guard's lifetime bound held |
+| Mechanics | Append-only table, two triggers | A compaction job keeping key and identity, nulling the outcome; an extra state everywhere | Deadline trigger, delete guard, purge job |
+| Storage | Grows: 422 bytes per row measured; about 31 MB a year nominal, 92 MB at peak (estimated) | About 95 to 150 bytes per row after compaction | Bounded: about 0.6 to 1.8 MB |
+| Rejected because | n/a | Complexity for little benefit at this volume; a future option | Unsound (R5-1) |
+
+**Why A is safe without a lifetime bound:**
+- **Command claims expire.** A command claim is refused after issue + 24 hours at the database's admission instant, whatever the transaction's age.
+- **Close needs no time bound.** It is admitted at any age and waits on the unique key for any in-flight original, so its answer never depends on time.
+- **No row disappears.** So "no row" plus a successful close always means "never executed", and a committed row is always found.
+- **No timing escape.** The deferred completion check enforces only data (an outcome is present), so evaluating it early cannot bypass anything (Y1).
+
+**Growth and review.** At the estimated volume, ten years is about 0.3 GB at nominal volume. Revisit when the table passes an agreed size (proposed: 1 GB) or after twelve months, whichever comes first. Any future purge is a **separate, owner-approved design** that must keep close definitive (for example option B), with its own migration review.
+
+*(Superseded in revision 5:)* the revision 2 to 4 design below (expiration, 7-day purge, 25-hour delete guard) is kept for the review trail.
 
 **The requirement.** Purging a ledger row must never make its request ID valid again. Two designs meet it:
 
@@ -663,7 +791,8 @@ Storage alone does not decide this: both are small at CaliTrans's volume (measur
 
 | Retention | Nominal (200/day) | Peak (600/day) |
 | --- | --- | --- |
-| Ledger, 7 days | 0.59 MB | 1.8 MB |
+| **Ledger, retained (revision 5), per year** | **30.8 MB** | **92.4 MB** |
+| Ledger, 7 days (revision 2 to 4) | 0.59 MB | 1.8 MB |
 | Ledger, 30 days (for comparison) | 2.5 MB | 7.6 MB |
 | Tombstones, per year (not recommended) | 6.9 MB | 20.8 MB |
 
@@ -672,7 +801,7 @@ Storage alone does not decide this: both are small at CaliTrans's volume (measur
 - **Never stored:** message bodies, phone numbers, email addresses, filenames, file content, tokens.
 - **Plain hash:** a plain hash is sufficient (section 4.2).
 - **Backups:** the ledger lives in the same database, so a restore keeps it consistent with the operational rows it describes. Because new claims depend on the ID's age at admission, a restore cannot revive an ID older than 24 hours either. A restored ledger may no longer contain a recent committed outcome; recovery must report that uncertainty rather than mint a replacement ID automatically.
-- **Account deletion** is refused while rows exist (`ON DELETE RESTRICT`, D7). Accounts are deactivated, not deleted; deletion becomes possible 7 days after the account's last covered request.
+- **Account deletion** is refused while rows exist (`ON DELETE RESTRICT`, D7). With retained rows (revision 5), an account that ever made a covered request is deactivated, never deleted, which matches today's practice.
 
 ### 4.8 Event identities for legitimate repeated actions (D10)
 
@@ -741,7 +870,7 @@ PR #41's lessons, applied:
    - `claim_or_replay(conn, actor, request_id, command, hash, aggregate)`;
    - `record_outcome(conn, claim, result)`.
 
-   Add the **close** operation (section 4.1, revision 4), with tests for an in-flight original that commits or rolls back, a late original after close (409 `request_closed`), the close window at issue + 25 hours, and authorization before close. Add an account-scoped **read-only** outcome lookup for the three covered commands. It authorizes the current account and command permission before reading, checks the original command, returns only retained result metadata, and cannot claim or execute. It may answer an expired ID but cannot extend the write window. Test unauthorized, mismatched-account, expired-retained and expired-purged cases.
+   Add the database functions `command_request_claim`, `command_request_close` and `command_request_lookup` (section 3.2, part 6), and the API **close** and **lookup** operations over them. Tests: an in-flight original that commits or rolls back; identity mismatch on every path, including after waiting; a repeated close; a late original after close (`P4E06`); close at any age; authorization before close and lookup.
 
    Also add the 422 mappings in `api/errors.py`, and a small UUIDv7 generator for the web (`web/lib/state/`), with no new dependency. Tests:
    - unit tests for canonicalization (exact BIGINTs, NFC, refused floats, sorted keys, golden vectors);
@@ -756,7 +885,7 @@ PR #41's lessons, applied:
    Each comes with replay, mismatch, concurrency, authorization-before-replay, BIGINT, zero-write and pending-operation recovery tests, including dialog closure, refresh, remount and supported same-account sign-in recovery.
 4. **Event identities (D10, no M-01).** Replace the four `time_bucketed_key` uses with the revision-bound keys in section 4.8. Tests: repeated legitimate changes inside five minutes all emit; a refused retry emits nothing.
 5. **Delivery guarantees (D4 approved).** Processor classification (G3), `uncertain` and `delivery_unknown` statuses, an operator list, and provider lookup that treats Twilio list-filter matches as candidates only. Require request-specific correlation before assigning a SID automatically; otherwise retain uncertainty for an audited manual decision. Re-check Twilio's message-create and callback documentation first (D5). Any callback-based correlation mechanism needs its own approval and tests. This must be in place before SMS is enabled in production.
-6. **Retention purge job.** Daily, 7-day horizon, batched; it never needs to bypass the guard.
+6. *(Removed in revision 5)* There is no retention purge job in the MVP. Monitor the table size; a purge is a future, separately approved design (section 4.7).
 7. **Certification.** PostgreSQL 16 and 17.12 full partitioned runs; focused ledger concurrency; web and Streamlit regressions; live browser to FastAPI; exact-head CI; independent review.
 
 ## 7. Acceptance criteria
@@ -778,10 +907,10 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 | A11 | Attach: a replay stages no file; a concurrent loser's staged file is removed; one document and one finalize event per request |
 | A12 | EI-1A create-load, movement approval and customer confirmation retries behave exactly as before (existing suites unchanged and green) |
 | A13 | The migration: forward is idempotent; bounded refusal (55P03, nothing created) against an account writer; commands are not blocked by it; rollback (retain) and rollback (drop) as in sections 3.3 and 3.4; the drop refuses rather than queues; re-application succeeds |
-| A14 | A committed claim without an outcome is impossible; identity and outcome immutability; account deletion refused while rows exist; retention purge deletes by age |
+| A14 | A committed claim without an outcome is impossible; identity (including command and aggregate) and outcome immutability; account deletion refused while rows exist; `DELETE` and `TRUNCATE` refused (revision 5) |
 | A15 | The record-sync test keeps sections 3.2 to 3.4 identical to the migration file; exact-head hosted CI green; independent review by a session that did not write it |
 | A16 | Expiration: the database `BEFORE INSERT` trigger stamps one `clock_timestamp()` admission instant and checks UUIDv7 first. A claim later than issue + 24 h gets `P4E01` / 422 `request_expired`; one earlier than issue - 5 min gets `P4E02` / 422 `request_clock_skew`; non-v7 gets `P4E03` / 422. These happen before conflict lookup and write nothing, **whether or not a row still exists**. Both bounds are inclusive, with adjacent milliseconds refused. A transaction or authorization begun before expiry cannot claim afterward; an admitted claim can finish afterward (E1 to E9) |
-| A17 | Purge safety: no row can be deleted before `issued_at + 25 h` (P1). After the 7-day purge, retrying any purged ID gets `request_expired`, never a new execution. An authorized read-only lookup may return a retained expired outcome but never executes a command; after purge it reports unavailable |
+| A17 | No revival: a command claim after issue + 24 h is refused at the admission instant whatever the transaction's age. Rows are never deleted or truncated, so a retry of any old ID gets `request_expired` and close or lookup still find its row (revision 5) |
 | A18 | `created_at` is the server's actual claim-admission `clock_timestamp()` and `issued_at` comes from the ID, whatever the client sends (E5) |
 | A19 | Delivery: one committed ready-to-dispatch request makes exactly one provider call in the success path. A timeout, 5xx or reclaimed event becomes `uncertain` with no automatic second call. A definitive refusal is terminal. Connection-refused is retried. A SID is associated automatically only with unambiguous request-specific evidence; sender/recipient/date/body matches are candidates only. Manual resolution is audited. A resend is a new request |
 | A20 | Event identities: A→B, B→A, A→B status changes within five minutes emit three `load.status_changed` events (likewise for the other three keys). A refused or replayed request emits none |
@@ -789,8 +918,9 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 | A22 | Unresolved IDs survive dialog closure, refresh, remount and supported same-account sign-in recovery, bound to immutable account ID, command and original client payload fingerprint. A different account's UI does not show them and its lookup is refused; no browser-persisted document or communication content |
 | A23 | Recovery tries the authorized read-only outcome lookup first. A retained expired result is viewable without execution; an expired or purged request cannot be retried. If no outcome exists while valid, the same ID is retried only after re-entry or file reselection proves the original fingerprint. An intentional new action has a visibly separate confirmation and fresh ID |
 | A24 | Two identical legitimate SMS sends yield two internal events. Ambiguous provider candidates cannot be assigned to either request; both stay uncertain until request-specific or audited manual evidence resolves them. Worker restart never triggers an automatic second send for an uncertain event |
-| A26 | Commit deadline: a claim admitted within the window but committing later than admission + 1 h fails at commit with `P4E04` and leaves no row or business write. A claim admitted before issue + 24 h and committing within its hour succeeds. The pure predicate's bounds are inclusive at exactly + 1 h |
-| A27 | Close: within issue + 25 h it waits for an in-flight original. If the original commits, the close returns that outcome and records nothing; if it rolls back, the close records `closed`. A late original after close gets 409 `request_closed` with zero writes. A close after issue + 25 h gets 422 `request_expired`. Authorization (both permissions for ready-to-dispatch) precedes it. A closed ID is never replayed as success |
+| A26 | No transaction-lifetime assumption (revision 5): no commit deadline exists; firing deferred checks early cannot bypass anything (Y1, Y2); close admitted 30 h and 30 days after issue (I8) still serializes with an in-flight original (I9 to I11, R5-1c) |
+| A27 | Close: admitted at any age after issue, it waits for an in-flight original. Same identity committed: returns that outcome, records nothing. Original rolled back: records `closed`. A late original: same identity gets 409 `request_closed` (`P4E06`), another gets `P4E05`; zero writes. Authorization (both permissions for ready-to-dispatch) precedes it |
+| A29 | Command identity (revision 5): claim and replay, close, repeated close and lookup each return or acknowledge an outcome only when the stored `(command, aggregate_type, aggregate_id)` equals the request's. A different command or load gets `P4E05`, with nothing disclosed or written, including when close waited for a concurrent original that then committed under another command (I2 to I7, I10; R5-2a to R5-2d; contract S12 to S14) |
 | A28 | SMS evidence: a SID already associated with another message cannot be assigned (unique index). A missing provider match changes no state. Every operator resolution records actor, time and evidence. A reclaimed `processing` event becomes `uncertain`, never `pending` |
 | A25 | The ready-to-dispatch command checks both current `LOAD_READY_TO_DISPATCH` and `DRIVER_MESSAGE_SEND` permissions before claim, read-only outcome lookup or replay |
 
@@ -800,10 +930,10 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 | --- | --- | --- | --- |
 | D1 | Architectural direction (sections 3 and 4) | **Approved, subject to independent design review** | Draft design PR for review; nothing implemented |
 | D2 | Request ID transport | **Body field `request_id`** | Section 4.1 |
-| D3 | Retention | **Modify the retention design** | Section 4.7: enforceable expiration (24 h window, 5 min skew, 25 h delete guard), 7-day retention, no tombstones; storage measured and estimated |
+| D3 | Retention | **Modify the retention design** | Section 4.7: enforceable expiration (24 h window, 5 min skew, 25 h delete guard), 7-day retention, no tombstones; storage measured and estimated. **Revision 5 proposes superseding the 7-day retention and 25-hour guard with retention without purge (R5-D1)** |
 | D4 | Uncertain SMS delivery reconciliation | **Approved** | Section 4.6, G3 to G5; implementation step 5, before SMS is enabled in production |
 | D5 | Provider idempotency | **Verify Twilio before relying on it** | Verified at documentation level 2026-12-29: no idempotency key for message create, so the design does not rely on one; re-check before step 5 |
-| D6 | Rollback | **Preserve the ledger by default** | Section 3.3; the drop rollback (3.4) needs separate written approval and waits at least 25 h |
+| D6 | Rollback | **Preserve the ledger by default** | Section 3.3. The drop rollback (3.4) needs separate written approval; with a retained ledger, a drop sends every pre-drop pending operation to operator review |
 | D7 | Accounts with ledger records | **Restrict deletion** | `ON DELETE RESTRICT` (L7) |
 | D8 | Scope | **Three commands** | Section 2 |
 | D9 | What is recorded | **Committed outcomes only** | Section 4.3 |
@@ -814,8 +944,10 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 - approval to add the migration to `MIGRATION_ORDER` (implementation step 1);
 - owner approval of the account-scoped, read-only retained-outcome lookup and the client persistence approach for governed Streamlit callers; both remain within the three-command scope;
 - owner approval of any provider callback correlation mechanism before its use; otherwise uncertain SMS outcomes require audited manual reconciliation;
-- **N1** (revision 4): approve the one-hour commit deadline (`P4E04`);
-- **N2** (revision 4): approve the close operation and its `kind = 'closed'` row, within the three-command scope;
+- *(superseded)* **N1** (revision 4): the one-hour commit deadline, removed in revision 5;
+- **R5-D1** (revision 5): approve **retaining all ledger rows without automatic purge** for the MVP, append-only. This supersedes the 7-day retention and 25-hour guard accepted under D3. Review at 1 GB or 12 months; any purge is a separate design;
+- **R5-D2** (revision 5): approve the identity rule. Every row stores `(command, aggregate_type, aggregate_id)` (`NOT NULL`, immutable), and every outcome-returning path compares it in the database (`P4E05` on mismatch);
+- **N2** (revision 4, amended in revision 5): approve the close operation and its `kind = 'closed'` row, admitted at any age after issue and identity-checked, within the three-command scope;
 - **N3** (revision 4): approve the partial unique index on `dispatch_messages (provider, provider_message_id)` in implementation step 5. That is a change outside the M-01 table, so it needs its own migration review then;
 - a re-check of Twilio's documentation before the delivery work (step 5).
 
@@ -839,5 +971,23 @@ The probe results below are from disposable PostgreSQL 17.12 (`probe_m01_admissi
 | P2-03 | Unambiguous correlation only; candidates are evidence, not proof | Body match marked delivered | Closed | Closed, plus one SID per message and absence proves nothing | Contract R1 to R5, R8, R9 |
 | P2-03 | At most one automatic send after uncertain acceptance | Designed (reclaim → `uncertain`) | Designed | Same, with the write-ahead claim made explicit | Contract R6, R7 |
 | P2-03 | No reliance on Twilio idempotency | Not relied on | Not relied on | Not relied on (D5, documentation) | Section 4.6 |
+
+## 10. R5 closure (review of `a661a7d`)
+
+These results are from disposable PostgreSQL 17.12, and at revision 5 also 16.15 (`probe_m01_r5.py` against each revision's embedded SQL, results in `r5_probes.txt`). The validator passes 45 of 45 on both versions (`validation_r5_pg17.txt`, `validation_r5_pg16.txt`), and the contract model passes 24 scenarios (`contract_scenarios_result.txt`).
+
+| Finding | Probe | `a661a7d` (revision 4) | Revision 5 |
+| --- | --- | --- | --- |
+| R5-1 | R5-1a: commit past the deadline, check at commit | Refused `P4E04` (the deadline works only when the check runs at commit) | No deadline exists; nothing relies on one |
+| R5-1 | R5-1b: the same after `SET CONSTRAINTS ALL IMMEDIATE` | **Committed: bypass** | Nothing to bypass (Y1, Y2) |
+| R5-1 | R5-1c: close an unresolved ID 30 h after issue | **Refused `P4E01`**: resolution relied on the deadline | Admitted; closes (I8); waits for in-flight originals at any age (I9 to I11) |
+| R5-1 | R5-1d: delete a committed row | Refused only before issue + 25 h; purged later by design | Refused always; `TRUNCATE` refused (K1, K2) |
+| R5-2 | R5-2a: close under another command, committed row | **Returned the other command's outcome** | `P4E05` |
+| R5-2 | R5-2b: close, same command, another load | **Returned the outcome** | `P4E05` |
+| R5-2 | R5-2c: repeated close under another command | **Acknowledged "already closed"** | `P4E05` |
+| R5-2 | R5-2d: close waiting for a concurrent original of another command | **Waited, then returned its outcome** | Waits, then `P4E05` (I10) |
+| control | R5-2e, R5-2f: matching identity | Committed outcome; already closed | Same |
+
+The P2 closure in section 9 is preserved. Revision 4's rows that rely on the deadline (P2-01 "guard sound") and on the 25-hour close window are superseded by R5-1, and the identity rule strengthens P2-02's close.
 
 Separately tracked, unchanged by this design: LC-08-SCHEMA-01, AUTH-READ-01, the remaining static coverage guard P3, backup restoration, and the legacy Streamlit inbox bypass.
