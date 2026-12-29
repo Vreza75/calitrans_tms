@@ -46,7 +46,20 @@ def rollback_statements() -> list[str]:
     start = lines.index("-- begin;") + 1
     end = lines.index("-- commit;")
     body = "\n".join(line[3:] if line.startswith("-- ") else line[2:] for line in lines[start:end])
-    return [statement.strip() for statement in body.split(";") if statement.strip()]
+    # Split on ";" outside $$-quoted bodies (the R3 lock block is a DO block).
+    statements, current, quoted = [], [], False
+    for part in body.split("$$"):
+        if quoted:
+            current.append("$$" + part + "$$")
+        else:
+            pieces = part.split(";")
+            current.append(pieces[0])
+            for piece in pieces[1:]:
+                statements.append("".join(current))
+                current = [piece]
+        quoted = not quoted
+    statements.append("".join(current))
+    return [statement.strip() for statement in statements if statement.strip()]
 
 
 def rollback(engine) -> None:
@@ -303,7 +316,8 @@ def _wait_until_waiting_on_a_lock(engine, application_name, timeout=20.0):
     while time.monotonic() < deadline:
         with engine.connect() as conn:
             if conn.execute(text(
-                "select count(*) from pg_stat_activity where application_name = :n and wait_event_type = 'Lock'"
+                "select count(*) from pg_stat_activity where application_name = :n"
+                " and (wait_event_type = 'Lock' or wait_event = 'PgSleep')"  # R3: it backs off holding nothing
             ), {"n": application_name}).scalar_one():
                 return
         time.sleep(0.05)

@@ -1,0 +1,40 @@
+# R3 reproduction: tests/integration/operations_inbox/test_m02_lock_order.py (added in this closure)
+# against database/row_revision_migration.sql as committed at 658898efa88f39e9ad44a58eebae4c0f66a92935
+# PostgreSQL 17.12, disposable cluster, synthetic data; deadlock_timeout default (1 s)
+# command: PGBIN=/opt/pg17-12/bin PGMAJOR=17 bash pg_run_cmd_v.sh . python -m pytest -q -rA tests/integration/operations_inbox/test_m02_lock_order.py
+
+PASSED tests/integration/operations_inbox/test_m02_lock_order.py::test_l4_other_table_orders_do_not_deadlock_either[loads]
+PASSED tests/integration/operations_inbox/test_m02_lock_order.py::test_l5_writers_arriving_during_migration_wait_then_see_a_fresh_revision
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l1_link_holding_intake_then_forward_migration
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l2_link_holding_intake_then_rollback
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l3_fresh_forward_migration_overlapping_an_intake_then_loads_writer
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l4_other_table_orders_do_not_deadlock_either[order_intake_drafts]
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l6_bounded_clean_refusal_changes_nothing[forward]
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l6_bounded_clean_refusal_changes_nothing[rollback]
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l7_no_deadlock_under_mixed_order_writers_across_migration_cycles
+7 failed, 2 passed, 1 warning in 22.40s
+
+# first error of each failure
+______________ test_l1_link_holding_intake_then_forward_migration ______________
+E       AssertionError: OperationalError('(psycopg2.errors.DeadlockDetected) deadlock detected
+E         DETAIL:  Process <pid> waits for AccessExclusi...sShareLock on relation 16449 of database 16384; blocked by process <pid>.
+__________________ test_l2_link_holding_intake_then_rollback ___________________
+E       AssertionError: OperationalError('(psycopg2.errors.DeadlockDetected) deadlock detected
+E         DETAIL:  Process <pid> waits for AccessExclusi...sShareLock on relation 16449 of database 16384; blocked by process <pid>.
+___ test_l3_fresh_forward_migration_overlapping_an_intake_then_loads_writer ____
+E       AssertionError: {'code': 1}
+E       assert 1 == 0
+____ test_l4_other_table_orders_do_not_deadlock_either[order_intake_drafts] ____
+E           AssertionError: ('m02_forward', OperationalError('(psycopg2.errors.DeadlockDetected) deadlock detected
+E             DETAIL:  Process <pid> waits f...ShareLock on relation 16538 of database 16384; blocked by process <pid>.
+____________ test_l6_bounded_clean_refusal_changes_nothing[forward] ____________
+E       assert ('M-02' in "(psycopg2.errors.LockNotAvailable) canceling statement due to lock timeout\n\n[SQL: -- row_revision_migration.sql  (M... filename = 'row_revision_migration.sql';\n-- commit;\n]\n(Background on this error at: h
+E        +  where "(psycopg2.errors.LockNotAvailable) canceling statement due to lock timeout\n\n[SQL: -- row_revision_migration.sql  (M... filename = 'row_revision_migration.sql';\n-- commit;\n]\n(Background on this error at: https://s
+___________ test_l6_bounded_clean_refusal_changes_nothing[rollback] ____________
+E       AssertionError: assert ('M-02' in '(psycopg2.errors.LockNotAvailable) canceling statement due to lock timeout\n\n[SQL: lock table loads, order_intake, order_intake_drafts in access exclusive mode]\n(Background on this error at: 
+E        +  where '(psycopg2.errors.LockNotAvailable) canceling statement due to lock timeout\n\n[SQL: lock table loads, order_intake, order_intake_drafts in access exclusive mode]\n(Background on this error at: https://sqlalche.me/e/20
+____ test_l7_no_deadlock_under_mixed_order_writers_across_migration_cycles _____
+E       AssertionError: ['drafts_intake_loads: (psycopg2.errors.DeadlockDetected) deadlock detected
+E         LINE 1: select count(*) from loads
+___________ test_l4_other_table_orders_do_not_deadlock_either[loads] ___________
+___ test_l5_writers_arriving_during_migration_wait_then_see_a_fresh_revision ___

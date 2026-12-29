@@ -1,0 +1,29 @@
+# Why swapping table names is not enough (R3): the same suite against a temporary variant of the reviewed
+# migration whose blocking LOCK follows the business-command order (order_intake_drafts, order_intake, loads).
+# The variant was never committed; database/row_revision_migration.sql was restored afterwards.
+# PostgreSQL 17.12, disposable cluster, synthetic data.
+
+PASSED tests/integration/operations_inbox/test_m02_lock_order.py::test_l1_link_holding_intake_then_forward_migration
+PASSED tests/integration/operations_inbox/test_m02_lock_order.py::test_l2_link_holding_intake_then_rollback
+PASSED tests/integration/operations_inbox/test_m02_lock_order.py::test_l3_fresh_forward_migration_overlapping_an_intake_then_loads_writer
+PASSED tests/integration/operations_inbox/test_m02_lock_order.py::test_l4_other_table_orders_do_not_deadlock_either[order_intake_drafts]
+PASSED tests/integration/operations_inbox/test_m02_lock_order.py::test_l5_writers_arriving_during_migration_wait_then_see_a_fresh_revision
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l4_other_table_orders_do_not_deadlock_either[loads]
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l6_bounded_clean_refusal_changes_nothing[forward]
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l6_bounded_clean_refusal_changes_nothing[rollback]
+FAILED tests/integration/operations_inbox/test_m02_lock_order.py::test_l7_no_deadlock_under_mixed_order_writers_across_migration_cycles
+4 failed, 5 passed, 1 warning in 14.85s
+
+# first error of each failure
+___________ test_l4_other_table_orders_do_not_deadlock_either[loads] ___________
+E           AssertionError: ('m02_forward', OperationalError('(psycopg2.errors.DeadlockDetected) deadlock detected
+E             DETAIL:  Process <pid> waits f...ShareLock on relation 16538 of database 16384; blocked by process <pid>.
+____________ test_l6_bounded_clean_refusal_changes_nothing[forward] ____________
+E       assert ('M-02' in "(psycopg2.errors.LockNotAvailable) canceling statement due to lock timeout\n\n[SQL: -- row_revision_migration.sql  (M... filename = 'row_revision_migration.sql';\n-- commit;\n]\n(Background on this error at: h
+E        +  where "(psycopg2.errors.LockNotAvailable) canceling statement due to lock timeout\n\n[SQL: -- row_revision_migration.sql  (M... filename = 'row_revision_migration.sql';\n-- commit;\n]\n(Background on this error at: https://s
+___________ test_l6_bounded_clean_refusal_changes_nothing[rollback] ____________
+E       AssertionError: assert ('M-02' in '(psycopg2.errors.LockNotAvailable) canceling statement due to lock timeout\n\n[SQL: lock table order_intake_drafts, order_intake, loads in access exclusive mode]\n(Background on this error at: 
+E        +  where '(psycopg2.errors.LockNotAvailable) canceling statement due to lock timeout\n\n[SQL: lock table order_intake_drafts, order_intake, loads in access exclusive mode]\n(Background on this error at: https://sqlalche.me/e/20
+____ test_l7_no_deadlock_under_mixed_order_writers_across_migration_cycles _____
+E       AssertionError: ['loads_then_intake: (psycopg2.errors.DeadlockDetected) deadlock detected
+E         LINE 1: select count(*) from order_intake

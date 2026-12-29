@@ -20,16 +20,47 @@
 -- Idempotent: re-running it (manually) changes nothing; the base is
 -- re-derived from the same floor and existing columns are kept.
 --
--- Lock order (LC-01B.2-R2-CLOSURE, R2-P2-02): this file and its rollback
--- take the three table locks first, together, in one order - loads,
--- order_intake, order_intake_drafts - then touch row_revision_floor. The
--- ALTER/DROP statements need ACCESS EXCLUSIVE anyway, so taking it up
--- front adds no lock strength; it removes lock upgrades and the reverse
--- drop order that could deadlock the two scripts or a writer. Ordinary
--- reads and writes are unaffected once the transaction commits.
+-- Locking (LC-01B.2-R3-DEADLOCK-CLOSURE): this file and its rollback first
+-- take ACCESS EXCLUSIVE on order_intake_drafts, order_intake and loads -
+-- all three or none. The ALTER/DROP statements need that lock anyway, so
+-- this adds no lock strength. Business transactions do not share one table
+-- order (link and update-load: order_intake then loads; movement approval:
+-- drafts, intake, loads; the movement-identity trigger: loads then
+-- order_intake; reads and joins in planner order), so blocking on one table
+-- while holding another can close a wait cycle whatever order is listed.
+-- Instead each attempt is NOWAIT inside a subtransaction: a failed attempt
+-- releases what it took, and the script sleeps holding none of the three
+-- before retrying. It never waits while holding them, so it cannot be part
+-- of a deadlock, and it never queues ahead of business traffic. Once it
+-- holds all three it waits for nothing else that business transactions
+-- hold. The wait is bounded by lock_timeout (30 s when unset); past it the
+-- script fails with SQLSTATE 55P03 and its transaction - the runner's, one
+-- per file - rolls back, changing nothing. Ordinary reads and writes are
+-- unaffected once it commits.
 
--- 0. Lock order: all three tables, before anything else -----------------
-lock table loads, order_intake, order_intake_drafts in access exclusive mode;
+-- 0. All three tables, all or nothing, before anything else ------------------
+do $$
+declare
+    budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
+    deadline timestamptz := clock_timestamp() + budget;
+begin
+    loop
+        begin
+            lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
+            exit;
+        exception when lock_not_available then
+            if clock_timestamp() >= deadline then
+                raise exception using
+                    errcode = 'lock_not_available',
+                    message = 'M-02: order_intake_drafts, order_intake and loads were not all free within '
+                        || budget::text || '; nothing was changed - retry when they are idle',
+                    hint = 'Raise lock_timeout for this session to wait longer.';
+            end if;
+            perform pg_sleep(0.05);
+        end;
+    end loop;
+end
+$$;
 
 -- 1. The safeguard: highest revision issued before any rollback ------------
 create table if not exists row_revision_floor (
@@ -94,18 +125,39 @@ end
 $$ language plpgsql;
 
 -- Rollback (run only after the application code that reads row_revision has
--- been rolled back; one transaction). It first locks the three tables -
--- same order as above - so no writer is in flight or can commit while it
--- runs: the floor it then samples covers every revision ever issued
--- (R2-P2-02). It records the floor before dropping anything and keeps
--- row_revision_floor: that table is the rollback/reapply safeguard. Drop
--- it only with written owner approval, and only if M-02 will never be
--- applied again to this database. The lock waits for open transactions on
--- those tables; set lock_timeout for the session if the wait must be
--- bounded (a timeout rolls the whole rollback back, changing nothing).
+-- been rolled back; one transaction). It first takes the three tables -
+-- all or none, exactly as above (R3) - so no writer is in flight or can
+-- commit while it runs: the floor it then samples covers every revision
+-- ever issued (R2-P2-02). It records the floor before dropping anything
+-- and keeps row_revision_floor: that table is the rollback/reapply
+-- safeguard. Drop it only with written owner approval, and only if M-02
+-- will never be applied again to this database. Its wait is bounded by
+-- lock_timeout (30 s when unset); past it, it fails with 55P03 and the
+-- whole rollback rolls back, changing nothing.
 --
 -- begin;
--- lock table loads, order_intake, order_intake_drafts in access exclusive mode;
+-- do $$
+-- declare
+--     budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
+--     deadline timestamptz := clock_timestamp() + budget;
+-- begin
+--     loop
+--         begin
+--             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
+--             exit;
+--         exception when lock_not_available then
+--             if clock_timestamp() >= deadline then
+--                 raise exception using
+--                     errcode = 'lock_not_available',
+--                     message = 'M-02: order_intake_drafts, order_intake and loads were not all free within '
+--                         || budget::text || '; nothing was changed - retry when they are idle',
+--                     hint = 'Raise lock_timeout for this session to wait longer.';
+--             end if;
+--             perform pg_sleep(0.05);
+--         end;
+--     end loop;
+-- end
+-- $$;
 -- insert into row_revision_floor (singleton, floor_revision)
 -- select true, greatest(
 --     coalesce((select max(row_revision) from loads), 0),
