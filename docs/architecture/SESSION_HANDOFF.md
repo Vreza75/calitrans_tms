@@ -2,6 +2,14 @@
 
 ## LC-01B.3-M01-DESIGN-P2-CLOSURE (2026-12-29)
 
+**Revision 4 (completion).** Built on the owner's revision 3 (`ac5dd1d`).
+- **Residual gaps closed** (found by probes D and E at revision 3):
+  - a one-hour commit deadline after admission (`P4E04`), so the 25-hour guard is sound;
+  - a content-free **close** for unresolved request IDs, which serializes with an in-flight original and forecloses the ID, so a late original gets 409 `request_closed`.
+- **SMS evidence:** one SID per message (partial unique index proposed for step 5); absence proves nothing; audited operator resolutions; a reclaimed `processing` event becomes `uncertain`.
+- **Evidence:** 40 of 40 SQL checks on 17.12 and 16.15; probes reproduce the defect at `e219f10` and close at revision 4; 21 synthetic contract scenarios.
+- **New owner decisions:** N1 (commit deadline), N2 (close), N3 (SID index).
+
 Revision 3 of [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md) addresses the three independent P2 design findings from review of `e219f10`: a single database claim-admission instant, durable account-bound pending request identity, and unambiguous SMS provider correlation. The prior SQL admitted a claim 0.202 seconds after expiry; the revised embedded SQL passed 32/32 checks on disposable PostgreSQL 17.12 UTF8, including authorization before expiry followed by claim afterward, completion after timely admission, exact boundaries, and expired conflict attempts. See [P2 evidence](evidence/lc01b3_design/p2_closure_pg17.txt). Client and SMS scenarios remain design acceptance criteria, not runtime implementation. No migration, runner, application or provider code changed. Independent review is next; the remaining owner decisions are recorded in section 8 of the canonical design.
 
 ## LC-01B.3-DESIGN and DESIGN-REVIEW (2026-12-29)

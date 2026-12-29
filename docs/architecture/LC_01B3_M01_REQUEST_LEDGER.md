@@ -2,6 +2,11 @@
 
 Canonical design record for **LC-01B.3** (command-specific retry protection) and migration **M-01**. **Design only.** The owner recorded decisions D1 to D10 on 2026-12-29 (section 8). D1 is subject to independent design review, which this revision is prepared for. Nothing here is implemented: no migration file is in `database/` or in `scripts/run_migrations.py`'s `MIGRATION_ORDER`, and no application code changes.
 
+**Revision 4 (LC-01B.3-M01-DESIGN-P2-CLOSURE, completion)** keeps every revision-3 change and closes residual gaps the probes found in it (section 9):
+- **Commit deadline (P2-01).** An admitted claim must commit within one hour of its admission instant, or the transaction fails at commit (`P4E04`). Every row that will ever exist has therefore committed by issue + 25 hours, which is what the 25-hour delete guard assumes. Revision 3 left completion time unbounded.
+- **Closing an unresolved request (P2-02).** An operator who cannot reproduce the original inputs can close the request ID without any content. The close waits on the unique key for an in-flight original. It then either returns that original's committed outcome or forecloses the ID, so the original can never execute afterwards and a new action is safe. Revision 3 offered only a read-only lookup, which cannot see an in-flight original; acting on "no outcome" could execute twice.
+- **SMS evidence integrity (P2-03).** A provider SID can belong to at most one internal message, and the absence of a provider match proves neither delivery nor non-delivery. Operator resolutions are enumerated and audited.
+
 **Revision 3 (LC-01B.3-M01-DESIGN-P2-CLOSURE)** retains the owner decisions from revision 2 and closes the three independent P2 design findings: one claim-admission instant, durable unresolved-request identity, and unambiguous SMS reconciliation. No runtime change is authorized by this record.
 
 Revision 2 (LC-01B.3-DESIGN-REVIEW) applied the owner decisions and added:
@@ -13,7 +18,7 @@ Revision 2 (LC-01B.3-DESIGN-REVIEW) applied the owner decisions and added:
 
 - **Base:** `dcad062e4afb29c3913c4101368565f5bd9a1368` (master, PR #41 squash).
 - **References:** [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md) (sections 1, 3.2–3.4, 4, 5), [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), PR #40 (current-account authorization) and PR #41 (exact identifiers, mandatory row revisions, migration locking).
-- **Evidence:** revision 2's SQL passed 28 checks on disposable PostgreSQL 17.12 and 16.15. This revision's SQL, read directly from sections 3.2 to 3.4, passed 32 checks on disposable PostgreSQL 17.12, including the new admission-boundary cases ([evidence/lc01b3_design/](evidence/lc01b3_design/)). The revised SQL has not been re-run on 16.15.
+- **Evidence:** revision 2's SQL passed 28 checks on disposable PostgreSQL 17.12 and 16.15. Revision 4's SQL, read directly from sections 3.2 to 3.4, passes 40 checks on disposable PostgreSQL 17.12 and 16.15. The admission probes reproduce the reviewed defect at `e219f10`, show which cases revision 3 closes and which it leaves open, and show all closed at revision 4 ([evidence/lc01b3_design/](evidence/lc01b3_design/), section 9).
 
 Numbers are **measured** unless marked **estimated**.
 
@@ -95,6 +100,7 @@ The class column follows LC_01A section 3.3: U state update, C creation, A appen
 | `id` | `bigint` identity | Internal key; outbox keys derive from it |
 | `account_id` | `integer not null references app_users(id) on delete restrict` | The immutable account that asked. Same type as `app_users.id` |
 | `request_id` | `uuid not null`, **UUIDv7** (checked) | Client-generated; unique **per account**: `unique (account_id, request_id)` |
+| `kind` | `text`: `command` or `closed` | `closed` marks an ID an operator closed without executing it (section 4.1); it carries no hash and no content |
 | `issued_at` | `timestamptz not null` | Derived from the UUIDv7 by the database (`command_request_issued_at`), never supplied by the client |
 | `command` | `text`, dotted lowercase name | For example `dispatch.log_communication` |
 | `hash_version`, `request_hash` | `smallint`, `bytea` (32 bytes) | Canonical request hash (section 4.2). The raw parameters are never stored |
@@ -134,6 +140,15 @@ Integrity, enforced by the database and checked by the evidence script:
 -- A row cannot be deleted until 25 hours after its id was issued - by then
 -- the id can never be accepted again - so purging old rows can never make
 -- an obsolete request id valid. No tombstones are kept.
+--
+-- Revision 4 (P2 closure): an admitted claim must commit within 1 hour of
+-- its admission instant (P4E04 at commit), so every row that will ever
+-- exist has committed by issue + 25 hours - the delete guard's bound. A
+-- client that has lost the original inputs can *close* an unresolved
+-- request id (kind 'closed'; no hash, no content) until issue + 25 hours:
+-- the close waits on the unique key for any in-flight original and either
+-- returns its committed outcome or forecloses the id, so the original can
+-- never execute afterwards.
 --
 -- The row is inserted by the command's own transaction, after the current
 -- account is authorized and before any operational lock, and completed in
@@ -206,9 +221,11 @@ create table if not exists command_requests (
     command text not null
         constraint command_requests_command_format
         check (command ~ '^[a-z][a-z0-9_]*([.][a-z][a-z0-9_]*)+$'),
-    hash_version smallint not null
+    kind text not null default 'command'
+        constraint command_requests_kind check (kind in ('command', 'closed')),
+    hash_version smallint
         constraint command_requests_hash_version_positive check (hash_version >= 1),
-    request_hash bytea not null
+    request_hash bytea
         constraint command_requests_hash_sha256 check (octet_length(request_hash) = 32),
     aggregate_type text,
     aggregate_id bigint,
@@ -216,8 +233,12 @@ create table if not exists command_requests (
     created_at timestamptz not null default now(),
     completed_at timestamptz,
     constraint command_requests_account_request_key unique (account_id, request_id),
+    constraint command_requests_hash_by_kind
+        check ((kind = 'command') = (hash_version is not null and request_hash is not null)),
     constraint command_requests_claimed_in_window
-        check (created_at >= issued_at - interval '5 minutes' and created_at <= issued_at + interval '24 hours'),
+        check (created_at >= issued_at - interval '5 minutes'
+               and created_at <= issued_at + case when kind = 'closed' then interval '25 hours'
+                                                  else interval '24 hours' end),
     constraint command_requests_aggregate_pair check ((aggregate_type is null) = (aggregate_id is null))
 );
 
@@ -243,8 +264,27 @@ returns text language sql immutable strict parallel safe as $$
     end
 $$;
 
+-- Closing an unresolved id is admitted for one hour longer: until every
+-- admitted original has either committed or can no longer commit (P4E04).
+create or replace function command_request_close_window_state(issued_at timestamptz, admitted_at timestamptz)
+returns text language sql immutable strict parallel safe as $$
+    select case
+        when admitted_at > issued_at + interval '25 hours' then 'request_expired'
+        when admitted_at < issued_at - interval '5 minutes' then 'request_clock_skew'
+        else 'valid'
+    end
+$$;
+
+-- An admitted claim commits within one hour of admission, or not at all.
+create or replace function command_request_commit_state(admitted_at timestamptz, committing_at timestamptz)
+returns text language sql immutable strict parallel safe as $$
+    select case when committing_at > admitted_at + interval '1 hour' then 'request_commit_deadline' else 'valid' end
+$$;
+
 create or replace function command_requests_stamp() returns trigger
 language plpgsql as $$
+declare
+    window_state text;
 begin
     -- This is the single claim-admission instant, not the transaction start.
     -- BEFORE INSERT also runs for INSERT ... ON CONFLICT DO NOTHING, so an
@@ -255,10 +295,13 @@ begin
     end if;
     new.created_at := clock_timestamp();
     new.issued_at := command_request_issued_at(new.request_id);
-    if command_request_window_state(new.issued_at, new.created_at) = 'request_expired' then
+    window_state := case when new.kind = 'closed'
+                         then command_request_close_window_state(new.issued_at, new.created_at)
+                         else command_request_window_state(new.issued_at, new.created_at) end;
+    if window_state = 'request_expired' then
         raise exception using errcode = 'P4E01', message = 'request_expired';
     end if;
-    if command_request_window_state(new.issued_at, new.created_at) = 'request_clock_skew' then
+    if window_state = 'request_clock_skew' then
         raise exception using errcode = 'P4E02', message = 'request_clock_skew';
     end if;
     return new;
@@ -294,6 +337,7 @@ begin
     if new.id is distinct from old.id
        or new.account_id is distinct from old.account_id
        or new.request_id is distinct from old.request_id
+       or new.kind is distinct from old.kind
        or new.issued_at is distinct from old.issued_at
        or new.command is distinct from old.command
        or new.hash_version is distinct from old.hash_version
@@ -325,10 +369,13 @@ declare
 begin
     -- A deferred trigger sees the row as of its event; read the row as the
     -- transaction leaves it.
-    select result, completed_at into final from command_requests where id = new.id;
+    select result, completed_at, created_at into final from command_requests where id = new.id;
     if found and (final.result is null or final.completed_at is null) then
         raise exception using errcode = 'integrity_constraint_violation',
             message = 'M-01: a command request must record its outcome in the transaction that claims it';
+    end if;
+    if found and command_request_commit_state(final.created_at, clock_timestamp()) <> 'valid' then
+        raise exception using errcode = 'P4E04', message = 'request_commit_deadline';
     end if;
     return null;
 end
@@ -406,6 +453,8 @@ drop function if exists command_requests_completed();
 drop function if exists command_requests_stamp();
 drop function if exists command_requests_retention_guard();
 drop function if exists command_request_window_state(timestamptz, timestamptz);
+drop function if exists command_request_close_window_state(timestamptz, timestamptz);
+drop function if exists command_request_commit_state(timestamptz, timestamptz);
 drop function if exists command_request_issued_at(uuid);
 delete from schema_migrations where filename = 'command_request_ledger_migration.sql';
 commit;
@@ -437,6 +486,24 @@ The states are **submitting**, **outcome unknown**, **committed**, **definitivel
 After expiry, the command endpoint always returns `request_expired` and never executes or replays. The separate read-only lookup may return a retained outcome for up to seven days; it cannot extend the write window. If no outcome is retained (including after purge), show **expired without recoverable outcome** and direct the operator to the authorized load, document, communication and audit views for manual reconciliation. Do not offer an automatic retry or silently create a new ID. An intentional new execution requires a separate, explicit operator action after reviewing the existing business record; it receives a fresh ID and is labeled as a new action, not a retry. The operator can explicitly resolve an unknown record after reconciliation; dialog closure and form reload are not resolution.
 
 Web uses first-party same-origin persistence for this minimal record. Temporary governed Streamlit callers need equivalent first-party browser persistence before M-01 is enabled for them; `st.session_state` alone cannot meet refresh or sign-in recovery. The implementation must test both clients across refresh, remount, dialog close, sign-out and same-account sign-in. The account-scoped lookup is limited to these three covered commands and does not authorize a business mutation.
+
+#### Closing an unresolved request (revision 4)
+
+A read-only lookup cannot see an original that is still executing: its claim is admitted but not committed. Nor can it rule out a delayed original arriving later within the 24-hour window. Acting on "no outcome" by starting a new action could therefore execute twice. Revision 4 adds one resolution operation for the three covered commands:
+
+- **`POST /api/v1/command-requests/{request_id}/close`** with `{command}`, no content. It authorizes the current account and the command's permissions (both permissions for ready-to-dispatch), then claims the same `(account_id, request_id)` with `kind = 'closed'`, no hash, and result `{"closed": true}`.
+- **The claim waits on the unique key** for any in-flight original (measured, probe E):
+  - if the original commits, the close inserts nothing and returns the original's outcome, so the operation is **committed**;
+  - if the original rolls back or never arrived, the closed row commits, and the operation is **closed (not executed)**.
+- **A closed ID can never execute.** An original that arrives later conflicts with the closed row, and the command returns **409 `request_closed`** with zero writes (probe F).
+- **Close window.** Closing is admitted until **issue + 25 hours**, one hour beyond command admission, so it can still serialize with an original admitted just before 24 hours. That original must commit within one hour of admission (`P4E04`), so after issue + 25 hours no original can still be executing.
+- **After issue + 25 hours,** the read-only lookup alone decides. A committed or closed row gives a definitive answer. "No retained row" means no definitive proof remains: the ID may have been purged. That leads to operator review, as in revision 3.
+
+**Lifecycle states (revision 4)** add **closed (not executed)** to revision 3's states.
+- **From outcome unknown,** the client tries the lookup first. Then, while the ID is still valid, either an exact retry (inputs re-entered and the fingerprint matches) or, at the operator's choice, **close**.
+- **A new action is offered without extra review** only after **committed** (labeled "do again"), **definitively refused**, or **closed (not executed)**.
+- **After expired without recoverable outcome,** a new action is offered only after the operator's audited review, as in revision 3.
+- **Closing is the safe default** whenever the operator abandons an unknown request: it turns "unknown" into a definitive answer without storing or re-sending any content.
 
 ### 4.2 Canonical request hash (version 1)
 
@@ -484,6 +551,8 @@ COMMIT                                                          -- all of 1-5, o
 - **No deadlock.** The waiter holds only the account's `FOR SHARE` row lock and its uncommitted ledger tuple. The first transaction never needs either exclusively, because no command writes `app_users`.
 - **Refusals are not recorded.** A refusal (403, 404, 409, 422) or error rolls everything back, ledger row included. A retry with the same ID re-evaluates under the current account and state. With M-02 a 409 stays a 409, because revisions only grow. Recording refusals is not proposed (D9).
 - **Authorization precedes replay.** A disabled account, or one whose role lost the permission, gets 403 even for a recorded request ID, because step 1 runs first.
+- **Closed IDs.** If the conflicting row is `kind = 'closed'`, the command returns 409 `request_closed` and writes nothing. A closed ID is never replayed as a success and never executed.
+- **Commit deadline.** The completion trigger refuses a commit later than admission + 1 hour (`P4E04`). The command maps it to a retryable 503 with nothing written; a retry of the same ID within the window is then admitted afresh.
 - **Two-permission command.** `mark_load_ready_to_dispatch` retains both current-account permission checks before the claim or replay; a previously issued session cannot replay after losing either capability.
 - **The account is enforced by the key.** Another account cannot reach the row at all. A session whose `account_id` is not an integer is refused in step 1 (PR #40 `SESSION_NOT_BOUND`).
 
@@ -534,6 +603,16 @@ Handler outcome classification (D4 approved; processor change only, no DDL, sinc
 2. **Manual reconciliation.** Show the candidate set, internal request ID, send attempt time and available provider SIDs to an authorized operator without automatically joining them. The operator records the evidence and resolution in the audit trail. Driver confirmation may establish the operator's delivery resolution but must not assert an unproved provider SID association.
 3. **Resend (G5).** Only an explicit operator decision creates a new request ID, message row and event. An uncertain event receives no second automatic provider call, including after worker reclaim or restart.
 
+**Evidence integrity (revision 4):**
+- **One SID, one message.** A provider SID is associated with at most one internal message. This is enforced by a partial unique index on `dispatch_messages (provider, provider_message_id) where provider_message_id is not null`, added in implementation step 5 (decision N3). A candidate SID already associated elsewhere is shown, but cannot be assigned again.
+- **Absence proves nothing.** No provider match is evidence of neither delivery nor non-delivery: provider listings lag, and filters can miss. An `uncertain` record leaves that state only through request-specific evidence or an audited operator resolution.
+- **Operator resolutions** (each records actor, time, evidence and an optional note in the audit trail):
+  - `delivered_provider_proven`: a request-specific SID;
+  - `delivered_operator_confirmed`: driver confirmation, with no SID asserted;
+  - `not_delivered_operator_declared`: closes the event, with no automatic send;
+  - `resent_as_new_request`: links the new request ID; the original stays as it was resolved or still uncertain.
+- **At most one automatic call.** The outbox claim (`status = 'processing'`, committed before the handler runs) is the write-ahead marker for the provider call. A reclaimed `processing` event becomes `uncertain`, never `pending`. Automatic retry follows only a classification proving the call never reached the provider (connection not established).
+
 **D5, Twilio capability, verified 2026-12-29 (documentation level).** Twilio's Messages resource reference (`twilio.com/docs/messaging/api/message-resource`) documents **no header parameters and no idempotency key** for creating a message. Twilio documents `Idempotency-Key` for other products, for example Conversation Orchestrator configuration operations with 24-hour retention, and third-party write-ups disagree about messages. The design therefore **does not rely on provider idempotency** for SMS. Re-check before implementing step 5; a documented key for message creation would let G3 retry uncertain sends safely. This was not tested against the live API: no credentials or production access were used.
 
 **Synthetic contract scenarios for P2-02 and P2-03 (to become tests, not evidence of runtime behavior):**
@@ -558,7 +637,7 @@ Customer email (LC-07) will use the same layers. An SMTP timeout after `DATA` is
 | | Compact tombstones | Enforceable expiration (**recommended**) |
 | --- | --- | --- |
 | How | After N days, replace the full row with `(account_id, request_id)` kept indefinitely; a reused ID is refused | The ID carries its issue time (UUIDv7). The application refuses any request outside `[issued - 5 min, issued + 24 h]` before any lookup. The database refuses to claim one, and refuses to delete a row until `issued + 25 h` |
-| Storage | Grows without bound: 95 bytes per request forever (measured); about 6.9 MB per year at the nominal volume (estimated) | Bounded: rows live 7 days, about 0.55 MB at the nominal volume (estimated) |
+| Storage | Grows without bound: 95 bytes per request forever (measured); about 6.9 MB per year at the nominal volume (estimated) | Bounded: rows live 7 days, about 0.59 MB at the nominal volume (estimated) |
 | Answer after purge | "Expired" (the outcome is gone) | "Expired", decided by the ID alone, identical before and after a purge |
 | What enforces it | The tombstone's presence. Losing or truncating the tombstones reopens every old ID | Arithmetic on the immutable ID, plus a database check at claim and a delete guard. Nothing to lose |
 | Client requirement | Any UUID | A UUIDv7 minted at first submission; a device clock no more than 5 minutes fast |
@@ -571,21 +650,21 @@ Storage alone does not decide this: both are small at CaliTrans's volume (measur
 
 **Recommendation (D3, modified as requested): enforceable expiration, without tombstones.**
 - **Window:** acceptance window 24 hours, maximum future skew 5 minutes.
-- **Database guard:** no deletion until 25 hours after issue. A claim admitted before the 24-hour boundary may finish after it; a claim attempted after it is refused even if its transaction began earlier. The extra hour protects a normal admitted request from purge while it finishes. A transaction held across the entire extra hour must still finish or roll back before a purge can delete its uncommitted row; the purge cannot bypass PostgreSQL's row/unique-key conflicts.
+- **Database guard:** no deletion until 25 hours after issue. A claim admitted before the 24-hour boundary may finish after it; a claim attempted after it is refused even if its transaction began earlier. The extra hour protects a normal admitted request from purge while it finishes. Revision 4 makes that hour a bound: an admitted claim must commit within one hour of admission (`P4E04`). By issue + 25 hours every row that will ever exist has committed, so the guard never races a pending commit. Revision 3's statement that a purge "cannot bypass row conflicts" did not hold, because a purge never sees an uncommitted row; the deadline replaces it.
 - **Retention:** **7 days**, purged daily by a worker job (existing `worker_jobs`, idempotent per day) deleting by `created_at` in batches (the index exists).
 - **Why 24 hours is enough for command replay:** web sessions last 12 hours (`application/auth/session_tokens.py`; the only issuer, `api/routers/auth.py`, uses the default), and ordinary retries happen within seconds to minutes. After 24 hours, read-only outcome lookup may still work while the ledger row is retained; it never extends command acceptance.
 - **Why 7 days:** it leaves 6 days of diagnostics beyond the guard. The permanent operational record is the business tables and their audit rows, not the ledger.
 - **Changing the window** changes the table's check constraint and guard, which is a migration on purpose. The purge horizon is a job setting that must stay at least 25 hours (the guard enforces the floor; P2, P3).
 
 **Storage.**
-- **Measured:** approximately 400 bytes per ledger row (394–410 across disposable runs), including its four indexes (primary key, unique key, `created_at`, aggregate), over 20,000 representative ready-to-dispatch rows. A compact tombstone with its primary key costs 95 bytes. The footprint estimates below are rounded.
+- **Measured:** 422 bytes per ledger row at revision 4, which adds the `kind` column (revision 3 measured 394 to 410), including its four indexes (primary key, unique key, `created_at`, aggregate), over 20,000 representative ready-to-dispatch rows. A compact tombstone with its primary key costs 95 bytes. The footprint estimates below are rounded.
 - **Volume (estimated):** CaliTrans runs 10 to 20 drivers with one dispatcher. Assume 20 to 60 loads a day. Each load gives one ready-to-dispatch, about 2 to 5 logged communications and 1 to 3 documents, so about 200 covered requests a day nominally, up to about 600 at peak.
 - **Footprint (estimated):**
 
 | Retention | Nominal (200/day) | Peak (600/day) |
 | --- | --- | --- |
-| Ledger, 7 days | 0.55 MB | 1.7 MB |
-| Ledger, 30 days (for comparison) | 2.4 MB | 7.1 MB |
+| Ledger, 7 days | 0.59 MB | 1.8 MB |
+| Ledger, 30 days (for comparison) | 2.5 MB | 7.6 MB |
 | Tombstones, per year (not recommended) | 6.9 MB | 20.8 MB |
 
 **Privacy.**
@@ -662,7 +741,7 @@ PR #41's lessons, applied:
    - `claim_or_replay(conn, actor, request_id, command, hash, aggregate)`;
    - `record_outcome(conn, claim, result)`.
 
-   Add an account-scoped **read-only** outcome lookup for the three covered commands. It authorizes the current account and command permission before reading, checks the original command, returns only retained result metadata, and cannot claim or execute. It may answer an expired ID but cannot extend the write window. Test unauthorized, mismatched-account, expired-retained and expired-purged cases.
+   Add the **close** operation (section 4.1, revision 4), with tests for an in-flight original that commits or rolls back, a late original after close (409 `request_closed`), the close window at issue + 25 hours, and authorization before close. Add an account-scoped **read-only** outcome lookup for the three covered commands. It authorizes the current account and command permission before reading, checks the original command, returns only retained result metadata, and cannot claim or execute. It may answer an expired ID but cannot extend the write window. Test unauthorized, mismatched-account, expired-retained and expired-purged cases.
 
    Also add the 422 mappings in `api/errors.py`, and a small UUIDv7 generator for the web (`web/lib/state/`), with no new dependency. Tests:
    - unit tests for canonicalization (exact BIGINTs, NFC, refused floats, sorted keys, golden vectors);
@@ -710,6 +789,9 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 | A22 | Unresolved IDs survive dialog closure, refresh, remount and supported same-account sign-in recovery, bound to immutable account ID, command and original client payload fingerprint. A different account's UI does not show them and its lookup is refused; no browser-persisted document or communication content |
 | A23 | Recovery tries the authorized read-only outcome lookup first. A retained expired result is viewable without execution; an expired or purged request cannot be retried. If no outcome exists while valid, the same ID is retried only after re-entry or file reselection proves the original fingerprint. An intentional new action has a visibly separate confirmation and fresh ID |
 | A24 | Two identical legitimate SMS sends yield two internal events. Ambiguous provider candidates cannot be assigned to either request; both stay uncertain until request-specific or audited manual evidence resolves them. Worker restart never triggers an automatic second send for an uncertain event |
+| A26 | Commit deadline: a claim admitted within the window but committing later than admission + 1 h fails at commit with `P4E04` and leaves no row or business write. A claim admitted before issue + 24 h and committing within its hour succeeds. The pure predicate's bounds are inclusive at exactly + 1 h |
+| A27 | Close: within issue + 25 h it waits for an in-flight original. If the original commits, the close returns that outcome and records nothing; if it rolls back, the close records `closed`. A late original after close gets 409 `request_closed` with zero writes. A close after issue + 25 h gets 422 `request_expired`. Authorization (both permissions for ready-to-dispatch) precedes it. A closed ID is never replayed as success |
+| A28 | SMS evidence: a SID already associated with another message cannot be assigned (unique index). A missing provider match changes no state. Every operator resolution records actor, time and evidence. A reclaimed `processing` event becomes `uncertain`, never `pending` |
 | A25 | The ready-to-dispatch command checks both current `LOAD_READY_TO_DISPATCH` and `DRIVER_MESSAGE_SEND` permissions before claim, read-only outcome lookup or replay |
 
 ## 8. Owner decision record (2026-12-29)
@@ -732,8 +814,30 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 - approval to add the migration to `MIGRATION_ORDER` (implementation step 1);
 - owner approval of the account-scoped, read-only retained-outcome lookup and the client persistence approach for governed Streamlit callers; both remain within the three-command scope;
 - owner approval of any provider callback correlation mechanism before its use; otherwise uncertain SMS outcomes require audited manual reconciliation;
+- **N1** (revision 4): approve the one-hour commit deadline (`P4E04`);
+- **N2** (revision 4): approve the close operation and its `kind = 'closed'` row, within the three-command scope;
+- **N3** (revision 4): approve the partial unique index on `dispatch_messages (provider, provider_message_id)` in implementation step 5. That is a change outside the M-01 table, so it needs its own migration review then;
 - a re-check of Twilio's documentation before the delivery work (step 5).
 
 **Revision 3 P2 closure for independent review:** P2-01 is addressed by the single database admission instant and tested at and across the expiry boundary (E1-E9). P2-02 is addressed by the durable, account-bound pending-operation lifecycle and A22-A23, including expired-outcome retrieval. P2-03 is addressed by request-specific provider correlation, candidate-only fuzzy matches and A19/A24. The latter two are design scenarios, not implemented client or Twilio behavior. No command beyond the approved three is added.
+
+## 9. P2 closure matrix (review of `e219f10`)
+
+The probe results below are from disposable PostgreSQL 17.12 (`probe_m01_admission.py`, run against the SQL embedded in each revision of this record); at revision 4 the probes also pass on 16.15 ([evidence/lc01b3_design/p2_closure_probes.txt](evidence/lc01b3_design/p2_closure_probes.txt)). The SQL validator passes 40 of 40 checks on 17.12 and 16.15 (`validation_r4_pg17.txt`, `validation_r4_pg16.txt`). The 21 contract scenarios pass (`contract_scenarios_result.txt`). The contract results are from `contract_scenarios.py`, a synthetic reference model with no runtime code; S0 and R0 check the model itself.
+
+| Finding | Requirement | `e219f10` | Revision 3 (`ac5dd1d`) | Revision 4 | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| P2-01 | One database admission instant; authorized before expiry, claimed after it is refused | **Fails**: accepted, stamped at transaction start | Closed (`clock_timestamp()` trigger) | Closed | Probe A; validator E6 |
+| P2-01 | Admitted before expiry may complete after it | Meets | Meets | Meets, within admission + 1 h | Probe B; E7 |
+| P2-01 | Expired ID with retained row is refused before conflict lookup | Generic `23514` | `P4E01` | `P4E01` | Probe C; E8 |
+| P2-01 | Exact inclusive boundaries | n/a | E9 | E9 plus close and commit bounds | Probe G; E9, X1 |
+| P2-01 | 7-day retention and 25 h guard preserved, and the guard sound | Guard unsound (unbounded commit) | Same | **Closed**: commit deadline `P4E04` | Probe D; X2; contract S11 |
+| P2-02 | Durable pending record across close, refresh, remount and same-account sign-in; account-bound; no contents | n/a | Designed (4.1) | Same | Contract S1 to S4 |
+| P2-02 | Exact retry against an intentional new action | n/a | Designed | Plus close, for safe abandonment | Contract S5, S6 |
+| P2-02 | Recovery while the original is in flight, or arrives late | n/a | **Fails**: lookup cannot see it; a new action could duplicate | **Closed**: close serializes, late original refused | Probes E, F; X3 to X6; contract S7, S8 |
+| P2-02 | Expired with retained outcome; purged | n/a | Designed | Same, with definitive close-or-commit before 25 h | Contract S9, S10 |
+| P2-03 | Unambiguous correlation only; candidates are evidence, not proof | Body match marked delivered | Closed | Closed, plus one SID per message and absence proves nothing | Contract R1 to R5, R8, R9 |
+| P2-03 | At most one automatic send after uncertain acceptance | Designed (reclaim → `uncertain`) | Designed | Same, with the write-ahead claim made explicit | Contract R6, R7 |
+| P2-03 | No reliance on Twilio idempotency | Not relied on | Not relied on | Not relied on (D5, documentation) | Section 4.6 |
 
 Separately tracked, unchanged by this design: LC-08-SCHEMA-01, AUTH-READ-01, the remaining static coverage guard P3, backup restoration, and the legacy Streamlit inbox bypass.

@@ -347,10 +347,14 @@ try:
 except Exception as exc:  # noqa: BLE001
     code = sqlstate(exc)
 check("P1 rows whose ids were issued under 25 h ago cannot be deleted", code == "23000", str(code))
-# Backdate two rows for the purge checks: the stamp trigger is bypassed for this
-# setup only, in its own transactions (ALTER cannot run with pending deferred events).
+# Backdate two rows for the purge checks: the stamp trigger and (revision 4) the
+# commit-deadline check are bypassed for this setup only, each change in its own
+# transaction (ALTER cannot run with pending deferred events). A row created days
+# ago would otherwise - correctly - fail the one-hour commit deadline.
 with engine.begin() as c:
     c.execute(text("alter table command_requests disable trigger trg_command_requests_stamp"))
+with engine.begin() as c:
+    c.execute(text("alter table command_requests disable trigger trg_command_requests_completed"))
 with engine.begin() as c:
     for days in (8, 2):
         old_ms = ms_ago(days * 86400)
@@ -360,6 +364,8 @@ with engine.begin() as c:
                   {"a": acct, "r": uuid7(old_ms), "ms": old_ms, "h": h})
 with engine.begin() as c:
     c.execute(text("alter table command_requests enable trigger trg_command_requests_stamp"))
+with engine.begin() as c:
+    c.execute(text("alter table command_requests enable trigger trg_command_requests_completed"))
 with engine.begin() as c:
     purged = c.execute(text("delete from command_requests where created_at < now() - interval '7 days'")).rowcount
     kept = c.execute(text("select count(*) from command_requests where created_at < now() - interval '1 day'")).scalar_one()
@@ -389,6 +395,123 @@ with engine.begin() as c:
                                 " where filename = 'command_request_ledger_migration.sql'")).scalar_one()
 check("RT retaining rollback keeps the ledger rows; re-application changes nothing",
       table_exists(engine) and rows_after == rows_before >= 1 and registered == 0, f"{rows_before} -> {rows_after}")
+
+# X1-X8 revision 4: commit deadline and closed claims
+with engine.connect() as c:
+    t0 = c.execute(text("select clock_timestamp()")).scalar_one()
+    xb = tuple(c.execute(text(
+        "select command_request_close_window_state(:i, :i + interval '25 hours'),"
+        " command_request_close_window_state(:i, :i + interval '25 hours' + interval '1 millisecond'),"
+        " command_request_close_window_state(:i, :i - interval '5 minutes' - interval '1 millisecond'),"
+        " command_request_commit_state(:i, :i + interval '1 hour'),"
+        " command_request_commit_state(:i, :i + interval '1 hour' + interval '1 millisecond')"), {"i": t0}).one())
+check("X1 close window inclusive to issue + 25 h; commit deadline inclusive to admission + 1 h",
+      xb == ("valid", "request_expired", "request_clock_skew", "valid", "request_commit_deadline"), str(xb))
+
+with engine.begin() as c:
+    c.execute(text("alter table command_requests disable trigger trg_command_requests_stamp"))
+late_admit = time.time() - 7200
+try:
+    with engine.begin() as c:
+        c.execute(text("insert into command_requests (account_id, request_id, issued_at, created_at, command,"
+                       " hash_version, request_hash, result, completed_at) values (:a, :r, to_timestamp(:i),"
+                       " to_timestamp(:c), 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"),
+                  {"a": acct, "r": uuid7(int((late_admit - 3600) * 1000)), "i": late_admit - 3600, "c": late_admit, "h": h})
+    code = None
+except Exception as exc:  # noqa: BLE001
+    code = sqlstate(exc)
+with engine.begin() as c:
+    c.execute(text("alter table command_requests enable trigger trg_command_requests_stamp"))
+check("X2 a claim committing more than 1 h after admission fails at commit (P4E04), leaving no row", code == "P4E04", str(code))
+
+
+def close_claim(c, rid):
+    return c.execute(text("insert into command_requests (account_id, request_id, command, kind, result, completed_at)"
+                          " values (:a, :r, 'dispatch.log_communication', 'closed', '{\"closed\": true}'::jsonb,"
+                          " clock_timestamp()) on conflict (account_id, request_id) do nothing returning id"),
+                     {"a": acct, "r": rid}).scalar()
+
+
+for committed in (True, False):
+    rid_x = uuid7()
+    original = engine.connect(); otx = original.begin()
+    original.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
+                          " values (:a, :r, 'dispatch.log_communication', 1, :h)"), {"a": acct, "r": rid_x, "h": h})
+    out = {}
+
+    def closer():
+        with engine.connect() as c:
+            c.execute(text("set application_name = 'm01_closer'")); c.commit()
+            with c.begin():
+                out["closed"] = close_claim(c, rid_x)
+                out["row"] = c.execute(text("select kind, result from command_requests where account_id = :a"
+                                            " and request_id = :r"), {"a": acct, "r": rid_x}).first()
+            c.execute(text("reset all")); c.commit()
+    t = threading.Thread(target=closer); t.start()
+    waited = False
+    for _ in range(500):
+        with engine.connect() as c:
+            if c.execute(text("select count(*) from pg_stat_activity where application_name = 'm01_closer'"
+                              " and wait_event_type = 'Lock'")).scalar_one():
+                waited = True; break
+        time.sleep(0.01)
+    if committed:
+        original.execute(text("update command_requests set result = '{\"n\": 7}'::jsonb, completed_at = clock_timestamp()"
+                              " where account_id = :a and request_id = :r"), {"a": acct, "r": rid_x})
+        otx.commit()
+    else:
+        otx.rollback()
+    original.close(); t.join(30)
+    if committed:
+        check("X3 close waits for an in-flight original; when it commits, close records nothing and sees its outcome",
+              waited and out.get("closed") is None and tuple(out.get("row") or ()) == ("command", {"n": 7}), str(out))
+    else:
+        check("X4 close waits for an in-flight original; when it rolls back, the id is closed",
+              waited and out.get("closed") is not None and (out.get("row") or (None,))[0] == "closed", str(out))
+        closed_id = rid_x
+
+with engine.begin() as c:
+    late = c.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
+                          " values (:a, :r, 'dispatch.log_communication', 1, :h)"
+                          " on conflict (account_id, request_id) do nothing returning id"),
+                     {"a": acct, "r": closed_id, "h": h}).scalar()
+check("X5 an original arriving after its id was closed cannot claim it", late is None)
+
+try:
+    with engine.begin() as c:
+        close_claim(c, uuid7(ms_ago(25 * 3600 + 60)))
+    code = None
+except Exception as exc:  # noqa: BLE001
+    code = sqlstate(exc)
+try:
+    with engine.begin() as c:
+        ok_late = close_claim(c, uuid7(ms_ago(24 * 3600 + 1800))) is not None
+except Exception:  # noqa: BLE001
+    ok_late = False
+check("X6 close is admitted at issue + 24.5 h and refused after issue + 25 h (P4E01)", code == "P4E01" and ok_late,
+      f"{code}, {ok_late}")
+
+codes = []
+for sql_text in ("insert into command_requests (account_id, request_id, command, kind, hash_version, request_hash, result,"
+                 " completed_at) values (:a, :r, 'dispatch.log_communication', 'closed', 1, :h, '{}'::jsonb, now())",
+                 "insert into command_requests (account_id, request_id, command, result, completed_at)"
+                 " values (:a, :r, 'dispatch.log_communication', '{}'::jsonb, now())"):
+    try:
+        with engine.begin() as c:
+            c.execute(text(sql_text), {"a": acct, "r": uuid7(), "h": h})
+        codes.append(None)
+    except Exception as exc:  # noqa: BLE001
+        codes.append(sqlstate(exc))
+check("X7 a closed row carries no hash; a command row must carry one", codes == ["23514", "23514"], str(codes))
+
+try:
+    with engine.begin() as c:
+        c.execute(text("update command_requests set kind = 'command' where account_id = :a and request_id = :r"),
+                  {"a": acct, "r": closed_id})
+    code = None
+except Exception as exc:  # noqa: BLE001
+    code = sqlstate(exc)
+check("X8 a closed id cannot be turned back into a command", code == "23000", str(code))
 
 # S1-S2 storage, measured: the ledger row against a compact tombstone (account, request id)
 with engine.begin() as c:
