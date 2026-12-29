@@ -1,5 +1,14 @@
 # Session Handoff
 
+## LC-01B.2-R4-TIMEOUT-CLOSURE (2026-12-29)
+
+The fourth review of PR #41 at `1de3e0b` returned HOLD with one P2. The M-02 lock-acquisition loop checked its deadline only after failed attempts, slept a fixed 50 ms, and accepted a late success. This was reproduced on PostgreSQL 17.12 (20 ms budget, success at 58 to 65 ms).
+
+- **Fix:** `database/row_revision_migration.sql`, forward and rollback (identical block). One budget (`lock_timeout`, else 30 s) counted from the transaction's start, with elapsed time summed from non-negative clock steps. Expiry is checked before and after every attempt, and back-off is capped at what remains. On expiry: 55P03, and the transaction rolls back with nothing changed.
+- **Tests:** `tests/integration/operations_inbox/test_m02_lock_budget.py` (T1 to T6, both directions). `tests/test_m02_record_sync.py` now also checks the loop's structure. Test helpers reset pooled-connection settings, because `lock_timeout` is now the migration's budget.
+- **Record:** [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), section 1C. Evidence: `docs/architecture/evidence/lc01b2_r4/`.
+- Needs independent review.
+
 ## LC-01B.2-R3-DEADLOCK-CLOSURE (2026-12-29)
 
 The third review of PR #41 at `658898e` returned HOLD with one P2. The M-02 migration's blocking `lock table loads, order_intake, order_intake_drafts` could deadlock with a link command holding its intake row. This is reproduced on PostgreSQL 17.12, together with the rollback, fresh-apply, drafts-first and mixed-order variants.
