@@ -1,5 +1,17 @@
 # Session Handoff
 
+## LC-01B.2-R2-CLOSURE (2026-12-28)
+
+The second independent review of PR #41 at `8e6ea09` returned HOLD. It confirmed the original four P2 findings closed and raised three P2 findings and one P3, now closed on the same branch with the M-02 architecture retained. The canonical record is [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), section 1A.
+
+- **R2-P2-01:** Streamlit snapshots are per record, with a release generation in the widget keys (`ui_components/revision_snapshot.py`, `pages_app/dispatch_board.py`).
+- **R2-P2-02:** the M-02 rollback takes `ACCESS EXCLUSIVE` on the three tables, in the forward order, before sampling the floor. The forward migration takes the same locks first.
+- **R2-P2-03:** inbox mutations return the revisions they left, and the web re-pins to them.
+- **R2-P3-01:** the browser mock enforces both revision contracts.
+- Reproductions at `8e6ea09`: `docs/architecture/evidence/lc01b2_r2/`. Closure tests: `tests/integration/operations_inbox/test_lc01b2_r2_closure.py`, M8a and M8b in `test_m02_row_revision_migration.py`, and `web/e2e/lc01b2-version-isolation.spec.ts`.
+- Still tracked separately: LC-08-SCHEMA-01, AUTH-READ-01, backup restoration (manual procedure) and the legacy Streamlit inbox bypass.
+- Needs independent review; the implementer cannot certify it.
+
 ## LC-01B.2-P2-CLOSURE: M-02 row revisions (2026-12-28)
 
 The independent review of PR #41 at `c85982c` was HOLD with four P2 findings, now closed on the same branch. The canonical record is [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md).

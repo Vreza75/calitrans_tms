@@ -159,7 +159,12 @@ generated file.
   `details.record` naming the stale record (`isStaleConflict`,
   `staleRecord` in `web/components/ConflictNotice.tsx`); the inbox re-pins
   only that record. After the operator's own successful write, the panel
-  adopts the refreshed revision of each record that write changed. Their
+  pins the revisions the server returned for it (`work_item_row_revision`,
+  `load_row_revision` on update-load, link and close), not "the next
+  different one". An update that skips every field leaves the load's
+  revision unchanged, and waiting for a change would disable the control
+  (LC-01B.2-R2-CLOSURE, R2-P2-03). `usePinnedLoadVersion.repinTo`
+  applies only to the load the write was sent for. Their
   explanation goes to the per-record conflict store
   (`web/lib/state/conflictNotices.ts`, tab `sessionStorage`) and is shown
   by `ConflictNotice` until dismissed or until an action on that record

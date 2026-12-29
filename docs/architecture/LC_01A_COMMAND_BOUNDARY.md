@@ -131,6 +131,13 @@ The independent review of PR #41 at `c85982cc0622fa95251ff27810d5efd597f512a5` r
 - **Stale 409s** now name their record (`details.record`), so the web re-pins only the stale one.
 - **LC-08-SCHEMA-01** (outstanding, separate): `save_dispatch_progress` writes `loads` columns no repository migration creates, so it is not fully certified (L1 below).
 
+**LC-01B.2-R2-CLOSURE.** The second review at `8e6ea09bf2b8b4676f797f1c31d8be4b36e7e69c` (HOLD) confirmed the four P2 findings closed. It raised three P2 findings and one P3, all closed on the same branch with the M-02 architecture retained (M02_ROW_REVISIONS.md, section 1A):
+
+- **R2-P2-01:** Streamlit snapshots are kept per (scope, record), so simultaneously rendered container tabs no longer share one. A release advances the record's generation, which the widget keys carry, so the form restarts from the current record (dispatch workspace and Active Status).
+- **R2-P2-02:** the M-02 rollback locks the three tables, in the forward migration's order, before sampling the floor.
+- **R2-P2-03:** update-load, link and close return the revisions they left (`work_item_row_revision`, `load_row_revision`). The web re-pins to them, so Update Load stays usable after an update that skipped every field.
+- **R2-P3-01:** the browser mock enforces both the work-item and target-load contracts.
+
 The rest of section 0A stands as the record of LC-01B.2 itself. Where it says `updated_at`, version or `expected_review_status`, read row revision.
 
 ## 0A. LC-01B.2 implementation status
