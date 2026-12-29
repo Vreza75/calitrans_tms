@@ -5,7 +5,10 @@ This is a *reference model* of the contracts in LC_01B3_M01_REQUEST_LEDGER.md
 (sections 4.1, 4.3, 4.6) with one test per scenario. Revision 5: the ledger is
 retained (no purge), there is no commit deadline, close is admitted at any age
 after issue, and every path that returns or acknowledges an outcome compares
-the stored command identity (command, aggregate type, aggregate id). It is not runtime code
+the stored command identity (command, aggregate type, aggregate id). Revision 6
+adds continuity segments (section 4.10): after any restart, restore or ledger
+re-creation a missing row is never proof, and unverifiable requests go to an
+operator. It is not runtime code
 and proves nothing about an implementation; it makes the required behaviour
 precise and executable, and the implementation's tests (section 6, step 3)
 must reproduce these scenarios against the real client, API and database.
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 from dataclasses import dataclass, field
 
 import pytest
@@ -26,7 +30,7 @@ HOUR = 3600.0
 WINDOW, SKEW = 24 * HOUR, 300.0
 
 
-# --------------------------------------------------------------------------- server model (section 4.1, 4.3)
+# --------------------------------------------------------------------------- server model (section 4.1, 4.3, 4.10)
 @dataclass
 class Row:
     kind: str                 # "command" | "closed"
@@ -34,19 +38,97 @@ class Row:
     request_hash: str | None
     result: dict | None
     admitted_at: float
+    generation: str | None = None
+
+
+@dataclass
+class Epoch:
+    generation: str
+    certified_at: float
+    instance: int             # the running server instance (start time, timeline, system identifier, database)
+    ledger: int               # the ledger tables' incarnation (relation OIDs)
 
 
 @dataclass
 class Server:
     """Ledger semantics only: account-scoped key, admission window at the claim
     instant (command claims only), closed claims at any age, retained rows,
-    identity-checked replay, close and lookup."""
+    identity-checked replay, close and lookup; revision 6 continuity segments:
+    a certification binds the ledger to one server instance and one ledger
+    incarnation, and only an id issued in the current segment can execute or
+    be closed without a row."""
     now: float = 0.0
     rows: dict = field(default_factory=dict)          # (account, rid) -> Row (committed)
     in_flight: dict = field(default_factory=dict)     # (account, rid) -> Row (admitted, uncommitted)
-    executions: list = field(default_factory=list)    # business effects actually committed
+    executions: list = field(default_factory=list)    # business effects actually committed (never rolled back)
     permissions: dict = field(default_factory=dict)   # account -> set of commands it may run
+    operators: set = field(default_factory=set)       # accounts authorized to reconcile
+    epochs: list = field(default_factory=list)        # certifications, newest last (part of the database)
+    reconciliations: dict = field(default_factory=dict)  # (account, rid) -> report (part of the database)
+    instance: int = 1
+    ledger: int = 1
+    _generations: int = 0
 
+    # ---- continuity segments
+    def trust(self):
+        if not self.epochs:
+            return "uncertified_missing", None, None
+        latest = self.epochs[-1]
+        if (latest.instance, latest.ledger) != (self.instance, self.ledger):
+            return "uncertified_boundary", latest.generation, None
+        return "trusted", latest.generation, latest.certified_at + SKEW
+
+    def generation(self):
+        state, generation, _ = self.trust()
+        return generation if state == "trusted" else None
+
+    def certify(self, operator, expected_generation):
+        latest = self.epochs[-1].generation if self.epochs else None
+        if latest != expected_generation:
+            return {"status": 409, "error": "ledger_certification_conflict"}          # P4E10
+        if operator not in self.operators:
+            return {"status": 403}
+        self._generations += 1
+        epoch = Epoch(f"g{self._generations}-i{self.instance}-l{self.ledger}", self.now, self.instance, self.ledger)
+        self.epochs.append(epoch)
+        return {"status": 200, "generation": epoch.generation, "accepting_from": epoch.certified_at + SKEW}
+
+    def _continuity(self, rid, generation):
+        state, current, accepting_from = self.trust()
+        if state != "trusted":
+            return state
+        if (generation is not None and generation != current) or self._issued(rid) < accepting_from:
+            return "unverifiable"
+        return "in_segment"
+
+    # ---- events outside the ledger's control
+    def restart(self):
+        """Server restart, crash recovery or failover: transactions in flight die; committed rows survive."""
+        self.instance += 1
+        self.in_flight.clear()
+
+    def app_restart(self):
+        """Application process restart: its open transactions roll back; the database instance is unchanged."""
+        self.in_flight.clear()
+
+    def backup(self):
+        return deepcopy({"rows": self.rows, "epochs": self.epochs, "reconciliations": self.reconciliations})
+
+    def restore(self, snapshot):
+        """Restore to an earlier backup: everything in the database returns to the snapshot, on a new instance.
+        Effects outside the database (executions, provider calls) stay."""
+        snap = deepcopy(snapshot)
+        self.rows, self.epochs, self.reconciliations = snap["rows"], snap["epochs"], snap["reconciliations"]
+        self.instance += 1
+        self.in_flight.clear()
+
+    def drop_ledger(self):
+        """Destructive rollback and re-application: the ledger tables are dropped and re-created empty."""
+        self.rows, self.epochs, self.reconciliations = {}, [], {}
+        self.ledger += 1
+        self.in_flight.clear()
+
+    # ---- commands
     def _authorize(self, account, command):
         if command not in self.permissions.get(account, set()):
             return {"status": 403}
@@ -64,18 +146,30 @@ class Server:
             return {"status": 422, "error": "request_clock_skew"}
         return None
 
-    def begin_command(self, account, rid, identity, request_hash, effect):
+    def _governed(self, rid, generation):
+        continuity = self._continuity(rid, generation)
+        if continuity not in ("in_segment", "unverifiable"):
+            return continuity, {"status": 503, "error": "ledger_uncertified"}            # P4E08
+        return continuity, None
+
+    def begin_command(self, account, rid, identity, request_hash, effect, generation=None):
         """Claim admitted now; the effect commits later (commit_command)."""
-        refused = self._authorize(account, identity[0]) or self._window(rid, WINDOW)
+        refused = self._authorize(account, identity[0])
+        if refused:
+            return refused
+        continuity, refused = self._governed(rid, generation)
+        refused = refused or self._window(rid, WINDOW)
         if refused:
             return refused
         key = (account, rid)
-        if key in self.in_flight:
-            return {"status": "waiting"}  # the real claim blocks on the unique key
         row = self.rows.get(key)
         if row:
             return self._conflict(row, identity, request_hash)
-        self.in_flight[key] = Row("command", identity, request_hash, {"effect": effect}, self.now)
+        if continuity == "unverifiable":
+            return {"status": 409, "error": "ledger_continuity_unverifiable"}            # P4E07
+        if key in self.in_flight:
+            return {"status": "waiting"}  # the real claim blocks on the unique key
+        self.in_flight[key] = Row("command", identity, request_hash, {"effect": effect}, self.now, self.generation())
         return {"status": "admitted"}
 
     def commit_command(self, account, rid):
@@ -90,8 +184,8 @@ class Server:
     def rollback_command(self, account, rid):
         self.in_flight.pop((account, rid))
 
-    def command(self, account, rid, identity, request_hash, effect):
-        started = self.begin_command(account, rid, identity, request_hash, effect)
+    def command(self, account, rid, identity, request_hash, effect, generation=None):
+        started = self.begin_command(account, rid, identity, request_hash, effect, generation)
         return self.commit_command(account, rid) if started["status"] == "admitted" else started
 
     @staticmethod
@@ -104,35 +198,85 @@ class Server:
             return {"status": 422, "error": "request_id_reused"}
         return {"status": 200, "result": row.result, "replayed": True}
 
-    def close(self, account, rid, identity):
+    @staticmethod
+    def _row_state(row, closed_word):
+        if row.kind == "closed" and "reconciled" in row.result:
+            return "reconciled"
+        return closed_word if row.kind == "closed" else "committed"
+
+    def close(self, account, rid, identity, generation=None):
         refused = self._authorize(account, identity[0])
+        continuity = None
+        if not refused:
+            continuity, refused = self._governed(rid, generation)
         if not refused and self.now < self._issued(rid) - SKEW:
             refused = {"status": 422, "error": "request_clock_skew"}       # no upper bound on a close
         if refused:
             return refused
         key = (account, rid)
-        if key in self.in_flight:
-            return {"status": "waiting"}                                 # the real close blocks on the unique key
         row = self.rows.get(key)
+        if row is None and continuity == "unverifiable":
+            return {"status": 409, "error": "ledger_continuity_unverifiable"}            # P4E07
+        if row is None and key in self.in_flight:
+            return {"status": "waiting"}                                 # the real close blocks on the unique key
         if row:
             if row.identity != identity:
                 return {"status": 422, "error": "request_id_reused"}      # P4E05, nothing disclosed
-            if row.kind == "closed":
-                return {"status": 200, "state": "already_closed"}
-            return {"status": 200, "state": "committed", "result": row.result}
-        self.rows[key] = Row("closed", identity, None, {"closed": True}, self.now)
+            return {"status": 200, "state": self._row_state(row, "already_closed"), "result": row.result}
+        self.rows[key] = Row("closed", identity, None, {"closed": True}, self.now, self.generation())
         return {"status": 200, "state": "closed"}
 
-    def lookup(self, account, rid, identity):
+    def lookup(self, account, rid, identity, generation=None):
         refused = self._authorize(account, identity[0])
         if refused:
             return refused
         row = self.rows.get((account, rid))  # never another account's row: the key includes the account
         if row is None:
-            return {"status": 404, "state": "no_record"}                 # not proof: an original may be in flight
+            if self._continuity(rid, generation) == "in_segment":
+                return {"status": 404, "state": "no_record"}             # not proof: an original may be in flight
+            return {"status": 404, "state": "unverifiable"}              # no row can be proof for this id
         if row.identity != identity:
             return {"status": 422, "error": "request_id_reused"}
-        return {"status": 200, "state": "closed" if row.kind == "closed" else "committed", "result": row.result}
+        return {"status": 200, "state": self._row_state(row, "closed"), "result": row.result}
+
+    # ---- operator reconciliation
+    def report(self, account, rid, identity, generation=None):
+        refused = self._authorize(account, identity[0])
+        if refused:
+            return refused
+        if self.trust()[0] != "trusted":
+            return {"status": 503, "error": "ledger_uncertified"}
+        found = self.lookup(account, rid, identity, generation)
+        if found.get("state") != "unverifiable":
+            return found
+        report = self.reconciliations.setdefault((account, rid), {"identity": identity, "resolution": None})
+        if report["identity"] != identity:
+            return {"status": 422, "error": "request_id_reused"}
+        return {"status": 202, "state": "reported", "resolution": report["resolution"]}
+
+    def reconcile(self, operator, account, rid, identity, resolution, evidence):
+        if operator not in self.operators:
+            return {"status": 403}
+        if self.trust()[0] != "trusted":
+            return {"status": 503, "error": "ledger_uncertified"}
+        report = self.reconciliations.get((account, rid))
+        if report is None:
+            return {"status": 409, "error": "reconciliation_not_reported"}               # P4E11
+        if report["identity"] != identity:
+            return {"status": 422, "error": "request_id_reused"}
+        if report["resolution"] is not None:
+            return {"status": 200, "state": "already_reconciled"}
+        key = (account, rid)
+        if key in self.in_flight:
+            return {"status": "waiting"}                                 # the closed row waits on the unique key
+        row = self.rows.get(key)
+        if row:
+            report.update(resolution="record_found", evidence=evidence, by=operator)
+            return {"status": 200, "state": "record_found", "result": row.result}
+        outcome = {"closed": True, "reconciled": resolution}
+        self.rows[key] = Row("closed", identity, None, outcome, self.now, self.generation())
+        report.update(resolution=resolution, evidence=evidence, by=operator)
+        return {"status": 200, "state": "reconciled", "result": outcome}
 
 
 # --------------------------------------------------------------------------- client model (section 4.1)
@@ -165,9 +309,12 @@ class PendingRegister:
     def records(self):
         return [r for r in self.storage.get(self._key(), []) if r["account_id"] == self.account_id]
 
-    def record(self, rid, command, payload, aggregate):
+    def record(self, rid, command, payload, aggregate, generation=None):
+        # generation: the ledger generation the server reported when the id was issued (revision 6);
+        # None for records written before it, or when the server reported none.
         entry = {"account_id": self.account_id, "request_id": rid, "command": command,
-                 "fingerprint": fingerprint(payload), "aggregate": aggregate, "state": "submitting"}
+                 "fingerprint": fingerprint(payload), "aggregate": aggregate, "generation": generation,
+                 "state": "submitting"}
         self.storage.setdefault(self._key(), []).append(entry)  # write-ahead: before transmission
         return entry
 
@@ -181,7 +328,10 @@ class PendingRegister:
 
 
 NEW_ACTION_ALLOWED = {"committed", "expired_with_outcome", "definitively_refused", "closed_not_executed",
-                      "operator_reviewed"}
+                      "operator_reviewed", "reconciled_executed", "reconciled_not_executed"}
+# Revision 6 states that keep the id pending and block a new action: awaiting_ledger_certification
+# (the ledger is uncertified; nothing can be decided yet) and needs_reconciliation (an operator must
+# decide from evidence outside the ledger).
 
 
 def identity_of(entry):
@@ -196,12 +346,29 @@ def exact_retry_allowed(entry, reentered_payload) -> bool:
     return fingerprint(reentered_payload) == entry["fingerprint"]
 
 
+def _reconciled_state(result):
+    return "reconciled_executed" if result["reconciled"] == "executed" else "reconciled_not_executed"
+
+
+def _needs_reconciliation(server, register, rid, identity, generation):
+    reported = server.report(register.account_id, rid, identity, generation)
+    if reported["status"] == 503:
+        state = "awaiting_ledger_certification"
+    elif reported["status"] == 422:
+        state = "identity_mismatch"
+    else:
+        state = "needs_reconciliation"
+    register.set_state(rid, state)
+    return state
+
+
 def recover(server: Server, register: PendingRegister, rid, *, close_if_unknown=False):
-    """Revision-5 recovery: lookup first (identity-checked); otherwise close,
-    which is admitted at any age and is the only definitive answer."""
+    """Revision-6 recovery: lookup first (identity-checked); 'unverifiable' is reported for
+    operator reconciliation and never closed; otherwise close, admitted at any age, is the only
+    definitive answer - and only inside the current continuity segment."""
     entry = register.get(rid)
-    identity = identity_of(entry)
-    found = server.lookup(register.account_id, rid, identity)
+    identity, generation = identity_of(entry), entry.get("generation")
+    found = server.lookup(register.account_id, rid, identity, generation)
     if found["status"] == 403:
         return "forbidden"
     if found["status"] == 422:
@@ -209,20 +376,33 @@ def recover(server: Server, register: PendingRegister, rid, *, close_if_unknown=
         return "identity_mismatch"
     expired = server.now > rid[1] + WINDOW
     if found["status"] == 200:
-        state = {"committed": "expired_with_outcome" if expired else "committed",
-                 "closed": "closed_not_executed"}[found["state"]]
+        if found["state"] == "reconciled":
+            state = _reconciled_state(found["result"])
+        else:
+            state = {"committed": "expired_with_outcome" if expired else "committed",
+                     "closed": "closed_not_executed"}[found["state"]]
         register.set_state(rid, state)
         return state
+    if found["state"] == "unverifiable":
+        return _needs_reconciliation(server, register, rid, identity, generation)
     if not close_if_unknown:
         register.set_state(rid, "outcome_unknown")
         return "outcome_unknown"
-    closed = server.close(register.account_id, rid, identity)
+    closed = server.close(register.account_id, rid, identity, generation)
     if closed["status"] == "waiting":
         return "waiting"
     if closed["status"] == 422:
         register.set_state(rid, "identity_mismatch")
         return "identity_mismatch"
-    state = "committed" if closed["state"] == "committed" else "closed_not_executed"
+    if closed["status"] == 503:
+        register.set_state(rid, "awaiting_ledger_certification")
+        return "awaiting_ledger_certification"
+    if closed["status"] == 409:                           # the segment changed between lookup and close
+        return _needs_reconciliation(server, register, rid, identity, generation)
+    if closed["state"] == "reconciled":
+        state = _reconciled_state(closed["result"])
+    else:
+        state = "committed" if closed["state"] == "committed" else "closed_not_executed"
     register.set_state(rid, state)
     return state
 
@@ -235,13 +415,21 @@ PAYLOAD = {"load_id": "9007199254740993", "message_body": "Gate 4, PIN 5521", "p
 IDENT = (CMD, "load", "9007199254740993")
 
 
+OPERATOR = "5"
+
+
 def server_at(now=1_000_000.0):
-    return Server(now=now, permissions={ACCOUNT: {CMD, "documents.attach"}, OTHER: {CMD}})
+    """An intact ledger: certified on this instance 60 days before `now`."""
+    server = Server(now=now - 60 * 24 * HOUR, permissions={ACCOUNT: {CMD, "documents.attach"}, OTHER: {CMD}},
+                    operators={OPERATOR})
+    server.certify(OPERATOR, None)
+    server.now = now
+    return server
 
 
 def submit(server, register, nonce="a", payload=PAYLOAD):
     rid = (nonce, server.now)
-    register.record(rid, CMD, payload, {"type": "load", "id": payload["load_id"]})
+    register.record(rid, CMD, payload, {"type": "load", "id": payload["load_id"]}, server.generation())
     return rid
 
 
@@ -298,7 +486,7 @@ def test_s4_browser_persistence_holds_no_message_document_or_contact_content():
     stored = json.dumps(storage)
     for secret in ("Gate 4, PIN 5521", "+15555550123", "POD-SMITH.pdf", "confidential"):
         assert secret not in stored
-    assert all(set(r) == {"account_id", "request_id", "command", "fingerprint", "aggregate", "state"}
+    assert all(set(r) == {"account_id", "request_id", "command", "fingerprint", "aggregate", "generation", "state"}
                for records in storage.values() for r in records)
 
 
@@ -558,3 +746,259 @@ def test_r9_callback_token_counts_only_when_its_mechanism_is_approved():
         m = rec.add(Message("m1", "r1", "+1", "x"))
         rec.attempt(m, "timeout")
         assert rec.evidence(m, kind="callback", sid="SM4", token_matches=True) == expected
+
+
+# --------------------------------------------------------------------------- R6 recovery boundaries (section 4.10)
+@dataclass
+class OutboxEvent:
+    """An outbound delivery event (SMS) stored in the database with its segment."""
+    event_id: str
+    generation: str
+    state: str = "pending"             # pending | processing | delivered | failed | uncertain
+    provider_calls: int = 0
+
+
+class Dispatcher:
+    """Revision-6 dispatch rule: only events of the current trusted segment are sent automatically;
+    a non-terminal event from an earlier segment may already have been sent in lost history."""
+
+    def __init__(self, server: Server):
+        self.server = server
+
+    def run(self, events):
+        current = self.server.generation()
+        for event in events:
+            if event.state not in ("pending", "processing"):
+                continue
+            if current is None:
+                continue                              # uncertified: nothing is sent
+            if event.generation != current:
+                event.state = "uncertain"             # no automatic call; operator reconciliation (D4)
+                continue
+            event.provider_calls += 1
+            event.state = "delivered"
+
+
+def recertify(server, reason_gap=SKEW + 1):
+    """An operator certifies the running instance; new ids are issued once the boundary has passed."""
+    state, generation, _ = server.trust()
+    done = server.certify(OPERATOR, generation)
+    assert done["status"] == 200, done
+    server.now += reason_gap
+    return done["generation"]
+
+
+def test_t0_lost_history_is_never_read_as_proof_of_non_execution():
+    """The R6 finding against b52fb62 (probe_m01_r6.py reproduces it on the revision-5 model): after a
+    destructive rollback or a restore, recovery closed the id as 'not executed' and allowed a new action."""
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    snapshot = server.backup()
+    rid = submit(server, reg)
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1 (SMS sent)", reg.get(rid)["generation"])
+    server.restore(snapshot)                                          # the row is lost; the SMS is not
+    recertify(server)
+    assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
+    assert not can_start_new_action(reg.get(rid))
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2")["error"] == "ledger_continuity_unverifiable"
+    assert server.close(ACCOUNT, rid, IDENT)["error"] == "ledger_continuity_unverifiable"
+    assert server.executions == [(ACCOUNT, "row-1 (SMS sent)")]
+
+
+def test_t1_intact_ledger_keeps_revision_5_behaviour():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    done, unknown = submit(server, reg, nonce="d"), submit(server, reg, nonce="u")
+    server.command(ACCOUNT, done, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.now += 30 * 24 * HOUR                                      # same segment, a month later
+    assert recover(server, reg, done) == "expired_with_outcome"
+    assert recover(server, reg, unknown, close_if_unknown=True) == "closed_not_executed"   # still definitive
+    assert server.executions == [(ACCOUNT, "row-1")]
+
+
+def test_t2_ledger_drop_and_recreation():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    rid = submit(server, reg)
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.drop_ledger()                                              # destructive rollback, then re-application
+    assert server.trust()[0] == "uncertified_missing"
+    assert server.command(ACCOUNT, submit(server, reg, nonce="n"), IDENT, fingerprint(PAYLOAD), "x")["status"] == 503
+    assert server.close(ACCOUNT, rid, IDENT)["status"] == 503
+    assert recover(server, reg, rid, close_if_unknown=True) == "awaiting_ledger_certification"
+    server.certify(OPERATOR, None)
+    server.now += SKEW + 1
+    assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2")["error"] == "ledger_continuity_unverifiable"
+    assert server.executions == [(ACCOUNT, "row-1")]
+
+
+def test_t3_restoration_to_an_earlier_backup():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    kept = submit(server, reg, nonce="k")
+    server.command(ACCOUNT, kept, IDENT, fingerprint(PAYLOAD), "row-kept")
+    snapshot = server.backup()
+    server.now += HOUR
+    lost = submit(server, reg, nonce="l")
+    server.command(ACCOUNT, lost, IDENT, fingerprint(PAYLOAD), "row-lost")
+    server.now += HOUR
+    server.restore(snapshot)
+    assert server.trust()[0] == "uncertified_boundary"               # the restored certification does not match
+    assert server.lookup(ACCOUNT, kept, IDENT)["state"] == "committed"  # reads still work
+    recertify(server)
+    assert recover(server, reg, kept) == "committed"
+    assert recover(server, reg, lost, close_if_unknown=True) == "needs_reconciliation"
+    assert server.reconcile(OPERATOR, ACCOUNT, lost, IDENT, "executed", "load history shows it")["state"] == "reconciled"
+    assert recover(server, reg, lost) == "reconciled_executed"
+    assert server.command(ACCOUNT, lost, IDENT, fingerprint(PAYLOAD), "row-again")["error"] == "request_closed"
+    assert server.executions == [(ACCOUNT, "row-kept"), (ACCOUNT, "row-lost")]
+
+
+def test_t4_offline_client_returning_after_restoration_keeps_its_identity():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    snapshot = server.backup()
+    rid = submit(server, reg)
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")   # response lost; the client goes offline
+    server.now += 3 * 24 * HOUR
+    server.restore(snapshot)
+    recertify(server)
+    other_client = PendingRegister(Storage(), ACCOUNT)
+    server.command(ACCOUNT, submit(server, other_client, nonce="z"), IDENT, fingerprint(PAYLOAD), "row-z")
+    server.now += 4 * 24 * HOUR                                       # the client returns a week later
+    returned = PendingRegister(storage, ACCOUNT)
+    entry = returned.get(rid)
+    assert (entry["account_id"], identity_of(entry), entry["generation"]) == (ACCOUNT, IDENT, "g1-i1-l1")
+    assert recover(server, returned, rid, close_if_unknown=True) == "needs_reconciliation"
+    assert not can_start_new_action(returned.get(rid))
+    report = server.reconciliations[(ACCOUNT, rid)]
+    assert report["identity"] == IDENT                                # the operator sees the same identity
+    server.reconcile(OPERATOR, ACCOUNT, rid, IDENT, "not_executed", "driver and log confirm nothing sent")
+    assert recover(server, returned, rid) == "reconciled_not_executed"
+    assert can_start_new_action(returned.get(rid))
+
+
+def test_t5_missing_or_unknown_recovery_generation():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    server.drop_ledger()                                              # server side: no certification at all
+    assert server.command(ACCOUNT, submit(server, reg, nonce="m"), IDENT, fingerprint(PAYLOAD), "x")["status"] == 503
+    assert server.lookup(ACCOUNT, ("q", server.now), IDENT)["state"] == "unverifiable"
+    generation = server.certify(OPERATOR, None)["generation"]
+    server.now += SKEW + 1
+    in_segment = ("s", server.now)
+    unknown = server.command(ACCOUNT, in_segment, IDENT, fingerprint(PAYLOAD), "x", generation="g-unknown")
+    assert unknown["error"] == "ledger_continuity_unverifiable"       # client side: unknown generation
+    legacy_new = ("n", server.now)                                    # client side: generation missing
+    assert server.command(ACCOUNT, legacy_new, IDENT, fingerprint(PAYLOAD), "row-n")["status"] == 200
+    legacy_old = ("o", server.now - 2 * HOUR)
+    assert server.close(ACCOUNT, legacy_old, IDENT)["error"] == "ledger_continuity_unverifiable"
+    assert server.command(ACCOUNT, in_segment, IDENT, fingerprint(PAYLOAD), "row-s", generation)["status"] == 200
+
+
+def test_t6_previously_committed_external_effect_is_not_repeated():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    outbox = []
+    snapshot = server.backup()
+    rid = submit(server, reg)
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    event = OutboxEvent("e1", server.generation())
+    outbox.append(event)
+    Dispatcher(server).run(outbox)                                    # the SMS reached the provider
+    assert event.provider_calls == 1
+    restored_event = OutboxEvent("e1", event.generation)              # the restore brings it back as pending
+    restored_event.provider_calls = event.provider_calls
+    server.restore(snapshot)
+    Dispatcher(server).run([restored_event])
+    assert restored_event.provider_calls == 1 and restored_event.state == "pending"   # uncertified: nothing sent
+    recertify(server)
+    Dispatcher(server).run([restored_event])
+    assert restored_event.state == "uncertain" and restored_event.provider_calls == 1  # never sent again automatically
+    assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
+    server.reconcile(OPERATOR, ACCOUNT, rid, IDENT, "executed", "provider SID found for this message")
+    assert recover(server, reg, rid) == "reconciled_executed"
+    fresh = OutboxEvent("e2", server.generation())
+    Dispatcher(server).run([fresh])
+    assert fresh.state == "delivered" and server.executions == [(ACCOUNT, "row-1")]
+
+
+def test_t7_application_restart_without_ledger_loss_is_not_a_boundary():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    done, aborted = submit(server, reg, nonce="d"), submit(server, reg, nonce="a")
+    server.command(ACCOUNT, done, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.begin_command(ACCOUNT, aborted, IDENT, fingerprint(PAYLOAD), "row-2")
+    generation = server.generation()
+    server.app_restart()                                              # the in-flight transaction rolls back
+    assert server.trust()[0] == "trusted" and server.generation() == generation
+    remounted = PendingRegister(storage, ACCOUNT)
+    assert recover(server, remounted, done) == "committed"
+    assert recover(server, remounted, aborted, close_if_unknown=True) == "closed_not_executed"
+    assert server.executions == [(ACCOUNT, "row-1")]
+
+
+def test_t8_maintenance_interrupted_before_certification_stays_closed():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    rid = submit(server, reg)
+    snapshot = server.backup()
+    server.restore(snapshot)                                          # restored; certification not yet done
+    restored_generation = server.trust()[1]
+    attempt = deepcopy(server)
+    attempt.certify(OPERATOR, restored_generation)                    # interrupted: the transaction never commits
+    server.now += 2 * HOUR
+    assert server.trust()[0] == "uncertified_boundary"
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "x")["status"] == 503
+    assert server.close(ACCOUNT, rid, IDENT)["status"] == 503
+    assert recover(server, reg, rid, close_if_unknown=True) == "awaiting_ledger_certification"
+    assert server.certify(OPERATOR, "g-stale")["error"] == "ledger_certification_conflict"
+    recertify(server)
+    assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
+    assert server.executions == []
+
+
+def test_t9_a_lossless_database_restart_is_still_a_boundary():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    done, unknown = submit(server, reg, nonce="d"), submit(server, reg, nonce="u")
+    server.command(ACCOUNT, done, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.restart()                                                  # indistinguishable from a snapshot restore
+    assert server.trust()[0] == "uncertified_boundary"
+    recertify(server)
+    assert recover(server, reg, done) == "committed"
+    assert recover(server, reg, unknown, close_if_unknown=True) == "needs_reconciliation"   # fail closed
+
+
+def test_t10_reconciliation_waits_for_an_original_still_in_flight():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    rid = submit(server, reg)
+    server.begin_command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", reg.get(rid)["generation"])
+    recertify(server)                                                 # a maintenance certification while it runs
+    assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
+    assert server.reconcile(OPERATOR, ACCOUNT, rid, IDENT, "not_executed", "no SMS")["status"] == "waiting"
+    server.commit_command(ACCOUNT, rid)
+    found = server.reconcile(OPERATOR, ACCOUNT, rid, IDENT, "not_executed", "no SMS")
+    assert found["state"] == "record_found" and recover(server, reg, rid) == "committed"
+    assert server.executions == [(ACCOUNT, "row-1")]
+
+
+def test_t11_reconciliation_preserves_account_command_and_aggregate_authorization():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    snapshot = server.backup()
+    rid = submit(server, reg)
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.restore(snapshot)
+    recertify(server)
+    assert server.report(OTHER, rid, IDENT)["state"] == "reported"     # OTHER's own key: discloses nothing of ACCOUNT's
+    assert PendingRegister(storage, OTHER).records() == []
+    assert recover(server, reg, rid) == "needs_reconciliation"
+    attach = ("documents.attach", "load", "9007199254740993")
+    assert server.report(ACCOUNT, rid, attach)["error"] == "request_id_reused"
+    assert server.reconcile(OPERATOR, ACCOUNT, rid, attach, "executed", "x")["error"] == "request_id_reused"
+    assert server.reconcile(ACCOUNT, ACCOUNT, rid, IDENT, "executed", "self-approval")["status"] == 403
+    server.permissions[ACCOUNT] = set()
+    assert recover(server, reg, rid) == "forbidden"                    # authorization before any state

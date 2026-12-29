@@ -1,0 +1,20 @@
+# M-01 R6 probes (probe_m01_r6.py), disposable clusters, synthetic data
+# R6-1 'b52fb62 model' rows FAILS = the reviewed defect reproduced; 'revision 6 model' rows must MEET
+== PostgreSQL 17.12
+Verified initially empty PostgreSQL 17 (postgres (PostgreSQL) 17.12) bound to 127.0.0.1:39139
+FAILS R6-1 b52fb62 model, drop_and_recreate: recovery after lost history must not read absence as non-execution  [recover=closed_not_executed, new action allowed=True, exact retry=request_closed, executions=1]
+MEETS R6-1 revision 6 model, drop_and_recreate: recovery after lost history must not read absence as non-execution  [recover=needs_reconciliation, new action allowed=False, exact retry=ledger_continuity_unverifiable, executions=1]
+FAILS R6-1 b52fb62 model, restore: recovery after lost history must not read absence as non-execution  [recover=closed_not_executed, new action allowed=True, exact retry=request_closed, executions=1]
+MEETS R6-1 revision 6 model, restore: recovery after lost history must not read absence as non-execution  [recover=needs_reconciliation, new action allowed=False, exact retry=ledger_continuity_unverifiable, executions=1]
+MEETS R6-2 PostgreSQL 17.12: every fingerprint source is readable by a role without privileges  [system identifier=True, WAL timeline=True, database OID=True, server start time=True, relation OID=True]
+3/5 MEETS
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+== PostgreSQL 16.15
+Verified initially empty PostgreSQL 16 bound to 127.0.0.1:43783
+FAILS R6-1 b52fb62 model, drop_and_recreate: recovery after lost history must not read absence as non-execution  [recover=closed_not_executed, new action allowed=True, exact retry=request_closed, executions=1]
+MEETS R6-1 revision 6 model, drop_and_recreate: recovery after lost history must not read absence as non-execution  [recover=needs_reconciliation, new action allowed=False, exact retry=ledger_continuity_unverifiable, executions=1]
+FAILS R6-1 b52fb62 model, restore: recovery after lost history must not read absence as non-execution  [recover=closed_not_executed, new action allowed=True, exact retry=request_closed, executions=1]
+MEETS R6-1 revision 6 model, restore: recovery after lost history must not read absence as non-execution  [recover=needs_reconciliation, new action allowed=False, exact retry=ledger_continuity_unverifiable, executions=1]
+MEETS R6-2 PostgreSQL 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1): every fingerprint source is readable by a role without privileges  [system identifier=True, WAL timeline=True, database OID=True, server start time=True, relation OID=True]
+3/5 MEETS
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

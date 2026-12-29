@@ -2,9 +2,17 @@
 
 Canonical design record for **LC-01B.3** (command-specific retry protection) and migration **M-01**. **Design only.** The owner recorded decisions D1 to D10 on 2026-12-29 (section 8). D1 is subject to independent design review, which this revision is prepared for. Nothing here is implemented: no migration file is in `database/` or in `scripts/run_migrations.py`'s `MIGRATION_ORDER`, and no application code changes.
 
+**Revision 6 (LC-01B.3-M01-R6-RECOVERY-CLOSURE)** resolves the one P2 held against revision 5 (`b52fb62`), section 11. After ledger loss, a destructive rollback or a database restore, revision 5 still read a missing row as proof that a request never executed (reproduced on the revision-5 reference model, R6-1):
+- **Certified continuity segments.** An operator certification binds the ledger to the server instance that is running and to the ledger's own tables (`command_ledger_epochs`, section 4.10). Any restart, failover, restore or re-creation changes that fingerprint, so a certification restored with the database no longer matches. Governed writes then stop (`P4E08`) until an operator certifies again. The marker can roll back with the database, but never silently.
+- **Absence counts only inside the current segment.** Suppose a request ID has no row, and it was issued before the current segment's boundary or carries another segment's generation. That ID is **unverifiable**: it is never executed, never closed and never shown as "not executed" (`P4E07`). Surviving rows replay, close and look up as before, identity-checked.
+- **Explicit operator reconciliation.** Clients report unverifiable requests to a queue. An operator resolves each one as `executed` or `not_executed`, with evidence. The resolution writes a closed row, so the old ID can never execute. Delivery events from an earlier segment become `uncertain` and are never sent automatically.
+- **No new infrastructure.** The change is two small tables and their functions in the same M-01 migration. There is no new service, dependency or external store.
+
+Intact-ledger behaviour is unchanged: every revision-5 validator check and contract scenario still passes. Sections 3.1 to 3.4, 4.1, 4.6, 6, 7 and 8 are updated, and sections 4.10 and 11 are new.
+
 **Revision 5 (LC-01B.3-M01-R5-DESIGN-CLOSURE)** resolves the two findings held against revision 4 (`a661a7d`), section 10:
-- **R5-1: no transaction-lifetime assumption.** Revision 4's one-hour commit deadline was a deferred constraint check, and `SET CONSTRAINTS ... IMMEDIATE` fires it early: the check passes and the transaction commits later (reproduced). Revision 5 removes the deadline and everything that relied on it. **The MVP retains every ledger row:** no automatic purge; `DELETE` and `TRUNCATE` are refused by triggers. Close is admitted at any age after issue, and serializes with an in-flight original on the unique key, not by a time bound. Purging can therefore never revive an ID, and close never reports "not executed" for a request that executed. This supersedes the 7-day retention and the 25-hour delete guard (decision R5-D1).
-- **R5-2: one command identity on every path.** Revision 4's close returned whatever row held the key, so it could return another command's or another load's outcome, or acknowledge another command's close, including after waiting for a concurrent original (reproduced). Revision 5 stores the command identity, `(command, aggregate_type, aggregate_id)`, on every row (`NOT NULL`, immutable). It compares that identity in the database on claim and replay, close, repeated close and lookup: the functions `command_request_claim`, `command_request_close` and `command_request_lookup` (section 3.2, part 6). A mismatch is refused with `P4E05` and discloses nothing.
+- **R5-1: no transaction-lifetime assumption.** Revision 4's one-hour commit deadline was a deferred constraint check, and `SET CONSTRAINTS ... IMMEDIATE` fires it early: the check passes and the transaction commits later (reproduced). Revision 5 removes the deadline and everything that relied on it. **The MVP retains every ledger row:** no automatic purge; `DELETE` and `TRUNCATE` are refused by triggers. Close is admitted at any age after issue, and serializes with an in-flight original on the unique key, not by a time bound. Purging can therefore never revive an ID, and close never reports "not executed" for a request that executed, as long as the ledger keeps its history (revision 6 handles ledger loss, section 4.10). This supersedes the 7-day retention and the 25-hour delete guard (decision R5-D1).
+- **R5-2: one command identity on every path.** Revision 4's close returned whatever row held the key, so it could return another command's or another load's outcome, or acknowledge another command's close, including after waiting for a concurrent original (reproduced). Revision 5 stores the command identity, `(command, aggregate_type, aggregate_id)`, on every row (`NOT NULL`, immutable). It compares that identity in the database on claim and replay, close, repeated close and lookup: the functions `command_request_claim`, `command_request_close` and `command_request_lookup` (section 3.2, part 6; part 7 in revision 6). A mismatch is refused with `P4E05` and discloses nothing.
 
 Everything else accepted earlier is preserved: authorization before replay, the single admission instant, the 24-hour command window and 5-minute skew, M-02 and EI-1A compatibility, and the SMS rules. Sections 3.1, 4.1, 4.3, 4.7, 6, 7 and 8 are updated; text marked *(superseded in revision 5)* is kept for the review trail.
 
@@ -24,7 +32,7 @@ Revision 2 (LC-01B.3-DESIGN-REVIEW) applied the owner decisions and added:
 
 - **Base:** `dcad062e4afb29c3913c4101368565f5bd9a1368` (master, PR #41 squash).
 - **References:** [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md) (sections 1, 3.2–3.4, 4, 5), [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), PR #40 (current-account authorization) and PR #41 (exact identifiers, mandatory row revisions, migration locking).
-- **Evidence:** revision 5's SQL, read directly from sections 3.2 to 3.4, passes 45 of 45 checks on disposable PostgreSQL 17.12 and 16.15. The R5 probes reproduce both findings at `a661a7d` and meet all 9 at revision 5. The synthetic contract model passes 24 scenarios ([evidence/lc01b3_design/](evidence/lc01b3_design/), section 10). Earlier revisions' evidence is kept for the trail.
+- **Evidence:** revision 6's SQL is read directly from sections 3.2 to 3.4 and run on disposable clusters ([evidence/lc01b3_design/](evidence/lc01b3_design/), section 11). It passes all 56 checks on PostgreSQL 16.15 and all 55 on 17.12. Those totals include a real server restart and a restore to an earlier backup, made by database copy on both versions and by `pg_dump`/`pg_restore` on 16.15; no `pg_dump` 17 is installed here. The R6 probes reproduce the finding on the `b52fb62` model and meet it on revision 6. On both versions, every fingerprint source is readable by a role without privileges. The synthetic contract model passes 36 scenarios. Earlier revisions' evidence is kept for the trail.
 
 Numbers are **measured** unless marked **estimated**.
 
@@ -41,7 +49,8 @@ Numbers are **measured** unless marked **estimated**.
   - the remaining paths are out of scope.
 - **M-01 is one small new table.** It is written in the command's own transaction, after current-account authorization and before any operational lock. A committed row always carries its outcome; a failed request leaves no row. Concurrent duplicates wait on the unique key and replay the winner's outcome.
 - **The migration touches no hot table.** It takes `SHARE ROW EXCLUSIVE` on `app_users` for the foreign key (measured), which every command's `FOR SHARE` account check does not conflict with (measured). It uses PR #41's bounded all-or-nothing `NOWAIT` acquisition.
-- **No request can be revived.** A request ID is a UUIDv7 that carries its issue time. The database stamps one claim-admission instant with `clock_timestamp()` and refuses a command claim outside `[issued − 5 min, issued + 24 h]`. Ledger rows are **retained**: no automatic purge, and `DELETE` and `TRUNCATE` are refused (revision 5). Neither expiry nor deletion can ever make an obsolete ID valid, and close is always definitive (section 4.7).
+- **No request can be revived.** A request ID is a UUIDv7 that carries its issue time. The database stamps one claim-admission instant with `clock_timestamp()` and refuses a command claim outside `[issued − 5 min, issued + 24 h]`. Ledger rows are **retained**: no automatic purge, and `DELETE` and `TRUNCATE` are refused (revision 5). Neither expiry nor deletion can ever make an obsolete ID valid, and close is definitive within a certified continuity segment (sections 4.7, 4.10).
+- **Recovery never guesses (revision 6).** After a restart, failover, restore or re-created ledger, the database refuses governed writes until an operator certifies the running instance. A missing row for an ID from before that boundary is reported for operator reconciliation, never treated as proof of non-execution (section 4.10).
 - **External delivery is a separate guarantee.** M-01 makes the command and its enqueue exactly-once per request. Delivery is "at most one automatic send, then reconcile" (D4, section 4.6). Twilio's documented message create has no idempotency key, so the design does not rely on one (D5, verified).
 
 ## 1. Existing capability inventory
@@ -111,8 +120,13 @@ The class column follows LC_01A section 3.3: U state update, C creation, A appen
 | `command` | `text`, dotted lowercase name | For example `dispatch.log_communication` |
 | `hash_version`, `request_hash` | `smallint`, `bytea` (32 bytes) | Canonical request hash (section 4.2). The raw parameters are never stored |
 | `aggregate_type`, `aggregate_id` | `text not null`, `bigint not null` | Part of the **command identity** `(command, aggregate_type, aggregate_id)`, compared on every path (revision 5); for example `load` and an exact BIGINT; no foreign key |
+| `generation` | `uuid not null references command_ledger_epochs(generation)` | The continuity segment the row was written in, stamped by the database (revision 6) |
 | `result` | `jsonb` | The recorded outcome: identifiers, revisions, statuses only; BIGINTs as decimal strings |
 | `created_at`, `completed_at` | `timestamptz` | `created_at` is the database's claim-admission `clock_timestamp()`, whatever the client sends |
+
+Two small append-only tables support recovery (revision 6, section 4.10):
+- **`command_ledger_epochs`**: one row per certification, holding `generation`, `reason`, `certified_by` (an `app_users` id), `certified_at` and `note`. It also records the fingerprint of the running instance: system identifier, WAL timeline, database OID, server start time, and the OIDs of the two tables. The newest row is the current segment. The database stamps every fingerprint column and `certified_at` itself.
+- **`command_request_reconciliations`**: one report per `(account_id, request_id)`, holding the command identity the client holds and the generation it was reported in. The resolution (`executed`, `not_executed` or `record_found`) is written once, with the resolving operator, the time and the evidence.
 
 Integrity, enforced by the database and checked by the evidence script:
 - request IDs must be UUIDv7 (E1);
@@ -123,6 +137,9 @@ Integrity, enforced by the database and checked by the evidence script:
 - the outcome is written once;
 - a claim cannot commit without its outcome (deferred constraint trigger);
 - an account with ledger rows cannot be deleted (deactivation is the supported path);
+- no ledger row is written outside a certified segment (`P4E08`), and no command row is written for an ID issued before the segment's boundary (`P4E07`), whatever path inserts it (G1, G3);
+- certifications are append-only and stamped from the server's own clock and fingerprint; a clock behind the ledger cannot certify (G2, G6);
+- reconciliation reports are identity-checked, their resolution is written once, and they are never deleted (G9);
 - *(superseded in revision 5)* retention `DELETE` by age.
 
 ### 3.2 Forward SQL (`database/command_request_ledger_migration.sql`, proposed)
@@ -162,6 +179,29 @@ Integrity, enforced by the database and checked by the evidence script:
 --   acknowledges an outcome: claim/replay, close, repeated close and lookup
 --   (functions in section 6). A mismatch is refused (P4E05) and discloses
 --   nothing.
+--
+-- Revision 6 (R6 closure): a missing row is evidence only inside one
+-- certified continuity segment of the ledger.
+-- * A segment starts when an operator certifies the ledger on the server
+--   instance that is running (command_ledger_certify). The certification
+--   records that instance's fingerprint: cluster system identifier, WAL
+--   timeline, database OID, server start time and the OIDs of the ledger
+--   tables. Any restart, crash recovery, failover, point-in-time or snapshot
+--   restore, logical restore or re-creation of the ledger changes at least
+--   one of them, so a certification restored with the database no longer
+--   matches: the marker cannot roll back silently. Until a new
+--   certification, every governed write is refused (P4E08); reads still
+--   work.
+-- * A certification vouches for nothing before it. A request id issued
+--   before the current segment's boundary (certification + 5 minutes, the
+--   clock-skew allowance), or carrying another segment's generation, that
+--   has no row is 'unverifiable': it is never executed, never closed and
+--   never reported as not executed (P4E07). Rows that survived are real
+--   commits and keep replaying, closing and looking up as before.
+-- * Unverifiable requests are reported to an operator queue
+--   (command_request_reconciliations) and resolved only by an operator, who
+--   records 'executed' or 'not_executed' with evidence; the resolution also
+--   writes a closed row, so the old id can never execute.
 --
 -- The row is inserted by the command's own transaction, after the current
 -- account is authorized and before any operational lock, and completed in
@@ -223,7 +263,29 @@ begin
 end
 $$;
 
--- 1. The ledger ----------------------------------------------------------------
+-- 1. Continuity segments (revision 6) ---------------------------------------------
+-- Append-only. The newest row is the current certification; the stamp
+-- trigger (section 7) takes every fingerprint column and certified_at from
+-- the server itself, so a caller cannot certify a past it did not see.
+create table if not exists command_ledger_epochs (
+    seq integer generated always as identity primary key,
+    generation uuid not null unique,
+    reason text not null
+        constraint command_ledger_epochs_reason
+        check (reason in ('initial', 'restart', 'failover', 'restore', 'ledger_recreated', 'maintenance')),
+    certified_by integer not null references app_users (id) on delete restrict,
+    certified_at timestamptz not null,
+    note text not null,
+    system_identifier text not null,
+    timeline text not null,
+    database_oid oid not null,
+    server_started_at timestamptz not null,
+    ledger_relid oid not null,
+    epochs_relid oid not null,
+    constraint command_ledger_epochs_note_present check (length(btrim(note)) > 0)
+);
+
+-- 1a. The ledger -----------------------------------------------------------------
 create table if not exists command_requests (
     id bigint generated always as identity primary key,
     account_id integer not null references app_users (id) on delete restrict,
@@ -242,6 +304,7 @@ create table if not exists command_requests (
         constraint command_requests_hash_sha256 check (octet_length(request_hash) = 32),
     aggregate_type text not null,
     aggregate_id bigint not null,
+    generation uuid not null references command_ledger_epochs (generation),
     result jsonb,
     created_at timestamptz not null default now(),
     completed_at timestamptz,
@@ -280,6 +343,7 @@ create or replace function command_requests_stamp() returns trigger
 language plpgsql as $$
 declare
     window_state text;
+    trust record;
 begin
     -- This is the single claim-admission instant, not the transaction start.
     -- BEFORE INSERT also runs for INSERT ... ON CONFLICT DO NOTHING, so an
@@ -288,6 +352,13 @@ begin
        or substr(new.request_id::text, 20, 1) not in ('8', '9', 'a', 'b') then
         raise exception using errcode = 'P4E03', message = 'request_id_not_uuidv7';
     end if;
+    -- Revision 6: no row is written outside a certified segment, and every
+    -- row records the segment it was written in.
+    trust := command_ledger_trust();
+    if trust.trust_state <> 'trusted' then
+        raise exception using errcode = 'P4E08', message = 'ledger_uncertified', detail = trust.trust_state;
+    end if;
+    new.generation := trust.generation;
     new.created_at := clock_timestamp();
     new.issued_at := command_request_issued_at(new.request_id);
     window_state := command_request_window_state(new.issued_at, new.created_at);
@@ -298,6 +369,12 @@ begin
     end if;
     if window_state = 'request_clock_skew' then
         raise exception using errcode = 'P4E02', message = 'request_clock_skew';
+    end if;
+    -- An execution needs an id issued inside this segment. (Close applies the
+    -- same rule in command_request_close; an operator's reconciliation is the
+    -- only writer of a closed row for an older id.)
+    if new.kind = 'command' and new.issued_at < trust.accepting_from then
+        raise exception using errcode = 'P4E07', message = 'ledger_continuity_unverifiable';
     end if;
     return new;
 end
@@ -341,6 +418,7 @@ begin
        or new.request_hash is distinct from old.request_hash
        or new.aggregate_type is distinct from old.aggregate_type
        or new.aggregate_id is distinct from old.aggregate_id
+       or new.generation is distinct from old.generation
        or new.created_at is distinct from old.created_at then
         raise exception using errcode = 'integrity_constraint_violation',
             message = 'M-01: a command request''s identity is immutable';
@@ -381,31 +459,216 @@ create constraint trigger trg_command_requests_completed
     deferrable initially deferred
     for each row execute function command_requests_completed();
 
--- 6. One identity on every path that returns or acknowledges an outcome --------------
+-- 6. Continuity segments: fingerprint, trust and certification (revision 6) ------------
+-- What identifies the running server instance and this ledger's tables. Every
+-- value changes when the instance or the tables are replaced: the start time
+-- on any restart, crash recovery, failover or physical restore; the timeline
+-- on promotion or point-in-time recovery; the system identifier on a new
+-- cluster; the OIDs on a logical restore or a re-created ledger.
+create or replace function command_ledger_fingerprint(
+    out fp_system_identifier text, out fp_timeline text, out fp_database_oid oid,
+    out fp_server_started_at timestamptz, out fp_ledger_relid oid, out fp_epochs_relid oid)
+language plpgsql as $$
+begin
+    select s.system_identifier::text into fp_system_identifier from pg_control_system() s;
+    fp_timeline := substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8);
+    select d.oid into fp_database_oid from pg_database d where d.datname = current_database();
+    fp_server_started_at := pg_postmaster_start_time();
+    fp_ledger_relid := to_regclass('command_requests')::oid;
+    fp_epochs_relid := to_regclass('command_ledger_epochs')::oid;
+end
+$$;
+
+-- trusted: the newest certification was made on this instance, for these
+-- tables. Anything else - no certification at all, or one restored, copied or
+-- left behind by a restart - is untrusted, and governed writes are refused.
+create or replace function command_ledger_trust(
+    out trust_state text, out generation uuid, out certified_at timestamptz, out accepting_from timestamptz)
+language plpgsql as $$
+declare
+    latest command_ledger_epochs;
+    fp record;
+begin
+    select * into latest from command_ledger_epochs e order by e.seq desc limit 1;
+    if not found then
+        trust_state := 'uncertified_missing';
+        return;
+    end if;
+    fp := command_ledger_fingerprint();
+    generation := latest.generation;
+    certified_at := latest.certified_at;
+    -- An id that executed in an earlier segment was admitted no more than
+    -- 5 minutes before its own issue time (the skew bound), and before this
+    -- certification; so it was issued before certified_at + 5 minutes.
+    accepting_from := latest.certified_at + interval '5 minutes';
+    if fp.fp_system_identifier is distinct from latest.system_identifier
+       or fp.fp_timeline is distinct from latest.timeline
+       or fp.fp_database_oid is distinct from latest.database_oid
+       or fp.fp_server_started_at is distinct from latest.server_started_at
+       or fp.fp_ledger_relid is distinct from latest.ledger_relid
+       or fp.fp_epochs_relid is distinct from latest.epochs_relid then
+        trust_state := 'uncertified_boundary';
+        return;
+    end if;
+    trust_state := 'trusted';
+end
+$$;
+
+create or replace function command_ledger_epochs_stamp() returns trigger
+language plpgsql as $$
+declare
+    fp record;
+    latest_certified timestamptz;
+    latest_admitted timestamptz;
+begin
+    fp := command_ledger_fingerprint();
+    new.generation := gen_random_uuid();
+    new.certified_at := clock_timestamp();
+    new.system_identifier := fp.fp_system_identifier;
+    new.timeline := fp.fp_timeline;
+    new.database_oid := fp.fp_database_oid;
+    new.server_started_at := fp.fp_server_started_at;
+    new.ledger_relid := fp.fp_ledger_relid;
+    new.epochs_relid := fp.fp_epochs_relid;
+    -- The boundary rule compares issue times with this clock: refuse to
+    -- certify on a clock behind anything the ledger has already recorded.
+    select max(e.certified_at) into latest_certified from command_ledger_epochs e;
+    select max(r.created_at) into latest_admitted from command_requests r;
+    if new.certified_at <= latest_certified or new.certified_at <= latest_admitted then
+        raise exception using errcode = 'P4E09', message = 'ledger_clock_regression';
+    end if;
+    return new;
+end
+$$;
+
+drop trigger if exists trg_command_ledger_epochs_stamp on command_ledger_epochs;
+create trigger trg_command_ledger_epochs_stamp
+    before insert on command_ledger_epochs
+    for each row execute function command_ledger_epochs_stamp();
+
+create or replace function command_ledger_epochs_immutable() returns trigger
+language plpgsql as $$
+begin
+    raise exception using errcode = 'integrity_constraint_violation',
+        message = 'M-01: a ledger certification is immutable';
+end
+$$;
+
+drop trigger if exists trg_command_ledger_epochs_immutable on command_ledger_epochs;
+create trigger trg_command_ledger_epochs_immutable
+    before update on command_ledger_epochs
+    for each row execute function command_ledger_epochs_immutable();
+
+drop trigger if exists trg_command_ledger_epochs_retained on command_ledger_epochs;
+create trigger trg_command_ledger_epochs_retained
+    before delete on command_ledger_epochs
+    for each row execute function command_requests_retained();
+
+drop trigger if exists trg_command_ledger_epochs_retained_truncate on command_ledger_epochs;
+create trigger trg_command_ledger_epochs_retained_truncate
+    before truncate on command_ledger_epochs
+    for each statement execute function command_requests_retained();
+
+-- Certification opens a new segment on the running instance. It asserts
+-- nothing about earlier history, so certifying is always safe; it is atomic,
+-- so an interrupted certification leaves the ledger uncertified. The caller
+-- names the generation it reviewed (null for the first), so two operators
+-- cannot certify over each other unseen.
+create or replace function command_ledger_certify(
+    p_operator_id integer, p_reason text, p_note text, p_expected_generation uuid)
+returns table (generation uuid, certified_at timestamptz, accepting_from timestamptz)
+language plpgsql as $$
+declare
+    current_generation uuid;
+    inserted command_ledger_epochs;
+begin
+    lock table command_ledger_epochs in share row exclusive mode;
+    select e.generation into current_generation from command_ledger_epochs e order by e.seq desc limit 1;
+    if current_generation is distinct from p_expected_generation then
+        raise exception using errcode = 'P4E10', message = 'ledger_certification_conflict';
+    end if;
+    insert into command_ledger_epochs (reason, certified_by, note)
+    values (p_reason, p_operator_id, p_note)
+    returning * into inserted;
+    generation := inserted.generation;
+    certified_at := inserted.certified_at;
+    accepting_from := inserted.certified_at + interval '5 minutes';
+    return next;
+end
+$$;
+
+-- 7. One identity on every path that returns or acknowledges an outcome --------------
+-- in_segment: no row means no execution in this segment (after waiting on the
+-- unique key for an in-flight original). unverifiable: no row proves nothing.
+-- Any other value is the untrusted state itself.
+create or replace function command_request_continuity(p_request_id uuid, p_request_generation uuid)
+returns text
+language plpgsql as $$
+declare
+    trust record;
+begin
+    trust := command_ledger_trust();
+    if trust.trust_state <> 'trusted' then
+        return trust.trust_state;
+    end if;
+    if (p_request_generation is not null and p_request_generation <> trust.generation)
+       or command_request_issued_at(p_request_id) < trust.accepting_from then
+        return 'unverifiable';
+    end if;
+    return 'in_segment';
+end
+$$;
+
 -- The command's own transaction calls command_request_claim after
--- authorize_current and before any operational lock. A conflicting insert
--- waits on the unique key for an in-flight original; after it commits, the
--- stored identity is compared before anything is returned.
+-- authorize_current and before any operational lock. A surviving row (from
+-- any segment) replays, identity-checked. Without a row, only an id from the
+-- current segment may execute. A conflicting insert waits on the unique key
+-- for an in-flight original; after it commits, the stored identity is
+-- compared before anything is returned.
 create or replace function command_request_claim(
     p_account_id integer, p_request_id uuid, p_command text, p_hash_version smallint, p_request_hash bytea,
-    p_aggregate_type text, p_aggregate_id bigint)
+    p_aggregate_type text, p_aggregate_id bigint, p_request_generation uuid default null)
 returns table (request_state text, claim_id bigint, recorded_result jsonb)
 language plpgsql as $$
 declare
     existing command_requests;
+    continuity text;
+    window_state text;
 begin
-    insert into command_requests (account_id, request_id, command, hash_version, request_hash,
-                                  aggregate_type, aggregate_id)
-    values (p_account_id, p_request_id, p_command, p_hash_version, p_request_hash, p_aggregate_type, p_aggregate_id)
-    on conflict (account_id, request_id) do nothing
-    returning id into claim_id;
-    if claim_id is not null then
-        request_state := 'claimed';
-        return next;
-        return;
+    if substr(p_request_id::text, 15, 1) <> '7'
+       or substr(p_request_id::text, 20, 1) not in ('8', '9', 'a', 'b') then
+        raise exception using errcode = 'P4E03', message = 'request_id_not_uuidv7';
     end if;
-    select * into strict existing from command_requests cr
+    continuity := command_request_continuity(p_request_id, p_request_generation);
+    if continuity not in ('in_segment', 'unverifiable') then
+        raise exception using errcode = 'P4E08', message = 'ledger_uncertified', detail = continuity;
+    end if;
+    window_state := command_request_window_state(command_request_issued_at(p_request_id), clock_timestamp());
+    if window_state = 'request_expired' then
+        raise exception using errcode = 'P4E01', message = 'request_expired';
+    end if;
+    if window_state = 'request_clock_skew' then
+        raise exception using errcode = 'P4E02', message = 'request_clock_skew';
+    end if;
+    select * into existing from command_requests cr
      where cr.account_id = p_account_id and cr.request_id = p_request_id;
+    if not found then
+        if continuity = 'unverifiable' then
+            raise exception using errcode = 'P4E07', message = 'ledger_continuity_unverifiable';
+        end if;
+        insert into command_requests (account_id, request_id, command, hash_version, request_hash,
+                                      aggregate_type, aggregate_id)
+        values (p_account_id, p_request_id, p_command, p_hash_version, p_request_hash, p_aggregate_type, p_aggregate_id)
+        on conflict (account_id, request_id) do nothing
+        returning id into claim_id;
+        if claim_id is not null then
+            request_state := 'claimed';
+            return next;
+            return;
+        end if;
+        select * into strict existing from command_requests cr
+         where cr.account_id = p_account_id and cr.request_id = p_request_id;
+    end if;
     if existing.command is distinct from p_command
        or existing.aggregate_type is distinct from p_aggregate_type
        or existing.aggregate_id is distinct from p_aggregate_id then
@@ -425,25 +688,254 @@ begin
 end
 $$;
 
--- Close: resolves an unresolved id without content. It is admitted at any
--- age after issue and returns an outcome only for the same identity.
+-- Close: resolves an unresolved id without content, at any age after issue,
+-- and returns an outcome only for the same identity. Without a row it is
+-- definitive only for an id of the current segment.
 create or replace function command_request_close(
-    p_account_id integer, p_request_id uuid, p_command text, p_aggregate_type text, p_aggregate_id bigint)
+    p_account_id integer, p_request_id uuid, p_command text, p_aggregate_type text, p_aggregate_id bigint,
+    p_request_generation uuid default null)
 returns table (request_state text, recorded_result jsonb)
 language plpgsql as $$
 declare
     inserted_id bigint;
     existing command_requests;
+    continuity text;
 begin
+    if substr(p_request_id::text, 15, 1) <> '7'
+       or substr(p_request_id::text, 20, 1) not in ('8', '9', 'a', 'b') then
+        raise exception using errcode = 'P4E03', message = 'request_id_not_uuidv7';
+    end if;
+    continuity := command_request_continuity(p_request_id, p_request_generation);
+    if continuity not in ('in_segment', 'unverifiable') then
+        raise exception using errcode = 'P4E08', message = 'ledger_uncertified', detail = continuity;
+    end if;
+    if command_request_window_state(command_request_issued_at(p_request_id), clock_timestamp()) = 'request_clock_skew' then
+        raise exception using errcode = 'P4E02', message = 'request_clock_skew';
+    end if;
+    select * into existing from command_requests cr
+     where cr.account_id = p_account_id and cr.request_id = p_request_id;
+    if not found then
+        if continuity = 'unverifiable' then
+            raise exception using errcode = 'P4E07', message = 'ledger_continuity_unverifiable';
+        end if;
+        insert into command_requests (account_id, request_id, command, kind, aggregate_type, aggregate_id,
+                                      result, completed_at)
+        values (p_account_id, p_request_id, p_command, 'closed', p_aggregate_type, p_aggregate_id,
+                jsonb_build_object('closed', true), clock_timestamp())
+        on conflict (account_id, request_id) do nothing
+        returning id into inserted_id;
+        if inserted_id is not null then
+            request_state := 'closed';
+            recorded_result := jsonb_build_object('closed', true);
+            return next;
+            return;
+        end if;
+        select * into strict existing from command_requests cr
+         where cr.account_id = p_account_id and cr.request_id = p_request_id;
+    end if;
+    if existing.command is distinct from p_command
+       or existing.aggregate_type is distinct from p_aggregate_type
+       or existing.aggregate_id is distinct from p_aggregate_id then
+        raise exception using errcode = 'P4E05', message = 'request_id_reused';
+    end if;
+    request_state := case
+        when existing.kind = 'closed' and existing.result->>'reconciled' is not null then 'reconciled'
+        when existing.kind = 'closed' then 'already_closed'
+        else 'committed' end;
+    recorded_result := existing.result;
+    return next;
+end
+$$;
+
+-- Lookup: read-only and available even while the ledger is uncertified (a
+-- surviving row is a real commit). 'no_record' is returned only for an id of
+-- the current segment, and is still not proof (an original may be in
+-- flight); 'unverifiable' means no row can ever be proof for this id.
+create or replace function command_request_lookup(
+    p_account_id integer, p_request_id uuid, p_command text, p_aggregate_type text, p_aggregate_id bigint,
+    p_request_generation uuid default null)
+returns table (request_state text, recorded_result jsonb)
+language plpgsql stable as $$
+declare
+    existing command_requests;
+begin
+    select * into existing from command_requests cr
+     where cr.account_id = p_account_id and cr.request_id = p_request_id;
+    if not found then
+        request_state := case when command_request_continuity(p_request_id, p_request_generation) = 'in_segment'
+                              then 'no_record' else 'unverifiable' end;
+        return next;
+        return;
+    end if;
+    if existing.command is distinct from p_command
+       or existing.aggregate_type is distinct from p_aggregate_type
+       or existing.aggregate_id is distinct from p_aggregate_id then
+        raise exception using errcode = 'P4E05', message = 'request_id_reused';
+    end if;
+    request_state := case
+        when existing.kind = 'closed' and existing.result->>'reconciled' is not null then 'reconciled'
+        when existing.kind = 'closed' then 'closed'
+        else 'committed' end;
+    recorded_result := existing.result;
+    return next;
+end
+$$;
+
+-- 8. Operator reconciliation of unverifiable requests (revision 6) -----------------
+-- One report per (account, request id), carrying the identity the client
+-- holds; the resolution is written once, by an operator, with evidence.
+create table if not exists command_request_reconciliations (
+    id bigint generated always as identity primary key,
+    account_id integer not null references app_users (id) on delete restrict,
+    request_id uuid not null,
+    command text not null,
+    aggregate_type text not null,
+    aggregate_id bigint not null,
+    reported_generation uuid not null references command_ledger_epochs (generation),
+    reported_at timestamptz not null default clock_timestamp(),
+    resolution text
+        constraint command_request_reconciliations_resolution
+        check (resolution in ('executed', 'not_executed', 'record_found')),
+    resolved_by integer references app_users (id) on delete restrict,
+    resolved_at timestamptz,
+    evidence text,
+    constraint command_request_reconciliations_key unique (account_id, request_id),
+    constraint command_request_reconciliations_resolved_together
+        check ((resolution is null) = (resolved_by is null and resolved_at is null and evidence is null)),
+    constraint command_request_reconciliations_evidence_present
+        check (evidence is null or length(btrim(evidence)) > 0)
+);
+
+create or replace function command_request_reconciliations_guard() returns trigger
+language plpgsql as $$
+begin
+    if new.id is distinct from old.id
+       or new.account_id is distinct from old.account_id
+       or new.request_id is distinct from old.request_id
+       or new.command is distinct from old.command
+       or new.aggregate_type is distinct from old.aggregate_type
+       or new.aggregate_id is distinct from old.aggregate_id
+       or new.reported_generation is distinct from old.reported_generation
+       or new.reported_at is distinct from old.reported_at
+       or old.resolution is not null then
+        raise exception using errcode = 'integrity_constraint_violation',
+            message = 'M-01: a reconciliation''s identity is immutable and its resolution is recorded once';
+    end if;
+    return new;
+end
+$$;
+
+drop trigger if exists trg_command_request_reconciliations_guard on command_request_reconciliations;
+create trigger trg_command_request_reconciliations_guard
+    before update on command_request_reconciliations
+    for each row execute function command_request_reconciliations_guard();
+
+drop trigger if exists trg_command_request_reconciliations_retained on command_request_reconciliations;
+create trigger trg_command_request_reconciliations_retained
+    before delete on command_request_reconciliations
+    for each row execute function command_requests_retained();
+
+drop trigger if exists trg_command_request_reconciliations_retained_truncate on command_request_reconciliations;
+create trigger trg_command_request_reconciliations_retained_truncate
+    before truncate on command_request_reconciliations
+    for each statement execute function command_requests_retained();
+
+-- The client reports an id that lookup, claim or close called unverifiable.
+-- A surviving row or an id of the current segment is not reportable: the
+-- state is returned instead, identity-checked.
+create or replace function command_request_report_unverifiable(
+    p_account_id integer, p_request_id uuid, p_command text, p_aggregate_type text, p_aggregate_id bigint,
+    p_request_generation uuid default null)
+returns table (request_state text, reconciliation_id bigint, resolution text)
+language plpgsql as $$
+declare
+    looked record;
+    report command_request_reconciliations;
+begin
+    if (command_ledger_trust()).trust_state <> 'trusted' then
+        raise exception using errcode = 'P4E08', message = 'ledger_uncertified';
+    end if;
+    select * into looked from command_request_lookup(p_account_id, p_request_id, p_command, p_aggregate_type,
+                                                     p_aggregate_id, p_request_generation);
+    if looked.request_state <> 'unverifiable' then
+        request_state := looked.request_state;
+        return next;
+        return;
+    end if;
+    insert into command_request_reconciliations (account_id, request_id, command, aggregate_type, aggregate_id,
+                                                 reported_generation)
+    values (p_account_id, p_request_id, p_command, p_aggregate_type, p_aggregate_id,
+            (command_ledger_trust()).generation)
+    on conflict (account_id, request_id) do nothing
+    returning id into reconciliation_id;
+    select * into strict report from command_request_reconciliations rc
+     where rc.account_id = p_account_id and rc.request_id = p_request_id;
+    if report.command is distinct from p_command
+       or report.aggregate_type is distinct from p_aggregate_type
+       or report.aggregate_id is distinct from p_aggregate_id then
+        raise exception using errcode = 'P4E05', message = 'request_id_reused';
+    end if;
+    request_state := 'reported';
+    reconciliation_id := report.id;
+    resolution := report.resolution;
+    return next;
+end
+$$;
+
+-- Operator resolution. The application authorizes the operator (operator
+-- role, application/ boundary); the database records who resolved it. The
+-- closed row waits on the unique key for any in-flight original: if a row
+-- commits first, it is the answer ('record_found') and no resolution is
+-- invented.
+create or replace function command_request_reconcile(
+    p_operator_id integer, p_account_id integer, p_request_id uuid, p_command text, p_aggregate_type text,
+    p_aggregate_id bigint, p_resolution text, p_evidence text)
+returns table (request_state text, recorded_result jsonb)
+language plpgsql as $$
+declare
+    report command_request_reconciliations;
+    inserted_id bigint;
+    existing command_requests;
+    outcome jsonb;
+begin
+    if (command_ledger_trust()).trust_state <> 'trusted' then
+        raise exception using errcode = 'P4E08', message = 'ledger_uncertified';
+    end if;
+    if p_resolution not in ('executed', 'not_executed') or p_evidence is null or length(btrim(p_evidence)) = 0 then
+        raise exception using errcode = 'invalid_parameter_value', message = 'reconciliation_needs_resolution_and_evidence';
+    end if;
+    select * into report from command_request_reconciliations rc
+     where rc.account_id = p_account_id and rc.request_id = p_request_id
+     for update;
+    if not found then
+        raise exception using errcode = 'P4E11', message = 'reconciliation_not_reported';
+    end if;
+    if report.command is distinct from p_command
+       or report.aggregate_type is distinct from p_aggregate_type
+       or report.aggregate_id is distinct from p_aggregate_id then
+        raise exception using errcode = 'P4E05', message = 'request_id_reused';
+    end if;
+    if report.resolution is not null then
+        request_state := 'already_reconciled';
+        select cr.result into recorded_result from command_requests cr
+         where cr.account_id = p_account_id and cr.request_id = p_request_id;
+        return next;
+        return;
+    end if;
+    outcome := jsonb_build_object('closed', true, 'reconciled', p_resolution, 'reconciliation_id', report.id::text);
     insert into command_requests (account_id, request_id, command, kind, aggregate_type, aggregate_id,
                                   result, completed_at)
     values (p_account_id, p_request_id, p_command, 'closed', p_aggregate_type, p_aggregate_id,
-            jsonb_build_object('closed', true), clock_timestamp())
+            outcome, clock_timestamp())
     on conflict (account_id, request_id) do nothing
     returning id into inserted_id;
     if inserted_id is not null then
-        request_state := 'closed';
-        recorded_result := jsonb_build_object('closed', true);
+        update command_request_reconciliations
+           set resolution = p_resolution, resolved_by = p_operator_id, resolved_at = clock_timestamp(),
+               evidence = p_evidence
+         where id = report.id;
+        request_state := 'reconciled';
+        recorded_result := outcome;
         return next;
         return;
     end if;
@@ -454,34 +946,11 @@ begin
        or existing.aggregate_id is distinct from p_aggregate_id then
         raise exception using errcode = 'P4E05', message = 'request_id_reused';
     end if;
-    request_state := case when existing.kind = 'closed' then 'already_closed' else 'committed' end;
-    recorded_result := existing.result;
-    return next;
-end
-$$;
-
--- Lookup: read-only. 'no_record' is not proof of non-execution (an original
--- may still be in flight); only close gives a definitive answer.
-create or replace function command_request_lookup(
-    p_account_id integer, p_request_id uuid, p_command text, p_aggregate_type text, p_aggregate_id bigint)
-returns table (request_state text, recorded_result jsonb)
-language plpgsql stable as $$
-declare
-    existing command_requests;
-begin
-    select * into existing from command_requests cr
-     where cr.account_id = p_account_id and cr.request_id = p_request_id;
-    if not found then
-        request_state := 'no_record';
-        return next;
-        return;
-    end if;
-    if existing.command is distinct from p_command
-       or existing.aggregate_type is distinct from p_aggregate_type
-       or existing.aggregate_id is distinct from p_aggregate_id then
-        raise exception using errcode = 'P4E05', message = 'request_id_reused';
-    end if;
-    request_state := case when existing.kind = 'closed' then 'closed' else 'committed' end;
+    update command_request_reconciliations
+       set resolution = 'record_found', resolved_by = p_operator_id, resolved_at = clock_timestamp(),
+           evidence = p_evidence
+     where id = report.id;
+    request_state := 'record_found';
     recorded_result := existing.result;
     return next;
 end
@@ -499,13 +968,13 @@ delete from schema_migrations where filename = 'command_request_ledger_migration
 commit;
 ```
 
-Because the forward script is idempotent, re-applying it is then a no-op. The retained rows matter. If the ledger were dropped and later re-created, a client still holding a request ID issued in the last 24 hours could replay it as a *new* request. That is the same ABA hazard M-02's `row_revision_floor` guards against. Retaining the table closes it at no cost (D6). Expiration bounds the hazard in any case: an ID older than 24 hours is refused with or without a ledger.
+Because the forward script is idempotent, re-applying it is then a no-op. The retained rows matter. If the ledger were dropped and later re-created, a client still holding a request ID issued in the last 24 hours could replay it as a *new* request. That is the same ABA hazard M-02's `row_revision_floor` guards against. Retaining the table closes it at no cost (D6). Expiration bounds the hazard in any case: an ID older than 24 hours is refused with or without a ledger. Revision 6 closes it completely. A re-created ledger has no certification, so it refuses every governed write. After it is certified, every ID issued before the certification is unverifiable (G1, G4).
 
 ### 3.4 Rollback (destructive; only with written owner approval)
 
-Dropping the table also removes its foreign-key triggers on `app_users`, which needs **`ACCESS EXCLUSIVE` on `app_users`** (measured, R1). While that lock is held, every command's account check waits. The script therefore takes both tables at once, `NOWAIT`, never upgrading from a weaker lock, and within the same bounded budget. Run it only when no requests are in flight, and only once no pre-drop request ID can still be accepted: at least **25 hours** after the application rollback (the acceptance window plus margin).
+Dropping the table also removes its foreign-key triggers on `app_users`, which needs **`ACCESS EXCLUSIVE` on `app_users`** (measured, R1). While that lock is held, every command's account check waits. The script therefore takes `app_users` and the three ledger tables at once, `NOWAIT`, never upgrading from a weaker lock, and within the same bounded budget. Run it only when no requests are in flight. *(Revision 4's 25-hour wait is no longer needed for safety: a re-created ledger refuses every pre-drop ID, as the next paragraph explains.)*
 
-**Revision 5 consequence.** The ledger is the only record that resolves an unresolved request ID. After a drop, close and lookup can no longer distinguish "executed" from "never executed" for any pre-drop ID: a re-created ledger would close such an ID as "not executed" even if it ran. The destructive rollback therefore requires every client to discard pre-drop pending operations into **operator review** (section 4.1), never close. The `TRUNCATE` trigger does not block `DROP TABLE`. This rollback remains owner-approved only.
+**Revision 6 consequence.** The ledger is the only record that resolves an unresolved request ID, and a drop destroys it. Revision 5 left it to procedure to send pre-drop pending operations to review. Revision 6 enforces that in the database. The drop removes the certifications with the ledger, and re-application creates both empty. Until an operator certifies (reason `ledger_recreated`), every governed write is refused (`P4E08`) and lookup answers `unverifiable`. After certification, every ID issued before it is unverifiable: never executed, never closed, only reported and reconciled by an operator (section 4.10; G1, G4; contract T2). The `TRUNCATE` trigger does not block `DROP TABLE`. This rollback remains owner-approved only.
 
 <!-- m01:rollback-drop -->
 ```sql
@@ -526,7 +995,8 @@ begin
 
         acquired := false;
         begin
-            lock table app_users, command_requests in access exclusive mode nowait;
+            lock table app_users, command_requests, command_request_reconciliations, command_ledger_epochs
+                in access exclusive mode nowait;
             acquired := true;
         exception when lock_not_available then
             null;
@@ -544,18 +1014,29 @@ begin
     end loop;
     raise exception using
         errcode = 'lock_not_available',
-        message = 'M-01 rollback: app_users and command_requests were not both available within ' || budget::text
+        message = 'M-01 rollback: app_users and the ledger tables were not all available within ' || budget::text
             || '; nothing was changed - retry when they are idle',
         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end
 $$;
+drop table if exists command_request_reconciliations;
 drop table if exists command_requests;
+drop table if exists command_ledger_epochs;
+drop function if exists command_request_reconcile(integer, integer, uuid, text, text, bigint, text, text);
+drop function if exists command_request_report_unverifiable(integer, uuid, text, text, bigint, uuid);
+drop function if exists command_request_reconciliations_guard();
+drop function if exists command_request_claim(integer, uuid, text, smallint, bytea, text, bigint, uuid);
+drop function if exists command_request_close(integer, uuid, text, text, bigint, uuid);
+drop function if exists command_request_lookup(integer, uuid, text, text, bigint, uuid);
+drop function if exists command_request_continuity(uuid, uuid);
+drop function if exists command_ledger_certify(integer, text, text, uuid);
+drop function if exists command_ledger_epochs_immutable();
+drop function if exists command_ledger_epochs_stamp();
+drop function if exists command_ledger_trust();
+drop function if exists command_ledger_fingerprint();
 drop function if exists command_requests_guard();
 drop function if exists command_requests_completed();
 drop function if exists command_requests_stamp();
-drop function if exists command_request_claim(integer, uuid, text, smallint, bytea, text, bigint);
-drop function if exists command_request_close(integer, uuid, text, text, bigint);
-drop function if exists command_request_lookup(integer, uuid, text, text, bigint);
 drop function if exists command_requests_retained();
 drop function if exists command_request_window_state(timestamptz, timestamptz);
 drop function if exists command_request_issued_at(uuid);
@@ -605,12 +1086,19 @@ A read-only lookup cannot see an original that is still executing: its claim is 
   - A different command or load gets `P4E05` (422 `request_id_reused`), with nothing returned or written; this holds after waiting for a concurrent original too.
   - A repeated close with the same identity returns `already_closed`.
   - A command claim on a closed ID with the same identity gets `P4E06` (409 `request_closed`).
+- **Continuity (revision 6).** Close, like a claim, needs a certified ledger (`P4E08`, 503 `ledger_uncertified`). Without a row, close is definitive only for an ID of the current continuity segment. For an older ID, or one carrying another generation, it returns `P4E07` (409 `ledger_continuity_unverifiable`) and writes nothing, and lookup answers `unverifiable`. That ID goes to operator reconciliation (section 4.10). A surviving row from any segment is answered exactly as above.
 
 **Lifecycle states (revision 4)** add **closed (not executed)** to revision 3's states.
 - **From outcome unknown,** the client tries the lookup first. Then, while the ID is still valid, either an exact retry (inputs re-entered and the fingerprint matches) or, at the operator's choice, **close**.
 - **A new action is offered without extra review** only after **committed** (labeled "do again"), **definitively refused**, or **closed (not executed)**.
 - **After expired without recoverable outcome,** a new action is offered only after the operator's audited review, as in revision 3.
 - **Closing is the safe default** whenever the operator abandons an unknown request: it turns "unknown" into a definitive answer without storing or re-sending any content.
+
+**Lifecycle states (revision 6)** add the following:
+- **The pending record** also keeps the `generation` the server reported when the ID was minted. Records written before revision 6 have none, and the issue-time rule alone then decides.
+- **Awaiting ledger certification:** the ledger is uncertified. The record is kept, nothing is decided, and recovery runs again after certification.
+- **Needs reconciliation:** the ID is unverifiable and has been reported. The client shows the command and load and blocks a new action.
+- **Reconciled (executed)** and **reconciled (not executed):** the operator's resolution. Either one allows a new action, which is labeled "do again" after the first.
 
 ### 4.2 Canonical request hash (version 1)
 
@@ -719,6 +1207,7 @@ Handler outcome classification (D4 approved; processor change only, no DDL, sinc
   - `not_delivered_operator_declared`: closes the event, with no automatic send;
   - `resent_as_new_request`: links the new request ID; the original stays as it was resolved or still uncertain.
 - **At most one automatic call.** The outbox claim (`status = 'processing'`, committed before the handler runs) is the write-ahead marker for the provider call. A reclaimed `processing` event becomes `uncertain`, never `pending`. Automatic retry follows only a classification proving the call never reached the provider (connection not established).
+- **Across a recovery boundary (revision 6).** A `pending` or `processing` event from an earlier continuity segment may already have been sent in history the restore discarded. Only events of the current trusted segment are sent automatically. Earlier ones become `uncertain` and follow these resolutions, and nothing is sent while the ledger is uncertified (section 4.10; contract T6).
 
 **D5, Twilio capability, verified 2026-12-29 (documentation level).** Twilio's Messages resource reference (`twilio.com/docs/messaging/api/message-resource`) documents **no header parameters and no idempotency key** for creating a message. Twilio documents `Idempotency-Key` for other products, for example Conversation Orchestrator configuration operations with 24-hour retention, and third-party write-ups disagree about messages. The design therefore **does not rely on provider idempotency** for SMS. Re-check before implementing step 5; a documented key for message creation would let G3 retry uncertain sends safely. This was not tested against the live API: no credentials or production access were used.
 
@@ -747,7 +1236,7 @@ Customer email (LC-07) will use the same layers. An SMTP timeout after `DATA` is
 | Close definitive at any age | Yes, the row is always there | Yes, if close and claim consult the tombstone | No: bounded at issue + 25 h; after a purge, a close could report "not executed" for an executed request |
 | Expired ID revived | Never (window, and no deletion) | Never | Never, but only if the guard's lifetime bound held |
 | Mechanics | Append-only table, two triggers | A compaction job keeping key and identity, nulling the outcome; an extra state everywhere | Deadline trigger, delete guard, purge job |
-| Storage | Grows: 422 bytes per row measured; about 31 MB a year nominal, 92 MB at peak (estimated) | About 95 to 150 bytes per row after compaction | Bounded: about 0.6 to 1.8 MB |
+| Storage | Grows: 434 bytes per row measured at revision 6 (422 at revision 5); about 32 MB a year nominal, 95 MB at peak (estimated) | About 95 to 150 bytes per row after compaction | Bounded: about 0.6 to 1.8 MB |
 | Rejected because | n/a | Complexity for little benefit at this volume; a future option | Unsound (R5-1) |
 
 **Why A is safe without a lifetime bound:**
@@ -785,13 +1274,13 @@ Storage alone does not decide this: both are small at CaliTrans's volume (measur
 - **Changing the window** changes the table's check constraint and guard, which is a migration on purpose. The purge horizon is a job setting that must stay at least 25 hours (the guard enforces the floor; P2, P3).
 
 **Storage.**
-- **Measured:** 422 bytes per ledger row at revision 4, which adds the `kind` column (revision 3 measured 394 to 410), including its four indexes (primary key, unique key, `created_at`, aggregate), over 20,000 representative ready-to-dispatch rows. A compact tombstone with its primary key costs 95 bytes. The footprint estimates below are rounded.
+- **Measured:** 434 bytes per ledger row at revision 6, which adds the `generation` column (422 at revisions 4 and 5 with the `kind` column; revision 3 measured 394 to 410), including its four indexes (primary key, unique key, `created_at`, aggregate), over 20,000 representative ready-to-dispatch rows. A compact tombstone with its primary key costs 95 bytes. The footprint estimates below are rounded.
 - **Volume (estimated):** CaliTrans runs 10 to 20 drivers with one dispatcher. Assume 20 to 60 loads a day. Each load gives one ready-to-dispatch, about 2 to 5 logged communications and 1 to 3 documents, so about 200 covered requests a day nominally, up to about 600 at peak.
 - **Footprint (estimated):**
 
 | Retention | Nominal (200/day) | Peak (600/day) |
 | --- | --- | --- |
-| **Ledger, retained (revision 5), per year** | **30.8 MB** | **92.4 MB** |
+| **Ledger, retained (revision 6), per year** | **31.7 MB** | **95.0 MB** |
 | Ledger, 7 days (revision 2 to 4) | 0.59 MB | 1.8 MB |
 | Ledger, 30 days (for comparison) | 2.5 MB | 7.6 MB |
 | Tombstones, per year (not recommended) | 6.9 MB | 20.8 MB |
@@ -800,7 +1289,7 @@ Storage alone does not decide this: both are small at CaliTrans's volume (measur
 - **Stored:** account id, request id, its issue time, command name, a SHA-256, aggregate type and id, and the outcome's identifiers, revisions and statuses.
 - **Never stored:** message bodies, phone numbers, email addresses, filenames, file content, tokens.
 - **Plain hash:** a plain hash is sufficient (section 4.2).
-- **Backups:** the ledger lives in the same database, so a restore keeps it consistent with the operational rows it describes. Because new claims depend on the ID's age at admission, a restore cannot revive an ID older than 24 hours either. A restored ledger may no longer contain a recent committed outcome; recovery must report that uncertainty rather than mint a replacement ID automatically.
+- **Backups:** the ledger lives in the same database, so a restore keeps it consistent with the operational rows it describes. Because new claims depend on the ID's age at admission, a restore cannot revive an ID older than 24 hours either. A restored ledger may no longer contain a recent committed outcome; recovery must report that uncertainty rather than mint a replacement ID automatically. Revision 6 enforces this: a restored ledger is uncertified until an operator certifies it, and every ID from before that certification without a row goes to operator reconciliation (section 4.10).
 - **Account deletion** is refused while rows exist (`ON DELETE RESTRICT`, D7). With retained rows (revision 5), an account that ever made a covered request is deactivated, never deleted, which matches today's practice.
 
 ### 4.8 Event identities for legitimate repeated actions (D10)
@@ -832,13 +1321,105 @@ The revision in a key must be the one **returned by the statement that wrote the
 
 **EI-1A safe-retry contracts, preserved:** `create_load_from_work_item` (`ux_loads_source_intake_id`), `approve_container_movements` (`ux_loads_source_intake_movement` and the quantity guard), and `confirm_work_item_customer` (audit-proven retry) are **not** covered by M-01 and do not change. Their existing suites are acceptance criterion A12. If one of them ever takes a request ID, the ledger step sits between authorization and the intake lock, and the existing guard remains the inner proof.
 
+### 4.10 Recovery after ledger loss, rollback or restoration (revision 6)
+
+**The gap.** The ledger is the only evidence that a request did not execute. Revision 5 treats a missing row as that evidence once close has waited for any in-flight original. That holds only while the ledger has never lost history. Each of these events removes rows for requests that did execute:
+- a destructive rollback followed by re-creation;
+- a restore to an earlier backup;
+- a point-in-time recovery;
+- a failover to an asynchronous replica.
+
+The external effects of those requests, such as an SMS sent or a file stored, are not rolled back. A close after such an event records "not executed" for a request that ran, and the new action it permits repeats it (reproduced on the revision-5 model, R6-1).
+
+**Mechanism: certified continuity segments.** A *segment* is a period in which one server instance has served this ledger without interruption. An operator opens a segment with `command_ledger_certify(operator, reason, note, expected_generation)`. The certification records a new `generation`, the server's `certified_at`, and the instance fingerprint below. The database stamps all of these itself.
+
+| Fingerprint component | Source | Changes on |
+| --- | --- | --- |
+| Server start time | `pg_postmaster_start_time()` | Every restart, crash recovery or failover. Every physical, snapshot or point-in-time restore, because a restored database must start a server (G7) |
+| WAL timeline | `pg_walfile_name(pg_current_wal_lsn())` | Promotion, point-in-time recovery |
+| Cluster system identifier | `pg_control_system()` | A new cluster: restore into a new instance or project, `pg_upgrade` |
+| Database OID | `pg_database` | Restore as a new database, or a database copy (G8 copy) |
+| Ledger and certification table OIDs | `to_regclass(...)` | Logical restore (`pg_restore --clean`), drop and re-creation (G4, G8 logical) |
+
+All five sources are readable by an ordinary role without privileges on PostgreSQL 16.15 and 17.12 (R6-2).
+
+**Trust states:**
+- **Trusted:** the newest certification's fingerprint equals the running instance's.
+- **`uncertified_missing`:** there is no certification, as with a fresh or re-created ledger.
+- **`uncertified_boundary`:** the fingerprint differs.
+
+**Untrusted behaviour.** While the ledger is untrusted:
+- claim, close, report, reconcile and direct inserts are refused with `P4E08` (503 `ledger_uncertified`);
+- lookup still answers: a surviving row is a real commit, and a missing one is `unverifiable` (G1).
+
+**Why the marker cannot roll back silently.** The certification lives in the database, so a restore brings it back too. But it names the instance it was made on, and a restored database always runs on a different instance or in different tables. A restore cannot reproduce the server start time its backup was taken under. A restored certification therefore fails the comparison, and the restored ledger arrives uncertified without anyone having to remember a step (G7, G8; contract T3, T9).
+
+The opposite mistake is also safe, because a certification vouches for nothing before it. Certifying, even by mistake, only opens a new segment, and every older ID stays unverifiable. A data-only restore into a migrated schema has two possible outcomes, and both are safe:
+- it fails on the ledger's checks; or
+- it re-stamps restored certification rows to the moment of the restore, which vouches only for the future.
+
+**The rule: a missing row counts only inside the current segment.** An ID is *in segment* when both of these hold:
+- its UUIDv7 issue time is at or after `certified_at + 5 minutes`, called `accepting_from`;
+- the client's stored generation, when supplied, equals the current one.
+
+Any other ID is *unverifiable*.
+
+The 5 minutes is the existing skew bound. An ID that ran in an earlier segment was admitted no more than 5 minutes before its issue time, and before this certification, so it was issued before `accepting_from`. The boundary is exact to the millisecond (G3). The client's generation is a second check that does not depend on any clock. A certification on a server clock behind any recorded certification or admission is refused (`P4E09`, G6).
+
+For an unverifiable ID with no row:
+- claim returns `P4E07` (409 `ledger_continuity_unverifiable`) and executes nothing;
+- close returns `P4E07` and closes nothing;
+- lookup answers `unverifiable`;
+- a direct insert of a command row is refused by the trigger (G3 to G5).
+
+Surviving rows from any segment replay, close and look up exactly as in revision 5, identity-checked, and a closed row from an earlier segment still blocks its ID. New IDs are accepted from `accepting_from`. The client gets `{generation, accepting_from}` from the server before minting an ID, and does not mint one earlier; the UI shows when commands resume.
+
+**Explicit operator reconciliation:**
+- **Report.** `command_request_report_unverifiable` queues an unverifiable ID under `(account_id, request_id)` with the identity the client holds. A surviving row or an in-segment ID is not reportable; its state is returned instead. A second report with another identity gets `P4E05` (G9).
+- **Resolve.** `command_request_reconcile(operator, ..., resolution, evidence)` needs a report (`P4E11` otherwise), the same identity (`P4E05`) and non-empty evidence (22023). The operator role is authorized at the `application/` boundary, and the database records which account resolved it.
+  - `executed` or `not_executed` writes a closed row whose result carries `reconciled`. The ID can never execute (`P4E06`), and close and lookup return `reconciled` with the resolution (G7, G8).
+  - If an original commits first (the closed row waits on the unique key), the answer is `record_found` with the real outcome, and no resolution is invented (G10; contract T10).
+  - A resolution is written once, and reports are never deleted (G9).
+- **Evidence.** The operator uses the authorized load, document, communication and audit views. For SMS, only request-specific provider evidence counts (section 4.6, D4). A driver's or customer's confirmation is recorded as such.
+
+**External effects.** Delivery events follow the rule in section 4.6: only the current trusted segment's events are sent automatically, and earlier non-terminal events become `uncertain` (contract T6). Implementation step 5 records the segment's generation on each outbox event. A document whose upload was lost with the history leaves an orphan stored file, which the existing storage reconciliation finds. Its retry cannot add a second document, because the old ID is refused.
+
+**Establishing a new trusted boundary after a restore.** This runbook applies to every boundary; only the reason differs: `restart`, `failover`, `restore`, `ledger_recreated` or `maintenance`.
+1. **Restore.** The ledger arrives uncertified. The three covered commands return 503 and the UI says they are paused; reads and every other command keep working.
+2. **Verify** the restored database: migrations, row counts, and the backup's time. An interruption at any point, including inside the certification transaction, leaves the ledger uncertified (G2; contract T8).
+3. **Certify.** An operator certifies with reason `restore`, a note naming the backup and its time, and the generation they reviewed. A stale view gets `P4E10`. Certification is atomic.
+4. **Resume.** New commands are accepted from `accepting_from`, about 5 minutes later.
+5. **Reconcile.** Work the queue as clients report. Delivery events from before the boundary are `uncertain`.
+
+**An application restart is not a boundary.** A Streamlit or FastAPI process restart leaves the fingerprint unchanged. Its in-flight transactions roll back, and recovery and close behave as in revision 5 (contract T7).
+
+**The cost of failing closed.** Every database server restart is a boundary, even a lossless one, because the database cannot tell a restart from a restore of a snapshot taken just before it (contract T9). The cost is small:
+- Only unresolved IDs issued before the boundary are affected: requests whose response was lost around the restart, typically none or a few (**estimated**). Committed requests have rows and replay.
+- The three covered commands pause until an operator certifies (decision R6-D2).
+
+**Alternatives evaluated:**
+
+| Option | Fails closed after every restore? | New infrastructure | Verdict |
+| --- | --- | --- | --- |
+| A. Certification bound to the instance fingerprint (chosen) | Yes: restart, database copy, logical restore and re-creation measured (G4, G7, G8) | None | Simplest sound option |
+| B. Generation pinned in deployment secrets, compared on every write | No: a restore to a backup taken in the same generation matches the pin; also a manual secret change at every boundary | None | Rejected as the mechanism |
+| C. External high-water mark (object storage or a second database) | Yes | A new service | Rejected: new infrastructure, not essential given A |
+| D. Automatic recertification after a restart from WAL continuity | No: a snapshot restore looks like a restart from inside | None | Rejected: unsound |
+| E. Treat rows older than some age as complete | Relies on a transaction-lifetime bound, revision 4's finding | None | Rejected |
+
+**Residual limits:**
+- A superuser who disables triggers can forge certifications or rows. That is outside what any database-enforced invariant can stop, as in revisions 2 to 5.
+- A server clock that regresses across a boundary by less than the gap to the last recorded admission is not detected by `P4E09`. The client's stored generation still detects it. Only a pre-revision-6 client record without a generation relies on the clock alone.
+- Fingerprint readability is measured here on community PostgreSQL. It must be confirmed for the production host's application role at step 1. If any source is unreadable, certification fails and the ledger stays closed; it never fails open.
+- Effects outside the database are reconciled from evidence, not proven by the ledger.
+
 ## 5. Migration safety assessment
 
 PR #41's lessons, applied:
 
 | Lesson (PR #41) | M-01 |
 | --- | --- |
-| Never wait while holding a lock others need (R3 deadlock) | The only existing table touched is `app_users`, taken `NOWAIT` inside a subtransaction and retried holding nothing. Nothing else is locked: measured, only `app_users` and the new table (F1) |
+| Never wait while holding a lock others need (R3 deadlock) | The only existing table touched is `app_users`, taken `NOWAIT` inside a subtransaction and retried holding nothing. Nothing else is locked: measured, only `app_users` and the new tables (F1) |
 | One budget from the transaction's start, checked before and after every attempt, capped sleeps (R4) | Same block as M-02's forward script; refusal raises 55P03 within budget and creates nothing (measured: 0.303 s against 300 ms, F4) |
 | Lock modes are measured, not assumed | Forward on `app_users`: `SHARE ROW EXCLUSIVE` and `ACCESS SHARE`. Commands' `FOR SHARE` account checks proceed while it is held (F3). Destructive rollback: `ACCESS EXCLUSIVE` on `app_users`, taken up front so it never upgrades (R1); refuses cleanly while an account check is in flight (R0) |
 | Conflicts | The forward script waits only for account management writes (create, activate or deactivate, password; `repositories/user_repo.py`); login writes nothing |
@@ -862,7 +1443,8 @@ PR #41's lessons, applied:
    - the evidence checks converted to integration tests;
    - a transaction authorized before expiry whose claim arrives afterward, a claim admitted before expiry whose outcome commits afterward, inclusive millisecond boundaries, and an expired `ON CONFLICT` attempt;
    - lock-budget tests (PR #41 T1 to T6 pattern) against an account writer;
-   - the record-sync test.
+   - the record-sync test;
+   - revision 6: the G checks as integration tests, including a real server restart and a restore to an earlier backup on a disposable cluster. Confirm that the production application role can read every fingerprint source; if one is unreadable, governed writes stay closed.
 2. **Ledger service.** Add `application/common/command_requests.py`:
    - `uuid7()` and `request_issued_at()`;
    - UUIDv7 syntax preflight; the database trigger is authoritative for claim time, with `P4E01`, `P4E02` and `P4E03` mapped to controlled 422 responses;
@@ -870,7 +1452,11 @@ PR #41's lessons, applied:
    - `claim_or_replay(conn, actor, request_id, command, hash, aggregate)`;
    - `record_outcome(conn, claim, result)`.
 
-   Add the database functions `command_request_claim`, `command_request_close` and `command_request_lookup` (section 3.2, part 6), and the API **close** and **lookup** operations over them. Tests: an in-flight original that commits or rolls back; identity mismatch on every path, including after waiting; a repeated close; a late original after close (`P4E06`); close at any age; authorization before close and lookup.
+   Add the database functions `command_request_claim`, `command_request_close` and `command_request_lookup` (section 3.2, part 7), and the API **close** and **lookup** operations over them. Revision 6 adds the following:
+   - the certification, report and reconcile functions (parts 6 and 8);
+   - a read-only `GET /api/v1/command-requests/ledger-status` returning `{trust, generation, accepting_from}`;
+   - an operator-only certify operation and reconciliation queue, authorized at the `application/` boundary;
+   - mappings `P4E07` → 409 `ledger_continuity_unverifiable`, `P4E08` → 503 `ledger_uncertified`, `P4E09` and `P4E10` → 409, and `P4E11` → 409. Tests: an in-flight original that commits or rolls back; identity mismatch on every path, including after waiting; a repeated close; a late original after close (`P4E06`); close at any age; authorization before close and lookup.
 
    Also add the 422 mappings in `api/errors.py`, and a small UUIDv7 generator for the web (`web/lib/state/`), with no new dependency. Tests:
    - unit tests for canonicalization (exact BIGINTs, NFC, refused floats, sorted keys, golden vectors);
@@ -882,9 +1468,9 @@ PR #41's lessons, applied:
    - the web mints one ID per submission and persists the minimal pending record before sending;
    - governed Streamlit callers provide equivalent durable first-party pending identity before enabling these commands. Session state alone is insufficient; until recovery support exists, fail closed with an actionable error rather than minting an untrackable ID.
 
-   Each comes with replay, mismatch, concurrency, authorization-before-replay, BIGINT, zero-write and pending-operation recovery tests, including dialog closure, refresh, remount and supported same-account sign-in recovery.
+   Each comes with replay, mismatch, concurrency, authorization-before-replay, BIGINT, zero-write and pending-operation recovery tests, including dialog closure, refresh, remount and supported same-account sign-in recovery. Clients store the server's generation with each pending record, mint no ID before `accepting_from`, and implement the revision-6 states, including an offline client returning after a restore (contract T4).
 4. **Event identities (D10, no M-01).** Replace the four `time_bucketed_key` uses with the revision-bound keys in section 4.8. Tests: repeated legitimate changes inside five minutes all emit; a refused retry emits nothing.
-5. **Delivery guarantees (D4 approved).** Processor classification (G3), `uncertain` and `delivery_unknown` statuses, an operator list, and provider lookup that treats Twilio list-filter matches as candidates only. Require request-specific correlation before assigning a SID automatically; otherwise retain uncertainty for an audited manual decision. Re-check Twilio's message-create and callback documentation first (D5). Any callback-based correlation mechanism needs its own approval and tests. This must be in place before SMS is enabled in production.
+5. **Delivery guarantees (D4 approved).** Processor classification (G3), `uncertain` and `delivery_unknown` statuses, an operator list, and provider lookup that treats Twilio list-filter matches as candidates only. Require request-specific correlation before assigning a SID automatically; otherwise retain uncertainty for an audited manual decision. Re-check Twilio's message-create and callback documentation first (D5). Record the segment's generation on each outbox event; dispatch only the current trusted segment's events, and turn earlier non-terminal ones `uncertain` (section 4.10, R6-D4). Any callback-based correlation mechanism needs its own approval and tests. This must be in place before SMS is enabled in production.
 6. *(Removed in revision 5)* There is no retention purge job in the MVP. Monitor the table size; a purge is a future, separately approved design (section 4.7).
 7. **Certification.** PostgreSQL 16 and 17.12 full partitioned runs; focused ledger concurrency; web and Streamlit regressions; live browser to FastAPI; exact-head CI; independent review.
 
@@ -923,6 +1509,12 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 | A29 | Command identity (revision 5): claim and replay, close, repeated close and lookup each return or acknowledge an outcome only when the stored `(command, aggregate_type, aggregate_id)` equals the request's. A different command or load gets `P4E05`, with nothing disclosed or written, including when close waited for a concurrent original that then committed under another command (I2 to I7, I10; R5-2a to R5-2d; contract S12 to S14) |
 | A28 | SMS evidence: a SID already associated with another message cannot be assigned (unique index). A missing provider match changes no state. Every operator resolution records actor, time and evidence. A reclaimed `processing` event becomes `uncertain`, never `pending` |
 | A25 | The ready-to-dispatch command checks both current `LOAD_READY_TO_DISPATCH` and `DRIVER_MESSAGE_SEND` permissions before claim, read-only outcome lookup or replay |
+| A30 | Continuity (revision 6): with no certification, or a certification made on another instance or for other tables, claim, close, report, reconcile and direct inserts are refused (`P4E08`), and lookup still reads surviving rows. This is measured after re-creation, a real server restart, and a restore to an earlier backup by database copy and by `pg_restore` (G1, G7, G8) |
+| A31 | An ID issued before `certified_at + 5 min`, or carrying another or unknown generation, with no row, is never executed or closed (`P4E07`, zero writes) and looks up as `unverifiable`. The boundary is exact to the millisecond. A surviving row from any segment replays, closes and looks up identity-checked (G3 to G5, G7, G8; contract T0 to T5) |
+| A32 | Certification is atomic, server-stamped and append-only. A stale expected generation gets `P4E10`; a clock behind the ledger gets `P4E09`. An interrupted certification leaves the ledger uncertified (G2, G6; contract T8) |
+| A33 | Reconciliation requires a report and the same identity (`P4E05`, `P4E11`), an authorized operator and evidence. It writes a closed row (`P4E06` thereafter), is written once, is never deleted, and returns `record_found` when an in-flight original commits first (G7 to G10; contract T10, T11) |
+| A34 | Clients keep the request ID, command identity and generation across offline periods and restores. They block a new action in *awaiting ledger certification* and *needs reconciliation*, and allow one after a reconciled resolution (contract T4) |
+| A35 | Delivery events from an earlier segment are never sent automatically; nothing is sent while the ledger is uncertified. An application restart is not a boundary (contract T6, T7) |
 
 ## 8. Owner decision record (2026-12-29)
 
@@ -933,7 +1525,7 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 | D3 | Retention | **Modify the retention design** | Section 4.7: enforceable expiration (24 h window, 5 min skew, 25 h delete guard), 7-day retention, no tombstones; storage measured and estimated. **Revision 5 proposes superseding the 7-day retention and 25-hour guard with retention without purge (R5-D1)** |
 | D4 | Uncertain SMS delivery reconciliation | **Approved** | Section 4.6, G3 to G5; implementation step 5, before SMS is enabled in production |
 | D5 | Provider idempotency | **Verify Twilio before relying on it** | Verified at documentation level 2026-12-29: no idempotency key for message create, so the design does not rely on one; re-check before step 5 |
-| D6 | Rollback | **Preserve the ledger by default** | Section 3.3. The drop rollback (3.4) needs separate written approval; with a retained ledger, a drop sends every pre-drop pending operation to operator review |
+| D6 | Rollback | **Preserve the ledger by default** | Section 3.3. The drop rollback (3.4) needs separate written approval. Revision 6 enforces in the database what revision 5 left to procedure: a re-created ledger is uncertified, and every pre-drop ID goes to operator reconciliation |
 | D7 | Accounts with ledger records | **Restrict deletion** | `ON DELETE RESTRICT` (L7) |
 | D8 | Scope | **Three commands** | Section 2 |
 | D9 | What is recorded | **Committed outcomes only** | Section 4.3 |
@@ -949,7 +1541,11 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 - **R5-D2** (revision 5): approve the identity rule. Every row stores `(command, aggregate_type, aggregate_id)` (`NOT NULL`, immutable), and every outcome-returning path compares it in the database (`P4E05` on mismatch);
 - **N2** (revision 4, amended in revision 5): approve the close operation and its `kind = 'closed'` row, admitted at any age after issue and identity-checked, within the three-command scope;
 - **N3** (revision 4): approve the partial unique index on `dispatch_messages (provider, provider_message_id)` in implementation step 5. That is a change outside the M-01 table, so it needs its own migration review then;
-- a re-check of Twilio's documentation before the delivery work (step 5).
+- a re-check of Twilio's documentation before the delivery work (step 5);
+- **R6-D1** (revision 6): approve **certified continuity segments**, in the same M-01 migration. This covers the `command_ledger_epochs` and `command_request_reconciliations` tables, the `generation` column, the trust, certify, report and reconcile functions, and SQLSTATEs `P4E07` to `P4E11` (sections 3.2, 4.10);
+- **R6-D2** (revision 6): accept that **every database server restart, failover or restore is a boundary**. The three covered commands pause until an operator certifies the running instance, and new IDs are accepted 5 minutes after certification. The alternative, automatic recertification, is unsound (section 4.10);
+- **R6-D3** (revision 6): name the roles that may **certify** and **reconcile**. The proposal is manager and administrator, not dispatcher, so the person who submitted a request does not resolve it. Reconciliation is audited with evidence;
+- **R6-D4** (revision 6): approve the delivery rule. Only the current segment's events are sent automatically, and earlier non-terminal events become `uncertain` (step 5).
 
 **Revision 3 P2 closure for independent review:** P2-01 is addressed by the single database admission instant and tested at and across the expiry boundary (E1-E9). P2-02 is addressed by the durable, account-bound pending-operation lifecycle and A22-A23, including expired-outcome retrieval. P2-03 is addressed by request-specific provider correlation, candidate-only fuzzy matches and A19/A24. The latter two are design scenarios, not implemented client or Twilio behavior. No command beyond the approved three is added.
 
@@ -989,5 +1585,31 @@ These results are from disposable PostgreSQL 17.12, and at revision 5 also 16.15
 | control | R5-2e, R5-2f: matching identity | Committed outcome; already closed | Same |
 
 The P2 closure in section 9 is preserved. Revision 4's rows that rely on the deadline (P2-01 "guard sound") and on the 25-hour close window are superseded by R5-1, and the identity rule strengthens P2-02's close.
+
+## 11. R6 closure (review of `b52fb62`)
+
+**The finding.** After ledger loss, a destructive rollback or a database restore, recovery read a missing row as proof of non-execution.
+
+**Reproduced** on the revision-5 reference model at `b52fb62` (`probe_m01_r6.py`, `r6_probes.txt`). A request commits and sends its SMS. The ledger then loses its row, through a drop and re-creation or a restore. The client's recovery returns `closed_not_executed`, a new action is allowed, and that new action would send the SMS again.
+
+**Evidence for revision 6:**
+- The SQL validator passes all 56 checks on PostgreSQL 16.15 and all 55 on 17.12 (`validation_r6_pg16.txt`, `validation_r6_pg17.txt`). The logical restore runs only where a matching `pg_dump` is installed, which here is 16.15.
+- The contract model passes 36 scenarios (`contract_scenarios_result.txt`).
+
+| Required scenario | Revision 5 (`b52fb62`) | Revision 6 | Evidence |
+| --- | --- | --- | --- |
+| Intact ledger | Correct | Unchanged: all revision-5 checks pass, and close stays definitive within a segment | Validator F to I, K, RT, Y; contract S0 to S14, T1 |
+| Ledger drop and re-creation | **Closes pre-drop IDs as "not executed"** | Uncertified until certified (`P4E08`). Then old IDs are unverifiable (`P4E07`) and reported | G1, G4; R6-1; T2 |
+| Restore to an earlier backup | **Same** | The restored certification no longer matches, so the ledger is uncertified. A lost request is never re-executed or closed; a surviving one replays; the operator's `executed` reaches the client with one execution | G8 (copy, and logical on 16.15); R6-1; T3 |
+| Offline client returning after restoration | **Closes and allows a new action** | Keeps account, command, load and generation. Reported; needs reconciliation; a new action only after the resolution | T4 |
+| Missing or unknown recovery generation | n/a | No certification: writes refused, lookup `unverifiable`. Unknown client generation: `P4E07`. A missing client generation falls back to the issue-time rule | G1, G5; T5 |
+| Previously committed external effect | **Re-sent after a new action** | Never repeated. Earlier-segment delivery events become `uncertain`; operator `executed` with provider evidence; no second send | G8; T0, T6 |
+| Application restart without ledger loss | Correct | Not a boundary: same generation, close definitive | T7 |
+| Maintenance interrupted before recovery certification | n/a | Stays uncertified: no execution or close. A stale certification is refused (`P4E10`) | G2; T8 |
+| Additional: lossless database restart | **Same as restore** | A boundary by design (fail closed), measured with a real restart | G7; T9 |
+| Additional: reconciliation against an original still in flight | n/a | Waits on the key and returns `record_found` with the real outcome | G10; T10 |
+| Additional: authorization | Preserved | Account-scoped reports; identity-checked report and resolution; operator-only resolution; authorization before any state | G9; T11 |
+
+Every earlier closure (sections 9 and 10) is preserved.
 
 Separately tracked, unchanged by this design: LC-08-SCHEMA-01, AUTH-READ-01, the remaining static coverage guard P3, backup restoration, and the legacy Streamlit inbox bypass.
