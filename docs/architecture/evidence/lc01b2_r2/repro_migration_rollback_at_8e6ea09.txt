@@ -1,0 +1,12 @@
+# R2-P2-02 reproduction: M8a/M8b (tests/integration/operations_inbox/test_m02_row_revision_migration.py, added in this closure)
+# run against database/row_revision_migration.sql as committed at 8e6ea09bf2b8b4676f797f1c31d8be4b36e7e69c
+# PostgreSQL 17.12, disposable, synthetic data
+# command: PGBIN=/opt/pg17-12/bin PGMAJOR=17 bash pg_run_cmd_v.sh . python -m pytest -q -rA tests/integration/operations_inbox/test_m02_row_revision_migration.py -k m8
+
+E       AssertionError: floor 4 misses revision 5 committed during the rollback
+E       assert 4 >= 5
+E           AssertionError: a revision issued before the rollback matches again
+E           assert 9 > 9
+FAILED ...::test_m8a_writer_in_flight_when_rollback_starts_is_covered_by_the_floor
+FAILED ...::test_m8b_writer_arriving_during_rollback_waits_and_obsolete_revisions_stay_invalid
+2 failed, 7 deselected in 0.97s

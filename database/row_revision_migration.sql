@@ -19,6 +19,17 @@
 --
 -- Idempotent: re-running it (manually) changes nothing; the base is
 -- re-derived from the same floor and existing columns are kept.
+--
+-- Lock order (LC-01B.2-R2-CLOSURE, R2-P2-02): this file and its rollback
+-- take the three table locks first, together, in one order - loads,
+-- order_intake, order_intake_drafts - then touch row_revision_floor. The
+-- ALTER/DROP statements need ACCESS EXCLUSIVE anyway, so taking it up
+-- front adds no lock strength; it removes lock upgrades and the reverse
+-- drop order that could deadlock the two scripts or a writer. Ordinary
+-- reads and writes are unaffected once the transaction commits.
+
+-- 0. Lock order: all three tables, before anything else -----------------
+lock table loads, order_intake, order_intake_drafts in access exclusive mode;
 
 -- 1. The safeguard: highest revision issued before any rollback ------------
 create table if not exists row_revision_floor (
@@ -83,12 +94,18 @@ end
 $$ language plpgsql;
 
 -- Rollback (run only after the application code that reads row_revision has
--- been rolled back; one transaction). It records the floor FIRST and keeps
--- row_revision_floor: that table is the rollback/reapply safeguard. Drop it
--- only with written owner approval, and only if M-02 will never be applied
--- again to this database.
+-- been rolled back; one transaction). It first locks the three tables -
+-- same order as above - so no writer is in flight or can commit while it
+-- runs: the floor it then samples covers every revision ever issued
+-- (R2-P2-02). It records the floor before dropping anything and keeps
+-- row_revision_floor: that table is the rollback/reapply safeguard. Drop
+-- it only with written owner approval, and only if M-02 will never be
+-- applied again to this database. The lock waits for open transactions on
+-- those tables; set lock_timeout for the session if the wait must be
+-- bounded (a timeout rolls the whole rollback back, changing nothing).
 --
 -- begin;
+-- lock table loads, order_intake, order_intake_drafts in access exclusive mode;
 -- insert into row_revision_floor (singleton, floor_revision)
 -- select true, greatest(
 --     coalesce((select max(row_revision) from loads), 0),
@@ -97,15 +114,15 @@ $$ language plpgsql;
 -- on conflict (singleton) do update
 --     set floor_revision = greatest(row_revision_floor.floor_revision, excluded.floor_revision),
 --         recorded_at = now();
--- drop trigger if exists trg_order_intake_drafts_row_revision on order_intake_drafts;
--- drop trigger if exists trg_order_intake_row_revision on order_intake;
 -- drop trigger if exists trg_loads_row_revision on loads;
+-- drop trigger if exists trg_order_intake_row_revision on order_intake;
+-- drop trigger if exists trg_order_intake_drafts_row_revision on order_intake_drafts;
 -- drop function if exists bump_row_revision();
--- alter table order_intake_drafts drop constraint if exists order_intake_drafts_row_revision_positive;
--- alter table order_intake drop constraint if exists order_intake_row_revision_positive;
 -- alter table loads drop constraint if exists loads_row_revision_positive;
--- alter table order_intake_drafts drop column if exists row_revision;
--- alter table order_intake drop column if exists row_revision;
+-- alter table order_intake drop constraint if exists order_intake_row_revision_positive;
+-- alter table order_intake_drafts drop constraint if exists order_intake_drafts_row_revision_positive;
 -- alter table loads drop column if exists row_revision;
+-- alter table order_intake drop column if exists row_revision;
+-- alter table order_intake_drafts drop column if exists row_revision;
 -- delete from schema_migrations where filename = 'row_revision_migration.sql';
 -- commit;

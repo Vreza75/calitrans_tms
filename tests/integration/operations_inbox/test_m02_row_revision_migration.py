@@ -260,3 +260,146 @@ def test_m7_after_rollback_and_reapply_no_obsolete_revision_can_match(db):
                     assert matched is None, (load_id, old)
             with engine.begin() as conn:
                 conn.execute(text("update loads set dispatcher_notes = 'moving on' where id = :id"), {"id": BIG})
+
+
+# --- M8: rollback serialized against writers (LC-01B.2-R2-CLOSURE, R2-P2-02) ---
+#
+# The floor must cover every revision ever issued, including one written by
+# a transaction that overlaps the rollback. Otherwise re-application seeds
+# a row at a revision a client already holds, and that obsolete request
+# matches again.
+
+def _fresh(url):
+    reset_scratch_schema(url)
+    reset_scratch_data(url)
+    engine = get_engine(url)
+    with engine.begin() as conn:
+        conn.execute(text("insert into loads (id, booking_number, status) values (:a, 'M08-A', 'New'), (:b, 'M08-B', 'New')"),
+                     {"a": BIG, "b": ADJACENT})
+        conn.execute(text("insert into order_intake (source, raw_text, parsed_data, intake_status, conversation_key, review_status)"
+                          " values ('manual', 'x', '{}'::jsonb, 'Synced', 'M08-KEY', 'Open')"))
+        for _ in range(3):  # BIG holds the highest revision issued
+            conn.execute(text("update loads set booking_number = booking_number where id = :i"), {"i": BIG})
+    return engine
+
+
+def _max_revision(conn) -> int:
+    return conn.execute(text(
+        "select greatest((select max(row_revision) from loads), (select max(row_revision) from order_intake),"
+        " coalesce((select max(row_revision) from order_intake_drafts), 0))"
+    )).scalar_one()
+
+
+def _min_revision(conn) -> int:
+    return conn.execute(text(
+        "select least((select min(row_revision) from loads), (select min(row_revision) from order_intake))"
+    )).scalar_one()
+
+
+def _wait_until_waiting_on_a_lock(engine, application_name, timeout=20.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with engine.connect() as conn:
+            if conn.execute(text(
+                "select count(*) from pg_stat_activity where application_name = :n and wait_event_type = 'Lock'"
+            ), {"n": application_name}).scalar_one():
+                return
+        time.sleep(0.05)
+    raise AssertionError(f"{application_name} never waited on a lock")
+
+
+def _rollback_in_thread(engine, statements, errors, application_name="m02_rollback"):
+    def run():
+        try:
+            with engine.connect() as conn:
+                conn.execute(text(f"set application_name = '{application_name}'"))
+                conn.commit()
+                with conn.begin():
+                    for statement in statements:
+                        conn.execute(text(statement))
+        except Exception as exc:  # pragma: no cover - surfaced by the assertion below
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+def test_m8a_writer_in_flight_when_rollback_starts_is_covered_by_the_floor():
+    url = require_scratch_database_url()
+    engine = _fresh(url)
+    writer = engine.connect()
+    writer_tx = writer.begin()
+    issued = writer.execute(text("update loads set status = 'Dispatched' where id = :i returning row_revision"),
+                            {"i": BIG}).scalar_one()
+    errors: list[Exception] = []
+    try:
+        thread = _rollback_in_thread(engine, rollback_statements(), errors)
+        _wait_until_waiting_on_a_lock(engine, "m02_rollback")
+        writer_tx.commit()  # the in-flight revision is issued while the rollback runs
+    finally:
+        if writer_tx.is_active:
+            writer_tx.rollback()
+        writer.close()
+    thread.join(60)
+    assert not thread.is_alive() and not errors, errors
+    with engine.connect() as conn:
+        floor = conn.execute(text("select floor_revision from row_revision_floor")).scalar_one()
+    assert floor >= issued, f"floor {floor} misses revision {issued} committed during the rollback"
+    reapply(url)
+    with engine.connect() as conn:
+        assert _min_revision(conn) > issued
+
+
+def test_m8b_writer_arriving_during_rollback_waits_and_obsolete_revisions_stay_invalid():
+    url = require_scratch_database_url()
+    engine = _fresh(url)
+    statements = rollback_statements()
+    with engine.begin() as conn:  # existing permissions must survive rollback and re-application
+        conn.execute(text("do $$ begin if not exists (select 1 from pg_roles where rolname = 'm02_reader') then"
+                          " create role m02_reader nologin; end if; end $$"))
+        conn.execute(text("grant select on loads, order_intake to m02_reader"))
+    acl = "select relname, relacl::text from pg_class where relname in ('loads', 'order_intake', 'order_intake_drafts') order by 1"
+    with engine.connect() as conn:
+        issued = _max_revision(conn)
+        acl_before = conn.execute(text(acl)).all()
+    rollback_conn = engine.connect()
+    rollback_tx = rollback_conn.begin()
+    try:
+        # Run the rollback up to and including the floor sample.
+        sample = next(i for i, s in enumerate(statements) if s.lower().startswith("insert into row_revision_floor"))
+        for statement in statements[: sample + 1]:
+            rollback_conn.execute(text(statement))
+        # A writer arrives after the sample: it must wait for the rollback.
+        with engine.connect() as writer:
+            writer.execute(text("set lock_timeout = '1500ms'"))
+            writer.commit()
+            try:
+                with writer.begin():
+                    issued = max(issued, writer.execute(text(
+                        "update loads set status = 'Dispatched' where id = :i returning row_revision"), {"i": BIG}
+                    ).scalar_one())
+                blocked = False
+            except Exception as exc:
+                assert "lock timeout" in str(exc).lower(), exc
+                blocked = True
+        for statement in statements[sample + 1:]:
+            rollback_conn.execute(text(statement))
+        rollback_tx.commit()
+    finally:
+        if rollback_tx.is_active:
+            rollback_tx.rollback()
+        rollback_conn.close()
+    with engine.begin() as conn:  # writes between rollback and re-application
+        conn.execute(text("update loads set status = 'Delivered' where id = :i"), {"i": BIG})
+        conn.execute(text("update order_intake set review_status = 'Closed'"))
+    reapply(url)
+    with engine.connect() as conn:
+        assert _min_revision(conn) > issued, "a revision issued before the rollback matches again"
+        held = conn.execute(text("update loads set status = 'New' where id = :i and row_revision = :r returning id"),
+                            {"i": BIG, "r": issued}).first()
+        assert conn.execute(text(acl)).all() == acl_before
+    assert held is None
+    assert blocked, "a writer committed a revision after the floor was sampled"
