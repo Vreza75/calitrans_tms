@@ -269,10 +269,10 @@ def claim_error(request_id, *, created_at=None):
         return None
     except Exception as exc:  # noqa: BLE001
         return sqlstate(exc)
-check("E1 a UUIDv4 request id cannot be claimed", claim_error(uuid.uuid4()) == "23514")
-check("E2 an id issued more than 24 h ago cannot be claimed (expired)", claim_error(uuid7(ms_ago(24 * 3600 + 60))) == "23514")
+check("E1 a UUIDv4 request id cannot be claimed", claim_error(uuid.uuid4()) == "P4E03")
+check("E2 an id issued more than 24 h ago cannot be claimed (expired)", claim_error(uuid7(ms_ago(24 * 3600 + 60))) == "P4E01")
 check("E3 an id issued more than 5 min in the future cannot be claimed (clock skew)",
-      claim_error(uuid7(ms_ago(-6 * 60))) == "23514")
+      claim_error(uuid7(ms_ago(-6 * 60))) == "P4E02")
 check("E4 an id issued 23 h ago or 4 min ahead is claimable",
       claim_error(uuid7(ms_ago(23 * 3600))) is None and claim_error(uuid7(ms_ago(-4 * 60))) is None)
 issued_ms = ms_ago(3600)
@@ -284,6 +284,60 @@ with engine.connect() as c:
                              " from command_requests where request_id = :r"),
                         {"r": backdated, "ms": issued_ms}).scalar_one()
 check("E5 created_at comes from the server clock and issued_at from the id, whatever the client sends", stamped)
+
+# E6-E9: the admission instant is the INSERT, not the transaction start.
+with engine.connect() as c:
+    tx = c.begin()
+    opened = c.execute(text("select clock_timestamp() ")).scalar_one()
+    late_id = uuid7(int((opened.timestamp() - 24 * 3600 + 0.15) * 1000))
+    authorized = c.execute(text("select id from app_users where id = :a for share"), {"a": acct}).scalar_one()
+    assert authorized == acct
+    time.sleep(0.35)
+    try:
+        c.execute(text("insert into command_requests(account_id, request_id, command, hash_version, request_hash,"
+                       " result, completed_at) values (:a, :r, 'dispatch.log_communication', 1, :h, '{}'::jsonb,"
+                       " clock_timestamp())"), {"a": acct, "r": late_id, "h": h})
+        late_code = None
+    except Exception as exc:  # noqa: BLE001
+        late_code = sqlstate(exc)
+    tx.rollback()
+check("E6 account authorized before expiry but claim afterward is refused", late_code == "P4E01", str(late_code))
+
+with engine.begin() as c:
+    opened = c.execute(text("select clock_timestamp() ")).scalar_one()
+    admitted_id = uuid7(int((opened.timestamp() - 24 * 3600 + 0.5) * 1000))
+    claim = c.execute(text("insert into command_requests(account_id, request_id, command, hash_version, request_hash)"
+                           " values (:a, :r, 'dispatch.log_communication', 1, :h) returning id, created_at, issued_at"),
+                      {"a": acct, "r": admitted_id, "h": h}).one()
+    time.sleep(0.65)
+    c.execute(text("update command_requests set result = '{}'::jsonb, completed_at = clock_timestamp() where id = :id"),
+              {"id": claim.id})
+with engine.connect() as c:
+    completed = c.execute(text("select completed_at from command_requests where id = :id"), {"id": claim.id}).scalar_one()
+check("E7 admitted before expiry may complete afterward",
+      claim.created_at <= claim.issued_at + __import__('datetime').timedelta(hours=24)
+      and completed > claim.issued_at + __import__('datetime').timedelta(hours=24))
+
+try:
+    with engine.begin() as c:
+        c.execute(text("insert into command_requests(account_id, request_id, command, hash_version, request_hash)"
+                       " values (:a, :r, 'dispatch.log_communication', 1, :h)"
+                       " on conflict (account_id, request_id) do nothing returning id"),
+                  {"a": acct, "r": admitted_id, "h": h})
+    replay_code = None
+except Exception as exc:  # noqa: BLE001
+    replay_code = sqlstate(exc)
+check("E8 expired existing request is refused before conflict replay lookup", replay_code == "P4E01", str(replay_code))
+
+with engine.connect() as c:
+    states = c.execute(text("select"
+        " command_request_window_state(:issued, :issued - interval '5 minutes'),"
+        " command_request_window_state(:issued, :issued - interval '5 minutes' - interval '1 millisecond'),"
+        " command_request_window_state(:issued, :issued + interval '24 hours'),"
+        " command_request_window_state(:issued, :issued + interval '24 hours' + interval '1 millisecond')"),
+        {"issued": opened}).one()
+check("E9 inclusive window boundaries and adjacent milliseconds are exact",
+      tuple(states) == ("valid", "request_clock_skew", "valid", "request_expired"), str(tuple(states)))
 
 # P1-P3 the retention guard: no row is purged while its id could still be accepted
 try:

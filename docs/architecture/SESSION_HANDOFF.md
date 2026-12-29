@@ -1,5 +1,9 @@
 # Session Handoff
 
+## LC-01B.3-M01-DESIGN-P2-CLOSURE (2026-12-29)
+
+Revision 3 of [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md) addresses the three independent P2 design findings from review of `e219f10`: a single database claim-admission instant, durable account-bound pending request identity, and unambiguous SMS provider correlation. The prior SQL admitted a claim 0.202 seconds after expiry; the revised embedded SQL passed 32/32 checks on disposable PostgreSQL 17.12 UTF8, including authorization before expiry followed by claim afterward, completion after timely admission, exact boundaries, and expired conflict attempts. See [P2 evidence](evidence/lc01b3_design/p2_closure_pg17.txt). Client and SMS scenarios remain design acceptance criteria, not runtime implementation. No migration, runner, application or provider code changed. Independent review is next; the remaining owner decisions are recorded in section 8 of the canonical design.
+
 ## LC-01B.3-DESIGN and DESIGN-REVIEW (2026-12-29)
 
 The M-01 durable command-request ledger design is in [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md), revision 2. It is on branch `design/lc-01b-3-m01-request-ledger` from `dcad062` (master after PR #41), with a draft PR open for independent design review. **Design only:** no migration file, no `MIGRATION_ORDER` entry, no application change.

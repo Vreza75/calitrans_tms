@@ -1,0 +1,43 @@
+# M-01 design P2 closure, disposable PostgreSQL 17.12 UTF8
+
+Before, reviewed HEAD e219f10ed59e876feff03be2c4c6e0acc8c2e8dc:
+Independent claim-boundary probe began a transaction before the UUIDv7's
+24-hour boundary, waited, and inserted after it. The proposed trigger used
+transaction-start now(). Observed:
+  claim_after_expiry_seconds 0.202
+  stored_created_before_expiry True
+  claim_succeeded True
+The disposable container and volume were removed.
+
+After, revised design SQL read directly from the Markdown by
+docs/architecture/evidence/lc01b3_design/validate_m01_design_sql.py:
+  PostgreSQL server 17.12, encoding UTF8
+  32 PASS, 0 FAIL
+  E1 UUIDv4 -> P4E03 (controlled format rejection)
+  E2 expired UUIDv7 -> P4E01
+  E3 future UUIDv7 -> P4E02
+  E4 23-hour-old and 4-minute-ahead UUIDv7 -> accepted
+  E5 server stamps created_at and derives issued_at from UUIDv7
+  E6 account FOR SHARE before expiry, INSERT afterward -> P4E01
+  E7 admitted before expiry, outcome completed afterward -> committed
+  E8 expired existing ID on INSERT ... ON CONFLICT DO NOTHING -> P4E01
+  E9 issued-5m valid, issued-5m-1ms skew, issued+24h valid,
+     issued+24h+1ms expired
+  P1 deletion inside 25 hours -> rejected
+  P2 seven-day purge -> removed one old row, retained a two-day row
+  L5 concurrent duplicate -> one logical outcome
+  L6 failed first claim -> waiting duplicate executes
+  F4 blocked migration -> 55P03, nothing created
+  R0 blocked destructive rollback -> 55P03, ledger retained
+  R1/R2 destructive rollback and reapplication -> passed
+  Disposable database, container and volume removed.
+
+The first revision-3 validation attempt found that a UUIDv4 could receive a
+time-window error before the format check. The trigger now checks UUIDv7
+first; the final 32-check run above passed on its first attempt after that
+correction. Revision-2 PostgreSQL 16.15 results remain in validation_pg16.txt;
+the revised SQL has not been re-run on PostgreSQL 16.15.
+
+P2-02 and P2-03 are design scenarios, not runtime test results. Their
+required outcomes are in sections 4.1, 4.6 and acceptance criteria A22-A24
+of LC_01B3_M01_REQUEST_LEDGER.md.
