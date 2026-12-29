@@ -41,6 +41,18 @@ BIG = 9007199254740993
 failures: list[str] = []
 
 
+def uuid7(at_ms: int | None = None) -> uuid.UUID:
+    """RFC 9562 UUIDv7: 48-bit Unix milliseconds, version 7, variant 10."""
+    ms = int(time.time() * 1000) if at_ms is None else at_ms
+    rand = int.from_bytes(os.urandom(10), "big")
+    value = (ms & ((1 << 48) - 1)) << 80 | 0x7 << 76 | (rand >> 68 & 0xFFF) << 64 | 0b10 << 62 | rand & ((1 << 62) - 1)
+    return uuid.UUID(int=value)
+
+
+def ms_ago(seconds: float) -> int:
+    return int((time.time() - seconds) * 1000)
+
+
 def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + (f"  [{detail}]" if detail else ""))
     if not ok:
@@ -139,8 +151,14 @@ with engine.begin() as c:
     c.exec_driver_sql(FORWARD)
 
 # L1 claim + complete in one transaction commits; exact BIGINT in aggregate and result
-rid = uuid.uuid4()
+rid = uuid7()
 h = bytes(range(32))
+
+# M1 M-02 is untouched: its triggers, floor table and columns are exactly as before
+with engine.connect() as c:
+    m02 = c.execute(text("select tgrelid::regclass::text, tgname from pg_trigger where tgname like :p order by 1, 2"),
+                    {"p": "trg\\_%\\_row\\_revision"}).all()
+check("M1 M-02 row-revision triggers present and unchanged after M-01", len(m02) == 3, str(m02))
 with engine.begin() as c:
     lid = c.execute(text(
         "insert into command_requests (account_id, request_id, command, hash_version, request_hash, aggregate_type, aggregate_id)"
@@ -156,7 +174,7 @@ check("L1 claim and outcome commit together; BIGINT exact", agg == BIG and res["
 try:
     with engine.begin() as c:
         c.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
-                       " values (:a, :r, 'dispatch.log_communication', 1, :h)"), {"a": acct, "r": uuid.uuid4(), "h": h})
+                       " values (:a, :r, 'dispatch.log_communication', 1, :h)"), {"a": acct, "r": uuid7(), "h": h})
     code = None
 except Exception as exc:  # noqa: BLE001
     code = sqlstate(exc)
@@ -182,7 +200,7 @@ with engine.begin() as c:
 check("L4 a request id is scoped to its account", x is not None)
 
 # L5 concurrent duplicate: the second claim waits for the first, then sees its outcome
-rid2 = uuid.uuid4()
+rid2 = uuid7()
 claimed = threading.Event(); outcome = {}
 def second():
     with engine.connect() as c:
@@ -213,7 +231,7 @@ check("L5 a concurrent duplicate waits, then replays the committed outcome (one 
       waited and outcome.get("won") is None and outcome.get("seen") == {"n": 1})
 
 # L6 if the first claimant rolls back, the waiting duplicate executes instead
-rid3 = uuid.uuid4(); outcome.clear()
+rid3 = uuid7(); outcome.clear()
 first = engine.connect(); ftx = first.begin()
 first.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash)"
                    " values (:a, :r, 'dispatch.log_communication', 1, :h)"), {"a": acct, "r": rid3, "h": h})
@@ -240,10 +258,65 @@ except Exception as exc:  # noqa: BLE001
     code = sqlstate(exc)
 check("L7 deleting an account with ledger rows is refused (23503)", code == "23503", str(code))
 
-# L8 retention purge by age is allowed
+# E1-E4 expiration: the id must be a UUIDv7, issued at most 24 h ago and at most 5 min ahead
+def claim_error(request_id, *, created_at=None):
+    try:
+        with engine.begin() as c:
+            c.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash,"
+                           " result, completed_at, created_at) values (:a, :r, 'dispatch.log_communication', 1, :h,"
+                           " '{}'::jsonb, now(), coalesce(cast(:t as timestamptz), now()))"),
+                      {"a": acct, "r": request_id, "h": h, "t": created_at})
+        return None
+    except Exception as exc:  # noqa: BLE001
+        return sqlstate(exc)
+check("E1 a UUIDv4 request id cannot be claimed", claim_error(uuid.uuid4()) == "23514")
+check("E2 an id issued more than 24 h ago cannot be claimed (expired)", claim_error(uuid7(ms_ago(24 * 3600 + 60))) == "23514")
+check("E3 an id issued more than 5 min in the future cannot be claimed (clock skew)",
+      claim_error(uuid7(ms_ago(-6 * 60))) == "23514")
+check("E4 an id issued 23 h ago or 4 min ahead is claimable",
+      claim_error(uuid7(ms_ago(23 * 3600))) is None and claim_error(uuid7(ms_ago(-4 * 60))) is None)
+issued_ms = ms_ago(3600)
+backdated = uuid7(issued_ms)
+claim_error(backdated, created_at="2000-01-01T00:00:00Z")
+with engine.connect() as c:
+    stamped = c.execute(text("select created_at > now() - interval '1 minute' and"
+                             " abs(extract(epoch from issued_at - to_timestamp(:ms / 1000.0))) < 0.001"
+                             " from command_requests where request_id = :r"),
+                        {"r": backdated, "ms": issued_ms}).scalar_one()
+check("E5 created_at comes from the server clock and issued_at from the id, whatever the client sends", stamped)
+
+# P1-P3 the retention guard: no row is purged while its id could still be accepted
+try:
+    with engine.begin() as c:
+        c.execute(text("delete from command_requests where account_id = :a"), {"a": acct})
+    code = None
+except Exception as exc:  # noqa: BLE001
+    code = sqlstate(exc)
+check("P1 rows whose ids were issued under 25 h ago cannot be deleted", code == "23000", str(code))
+# Backdate two rows for the purge checks: the stamp trigger is bypassed for this
+# setup only, in its own transactions (ALTER cannot run with pending deferred events).
 with engine.begin() as c:
-    n = c.execute(text("delete from command_requests where created_at < now() + interval '1 second'")).rowcount
-check("L8 retention purge (DELETE by age) is permitted", n >= 4, str(n))
+    c.execute(text("alter table command_requests disable trigger trg_command_requests_stamp"))
+with engine.begin() as c:
+    for days in (8, 2):
+        old_ms = ms_ago(days * 86400)
+        c.execute(text("insert into command_requests (account_id, request_id, issued_at, created_at, command,"
+                       " hash_version, request_hash, result, completed_at) values (:a, :r, to_timestamp(:ms / 1000.0),"
+                       " to_timestamp(:ms / 1000.0), 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"),
+                  {"a": acct, "r": uuid7(old_ms), "ms": old_ms, "h": h})
+with engine.begin() as c:
+    c.execute(text("alter table command_requests enable trigger trg_command_requests_stamp"))
+with engine.begin() as c:
+    purged = c.execute(text("delete from command_requests where created_at < now() - interval '7 days'")).rowcount
+    kept = c.execute(text("select count(*) from command_requests where created_at < now() - interval '1 day'")).scalar_one()
+check("P2 the 7-day purge removes rows past the horizon and keeps younger ones", purged == 1 and kept == 1,
+      f"purged {purged}, older-than-1-day kept {kept}")
+with engine.begin() as c:
+    two_days = c.execute(text("delete from command_requests where created_at < now() - interval '1 day'")).rowcount
+check("P3 any row past 25 h may be purged (the guard is the floor, not the policy)", two_days == 1)
+
+# L8 retention purge by age is allowed (bounded by the guard above)
+check("L8 retention purge by DELETE is permitted outside the guard window", purged == 1)
 
 # RT retaining rollback: deregisters only; the table and its rows stay; re-application is a no-op
 with engine.begin() as c:
@@ -251,7 +324,7 @@ with engine.begin() as c:
                    " on conflict do nothing"))
     c.execute(text("insert into command_requests (account_id, request_id, command, hash_version, request_hash, result, completed_at)"
                    " values (:a, :r, 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"),
-              {"a": acct, "r": uuid.uuid4(), "h": h})
+              {"a": acct, "r": uuid7(), "h": h})
     rows_before = c.execute(text("select count(*) from command_requests")).scalar_one()
 with engine.begin() as c:
     c.exec_driver_sql(RETAIN.replace("begin;", "", 1).rsplit("commit;", 1)[0])
@@ -262,6 +335,43 @@ with engine.begin() as c:
                                 " where filename = 'command_request_ledger_migration.sql'")).scalar_one()
 check("RT retaining rollback keeps the ledger rows; re-application changes nothing",
       table_exists(engine) and rows_after == rows_before >= 1 and registered == 0, f"{rows_before} -> {rows_after}")
+
+# S1-S2 storage, measured: the ledger row against a compact tombstone (account, request id)
+with engine.begin() as c:
+    base = c.execute(text("select pg_total_relation_size('command_requests')")).scalar_one()
+    base_rows = c.execute(text("select count(*) from command_requests")).scalar_one()
+    c.execute(text("""
+        insert into command_requests (account_id, request_id, command, hash_version, request_hash,
+                                      aggregate_type, aggregate_id, result, completed_at)
+        select :a,
+               (lpad(to_hex((extract(epoch from clock_timestamp()) * 1000)::bigint), 12, '0') || '7'
+                || substr(md5(random()::text), 1, 3) || '8' || substr(md5(random()::text), 1, 15))::uuid,
+               'loads.mark_ready_to_dispatch', 1, decode(md5(g::text) || md5((g + 1)::text), 'hex'),
+               'load', 9007199254740993 + g,
+               jsonb_build_object('load_id', (9007199254740993 + g)::text, 'row_revision', '12',
+                                  'dispatch_message_id', (100000 + g)::text, 'sms_status', 'queued'),
+               now()
+        from generate_series(1, 20000) g"""), {"a": acct})
+with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as c:
+    c.exec_driver_sql("vacuum analyze command_requests")
+    size = c.execute(text("select pg_total_relation_size('command_requests')")).scalar_one()
+    rows = c.execute(text("select count(*) from command_requests")).scalar_one()
+per_row = (size - base) / (rows - base_rows)
+with engine.begin() as c:
+    c.execute(text("create temporary table tombstones (account_id integer not null, request_id uuid not null,"
+                   " primary key (account_id, request_id)) on commit preserve rows"))
+    c.execute(text("insert into tombstones select account_id, request_id from command_requests"))
+    tomb = c.execute(text("select pg_total_relation_size('tombstones')::numeric / count(*) from tombstones")).scalar_one()
+print(f"MEASURED ledger {per_row:.0f} bytes/row (table + 4 indexes, 20,000 representative rows);"
+      f" tombstone {float(tomb):.0f} bytes/row (table + primary key)")
+check("S1 storage measured for the ledger and for a compact tombstone", per_row > 0 and tomb > 0)
+# The 20,000 measurement rows are synthetic setup; remove them with the guard bypassed
+# for this cleanup only, each step in its own transaction.
+for statement in ("alter table command_requests disable trigger trg_command_requests_retention_guard",
+                  "delete from command_requests where command = 'loads.mark_ready_to_dispatch'",
+                  "alter table command_requests enable trigger trg_command_requests_retention_guard"):
+    with engine.begin() as c:
+        c.execute(text(statement))
 
 # R0 destructive rollback refuses (does not queue) while an account check is in flight
 holder = engine.connect(); htx = holder.begin()

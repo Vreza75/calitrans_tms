@@ -1,12 +1,18 @@
 # Session Handoff
 
-## LC-01B.3-DESIGN (2026-12-29)
+## LC-01B.3-DESIGN and DESIGN-REVIEW (2026-12-29)
 
-The M-01 durable command-request ledger design is in [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md), on branch `design/lc-01b-3-m01-request-ledger` from `dcad062` (master after PR #41). It is **design only, awaiting owner approval (D1 to D10)**: no migration file, no `MIGRATION_ORDER` entry and no application change.
+The M-01 durable command-request ledger design is in [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md), revision 2. It is on branch `design/lc-01b-3-m01-request-ledger` from `dcad062` (master after PR #41), with a draft PR open for independent design review. **Design only:** no migration file, no `MIGRATION_ORDER` entry, no application change.
 
-- **Inventory:** existing idempotency (outbox, domain events, worker jobs, EI-1A unique indexes, audit-proven confirmation, M-02 revisions) is reused, not replaced.
-- **Durable request IDs now:** `log_dispatch_communication`, `attach_load_document`, `mark_load_ready_to_dispatch` (SMS). Everything else is already sufficient or out of scope.
-- **SQL validation:** forward and both rollbacks validated on disposable PostgreSQL 17.12 and 16.15, 18 of 18 checks each (`docs/architecture/evidence/lc01b3_design/`).
+- **Owner decisions D1 to D10 recorded** (section 8). D1 is subject to the independent review; D3 is modified.
+- **Retention:**
+  - request IDs are UUIDv7, accepted within 24 h of issue (5 min future skew);
+  - the database refuses expired claims and refuses to delete a row before issue + 25 h;
+  - 7-day purge, no tombstones (section 4.7).
+- **Storage, measured:** 395 bytes per ledger row against 95 per tombstone.
+- **Delivery:** guarantees G1 to G6 are separate from command idempotency. Twilio's message create documents no idempotency key (D5, verified), so delivery uses at most one automatic send plus reconciliation (D4).
+- **Events:** the four time-window keys become revision-bound occurrence keys (D10).
+- **SQL validation:** 28 of 28 checks on disposable PostgreSQL 17.12 and 16.15 (`docs/architecture/evidence/lc01b3_design/`).
 
 ## LC-01B.2-R4-TIMEOUT-CLOSURE (2026-12-29)
 

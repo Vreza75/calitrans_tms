@@ -342,7 +342,7 @@ Each item needs separate owner approval with purpose, SQL, database impact, exis
 | M-02 | `loads.row_version bigint`, incremented by the existing trigger | Only if strict monotonic versions are wanted | Optional; not recommended now |
 | M-03 | `loads.customer_id bigint references customers(id)`, nullable. `loads.customer` text kept as the historical name snapshot. Backfill only exact canonical matches and report the rest | LC-04 | Yes, before LC-04 |
 
-**M-01 design (LC-01B.3-DESIGN, awaiting owner approval):** [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md) supersedes the M-01 row above. The ledger binds the immutable `account_id` (`app_users.id`), not an actor name; it stores a canonical request hash and only the outcome's identifiers; it is written in the command's own transaction after current-account authorization; and it covers three commands now (`log_dispatch_communication`, `attach_load_document`, `mark_load_ready_to_dispatch`). M-02 was implemented as row revisions in PR #41.
+**M-01 design (LC-01B.3-DESIGN; owner decisions recorded 2026-12-29, D1 subject to independent design review):** [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md) supersedes the M-01 row above. The ledger binds the immutable `account_id` (`app_users.id`), not an actor name; it stores a canonical request hash and only the outcome's identifiers; it is written in the command's own transaction after current-account authorization; and it covers three commands now (`log_dispatch_communication`, `attach_load_document`, `mark_load_ready_to_dispatch`). M-02 was implemented as row revisions in PR #41.
 
 ## 5. LC-01B delivery plan
 

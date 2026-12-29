@@ -1,10 +1,17 @@
 # LC-01B.3 design: M-01 durable command-request ledger
 
-Canonical design record for **LC-01B.3** (command-specific retry protection) and migration **M-01**. **Design only, awaiting owner approval.** Nothing here is implemented: no migration file is in `database/` or in `scripts/run_migrations.py`'s `MIGRATION_ORDER`, and no application code changes.
+Canonical design record for **LC-01B.3** (command-specific retry protection) and migration **M-01**. **Design only.** The owner recorded decisions D1 to D10 on 2026-12-29 (section 8). D1 is subject to independent design review, which this revision is prepared for. Nothing here is implemented: no migration file is in `database/` or in `scripts/run_migrations.py`'s `MIGRATION_ORDER`, and no application code changes.
+
+**Revision 2 (LC-01B.3-DESIGN-REVIEW)** applies the owner decisions and adds:
+- request expiration, so that purging can never make an obsolete request ID valid, compared with compact tombstones (section 4.7);
+- measured storage;
+- external delivery guarantees, defined separately from command idempotency, with the Twilio capability verified (section 4.6);
+- event identities for legitimate repeated actions (section 4.8);
+- explicit current-account, M-02 and EI-1A compatibility (section 4.9).
 
 - **Base:** `dcad062e4afb29c3913c4101368565f5bd9a1368` (master, PR #41 squash).
 - **References:** [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md) (sections 1, 3.2–3.4, 4, 5), [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), PR #40 (current-account authorization) and PR #41 (exact identifiers, mandatory row revisions, migration locking).
-- **Evidence:** the SQL in sections 3.2 to 3.4 was run, exactly as printed here, on disposable PostgreSQL 17.12 and 16.15 with synthetic data. All 18 checks passed on both ([evidence/lc01b3_design/](evidence/lc01b3_design/)). The script reads the SQL from this file.
+- **Evidence:** the SQL in sections 3.2 to 3.4 was run, exactly as printed here, on disposable PostgreSQL 17.12 and 16.15 with synthetic data. All 28 checks passed on both ([evidence/lc01b3_design/](evidence/lc01b3_design/)). The script reads the SQL from this file.
 
 Numbers are **measured** unless marked **estimated**.
 
@@ -21,7 +28,8 @@ Numbers are **measured** unless marked **estimated**.
   - the remaining paths are out of scope.
 - **M-01 is one small new table.** It is written in the command's own transaction, after current-account authorization and before any operational lock. A committed row always carries its outcome; a failed request leaves no row. Concurrent duplicates wait on the unique key and replay the winner's outcome.
 - **The migration touches no hot table.** It takes `SHARE ROW EXCLUSIVE` on `app_users` for the foreign key (measured), which every command's `FOR SHARE` account check does not conflict with (measured). It uses PR #41's bounded all-or-nothing `NOWAIT` acquisition.
-- **External delivery stays a separate concern.** M-01 makes enqueueing exactly-once per request. The outbox is still at-least-once on a crash or timeout; section 4.6 proposes holding uncertain outcomes for reconciliation (owner decision D4).
+- **Purging cannot revive a request.** A request ID is a UUIDv7 that carries its issue time. A request is accepted only within 24 hours of issue, and at most 5 minutes ahead of the server clock. The table refuses to claim anything else, and refuses to delete a row until 25 hours after its ID was issued. Purging after 7 days can therefore never make an obsolete ID valid, and no tombstones are needed (section 4.7).
+- **External delivery is a separate guarantee.** M-01 makes the command and its enqueue exactly-once per request. Delivery is "at most one automatic send, then reconcile" (D4, section 4.6). Twilio's documented message create has no idempotency key, so the design does not rely on one (D5, verified).
 
 ## 1. Existing capability inventory
 
@@ -84,14 +92,18 @@ The class column follows LC_01A section 3.3: U state update, C creation, A appen
 | --- | --- | --- |
 | `id` | `bigint` identity | Internal key; outbox keys derive from it |
 | `account_id` | `integer not null references app_users(id) on delete restrict` | The immutable account that asked. Same type as `app_users.id` |
-| `request_id` | `uuid not null` | Client-generated; unique **per account**: `unique (account_id, request_id)` |
+| `request_id` | `uuid not null`, **UUIDv7** (checked) | Client-generated; unique **per account**: `unique (account_id, request_id)` |
+| `issued_at` | `timestamptz not null` | Derived from the UUIDv7 by the database (`command_request_issued_at`), never supplied by the client |
 | `command` | `text`, dotted lowercase name | For example `dispatch.log_communication` |
 | `hash_version`, `request_hash` | `smallint`, `bytea` (32 bytes) | Canonical request hash (section 4.2). The raw parameters are never stored |
 | `aggregate_type`, `aggregate_id` | `text`, `bigint` (both or neither) | For example `load`, an exact BIGINT; diagnostics and purge only, no foreign key |
 | `result` | `jsonb` | The recorded outcome: identifiers, revisions, statuses only; BIGINTs as decimal strings |
-| `created_at`, `completed_at` | `timestamptz` | Retention by `created_at` |
+| `created_at`, `completed_at` | `timestamptz` | `created_at` is set to the server's transaction time by the database, whatever the client sends; retention by `created_at` |
 
 Integrity, enforced by the database and checked by the evidence script:
+- request IDs must be UUIDv7 (E1);
+- a claim is accepted only from 5 minutes before to 24 hours after the ID's issue time, measured against the server clock (E2 to E4); `created_at` and `issued_at` are stamped by the database (E5);
+- no row can be deleted until 25 hours after its ID was issued (P1), so purging never reopens an ID;
 - identity columns are immutable;
 - the outcome is written once;
 - a claim cannot commit without its outcome (deferred constraint trigger);
@@ -106,11 +118,19 @@ Integrity, enforced by the database and checked by the evidence script:
 --
 -- One row per committed command request that carries a client request id:
 -- who asked (the immutable app_users.id), which request (request_id, a
--- client-generated UUID), what was asked (command + canonical request
+-- client-generated UUIDv7), what was asked (command + canonical request
 -- hash; never the raw parameters) and what happened (result: identifiers,
 -- revisions and statuses only). An exact retry returns `result`; the same
 -- request id with a different hash is refused; concurrent duplicates
 -- serialize on the unique key, so there is one logical outcome.
+--
+-- Expiration (LC-01B.3-DESIGN-REVIEW): a request id is a UUIDv7, so it
+-- carries the moment it was issued. A request is accepted only from 5
+-- minutes before to 24 hours after that moment (the application refuses
+-- anything else before any ledger lookup; this table refuses to claim it).
+-- A row cannot be deleted until 25 hours after its id was issued - by then
+-- the id can never be accepted again - so purging old rows can never make
+-- an obsolete request id valid. No tombstones are kept.
 --
 -- The row is inserted by the command's own transaction, after the current
 -- account is authorized and before any operational lock, and completed in
@@ -176,7 +196,10 @@ $$;
 create table if not exists command_requests (
     id bigint generated always as identity primary key,
     account_id integer not null references app_users (id) on delete restrict,
-    request_id uuid not null,
+    request_id uuid not null
+        constraint command_requests_request_id_v7
+        check (substr(request_id::text, 15, 1) = '7' and substr(request_id::text, 20, 1) in ('8', '9', 'a', 'b')),
+    issued_at timestamptz not null,
     command text not null
         constraint command_requests_command_format
         check (command ~ '^[a-z][a-z0-9_]*([.][a-z][a-z0-9_]*)+$'),
@@ -190,6 +213,8 @@ create table if not exists command_requests (
     created_at timestamptz not null default now(),
     completed_at timestamptz,
     constraint command_requests_account_request_key unique (account_id, request_id),
+    constraint command_requests_claimed_in_window
+        check (created_at >= issued_at - interval '5 minutes' and created_at <= issued_at + interval '24 hours'),
     constraint command_requests_aggregate_pair check ((aggregate_type is null) = (aggregate_id is null))
 );
 
@@ -197,13 +222,52 @@ create index if not exists idx_command_requests_created_at on command_requests (
 create index if not exists idx_command_requests_aggregate on command_requests (aggregate_type, aggregate_id)
     where aggregate_id is not null;
 
--- 2. Identity and outcome are written once ----------------------------------------
+-- 2. Issue time and claim time come from the id and the server clock -------------
+create or replace function command_request_issued_at(request_id uuid) returns timestamptz
+language sql immutable strict parallel safe as $$
+    select to_timestamp(
+        ('x' || lpad(substr(replace(request_id::text, '-', ''), 1, 12), 16, '0'))::bit(64)::bigint / 1000.0)
+$$;
+
+create or replace function command_requests_stamp() returns trigger
+language plpgsql as $$
+begin
+    new.created_at := now();
+    new.issued_at := command_request_issued_at(new.request_id);
+    return new;
+end
+$$;
+
+drop trigger if exists trg_command_requests_stamp on command_requests;
+create trigger trg_command_requests_stamp
+    before insert on command_requests
+    for each row execute function command_requests_stamp();
+
+-- 3. A row outlives every moment its id could be accepted -------------------------
+create or replace function command_requests_retention_guard() returns trigger
+language plpgsql as $$
+begin
+    if now() < old.issued_at + interval '25 hours' then
+        raise exception using errcode = 'integrity_constraint_violation',
+            message = 'M-01: a command request cannot be purged until 25 hours after its id was issued';
+    end if;
+    return old;
+end
+$$;
+
+drop trigger if exists trg_command_requests_retention_guard on command_requests;
+create trigger trg_command_requests_retention_guard
+    before delete on command_requests
+    for each row execute function command_requests_retention_guard();
+
+-- 4. Identity and outcome are written once ----------------------------------------
 create or replace function command_requests_guard() returns trigger
 language plpgsql as $$
 begin
     if new.id is distinct from old.id
        or new.account_id is distinct from old.account_id
        or new.request_id is distinct from old.request_id
+       or new.issued_at is distinct from old.issued_at
        or new.command is distinct from old.command
        or new.hash_version is distinct from old.hash_version
        or new.request_hash is distinct from old.request_hash
@@ -226,7 +290,7 @@ create trigger trg_command_requests_guard
     before update on command_requests
     for each row execute function command_requests_guard();
 
--- 3. Committed rows always carry their outcome ---------------------------------------
+-- 5. Committed rows always carry their outcome ---------------------------------------
 create or replace function command_requests_completed() returns trigger
 language plpgsql as $$
 declare
@@ -261,11 +325,11 @@ delete from schema_migrations where filename = 'command_request_ledger_migration
 commit;
 ```
 
-Because the forward script is idempotent, re-applying it is then a no-op. The retained rows matter. If the ledger were dropped and later re-created, a client still holding a request ID from before the drop could replay it as a *new* request. That is the same ABA hazard M-02's `row_revision_floor` guards against. Retaining the table closes it at no cost.
+Because the forward script is idempotent, re-applying it is then a no-op. The retained rows matter. If the ledger were dropped and later re-created, a client still holding a request ID issued in the last 24 hours could replay it as a *new* request. That is the same ABA hazard M-02's `row_revision_floor` guards against. Retaining the table closes it at no cost (D6). Expiration bounds the hazard in any case: an ID older than 24 hours is refused with or without a ledger.
 
 ### 3.4 Rollback (destructive; only with written owner approval)
 
-Dropping the table also removes its foreign-key triggers on `app_users`, which needs **`ACCESS EXCLUSIVE` on `app_users`** (measured, R1). While that lock is held, every command's account check waits. The script therefore takes both tables at once, `NOWAIT`, never upgrading from a weaker lock, and within the same bounded budget. Run it only when no requests are in flight, and only once no client can still hold a pre-drop request ID: at least the session lifetime (12 h) after the application rollback.
+Dropping the table also removes its foreign-key triggers on `app_users`, which needs **`ACCESS EXCLUSIVE` on `app_users`** (measured, R1). While that lock is held, every command's account check waits. The script therefore takes both tables at once, `NOWAIT`, never upgrading from a weaker lock, and within the same bounded budget. Run it only when no requests are in flight, and only once no pre-drop request ID can still be accepted: at least **25 hours** after the application rollback (the acceptance window plus margin).
 
 <!-- m01:rollback-drop -->
 ```sql
@@ -312,19 +376,29 @@ $$;
 drop table if exists command_requests;
 drop function if exists command_requests_guard();
 drop function if exists command_requests_completed();
+drop function if exists command_requests_stamp();
+drop function if exists command_requests_retention_guard();
+drop function if exists command_request_issued_at(uuid);
 delete from schema_migrations where filename = 'command_request_ledger_migration.sql';
 commit;
 ```
 
 ## 4. Transaction and replay contracts
 
-### 4.1 Request identity
+### 4.1 Request identity and expiration
 
-- **Format.** `request_id` is a UUID (RFC 9562; the nil UUID is refused) generated by the client **once per logical request**:
-  - the web: when the dialog or form is opened, kept across retries and double clicks of that submission;
-  - Streamlit: per form snapshot generation (`ui_components/revision_snapshot.py`, R2-P2-01), released with the snapshot after success.
+- **Format.** `request_id` is a **UUIDv7** (RFC 9562: 48-bit Unix milliseconds, version 7, variant `10`), generated by the client **once per logical request, at its first submission**, and reused unchanged for every retry of that submission.
+  - **Web:** minted when the operator first presses submit in a dialog, kept while the request is in flight or being retried, and discarded after success, after a definitive refusal, or when the dialog closes. It is not minted when the dialog opens, because a dialog can stay open for hours.
+  - **Streamlit:** minted on the rerun that handles the first press of the submit button, kept in session state for that form snapshot (`ui_components/revision_snapshot.py`, R2-P2-01), and released with the snapshot after success or reload.
+  - **Helpers:** Python 3.13 (the project's runtime, measured) has no `uuid.uuid7`, and browsers' `crypto.randomUUID` produces v4, so both get a small local generator (timestamp plus `os.urandom` / `crypto.getRandomValues`). No new dependency.
+- **Acceptance window (enforced).** A request is accepted only while `issued_at - 5 minutes ≤ server time ≤ issued_at + 24 hours`, where `issued_at` is the time inside the UUIDv7. The application checks this right after authorization, **before** any ledger lookup, and refuses with 422:
+  - `request_expired` when the ID is more than 24 hours old;
+  - `request_clock_skew` when the ID is more than 5 minutes ahead of the server.
+
+  The database enforces the same window when a row is claimed (E2 to E4). An expired ID is refused even if its row still exists, so the answer never depends on whether a purge has run.
+- **Clock skew.** Streamlit IDs use the server clock. Web IDs use the device clock, corrected by the server's time offset where the client has one. A device more than 5 minutes fast gets a clear skew refusal; one slow by up to 24 hours still works.
 - **Scope.** A request ID is scoped to the account (`account_id`, not the email or the session), so another account's identical ID is simply a different request (measured, L4).
-- **Required where covered.** For covered commands the field is required in the API schema and the command signature, as LC-01B.2 did for revisions. A missing ID gets 422. Transport is the request body (`request_id`) by default; see D2.
+- **Required where covered.** For covered commands the field is required in the API schema and the command signature, as LC-01B.2 did for revisions; a missing or non-v7 ID gets 422. Transport is the request body field `request_id` (D2).
 
 ### 4.2 Canonical request hash (version 1)
 
@@ -351,6 +425,7 @@ commit;
 outside the transaction:  validate request_id; normalize parameters; compute request_hash (no I/O)
 BEGIN
   1. authorize_current(conn, actor, permission)                 -- PR #40: first, always, even for a replay
+     refuse 422 if the request id is outside its acceptance window  -- before any ledger lookup (4.1)
   2. claim := INSERT INTO command_requests (...) ON CONFLICT (account_id, request_id) DO NOTHING RETURNING id
      if no row:
         row := SELECT ... WHERE account_id = :account AND request_id = :rid   -- the committed winner
@@ -390,38 +465,109 @@ COMMIT                                                          -- all of 1-5, o
   - result `{"load_id", "row_revision", "dispatch_message_id", "sms_status"}`.
 - **EI-1A paths (unchanged):** create-load, movement approval and customer confirmation keep their durable indexes and audit-proven retries. If a request ID is ever added to them, the ledger step sits *outside* those guards (after authorization, before the intake lock), which remain the inner proof.
 
-### 4.6 External delivery and uncertain outcomes
+### 4.6 External delivery guarantees (separate from command idempotency)
 
-M-01 makes **enqueueing** exactly-once per request. **Delivery** is still the outbox processor's at-least-once guarantee. The proposed reconciliation (D4) changes only the processor and needs no DDL, because the status columns are unconstrained text:
+Command idempotency and external delivery are different guarantees with different limits:
+
+| # | Layer | Guarantee | Mechanism |
+| --- | --- | --- | --- |
+| G1 | Command | Per (account, request ID), within the acceptance window: at most one committed execution, and every retry gets that outcome | M-01 (sections 4.3, 4.4) |
+| G2 | Enqueue | One committed request creates exactly one `dispatch_messages` row and one outbox event; a replay creates none | Outbox key `driver_dispatch_sms:request:<ledger id>`, in the command's transaction |
+| G3 | Provider call | At most one **automatic** call per event that may have reached the provider. A call is retried automatically only when it provably did not reach the provider | Handler classification below (D4) |
+| G4 | Delivery state | "Delivered" only on provider evidence (a message SID from the call or found by reconciliation) or an operator's confirmation | `dispatch_messages.delivery_status`, `provider_message_id` |
+| G5 | Resend | A resend is always a **new** request (new request ID, new message row), never an automatic duplicate | Operator action through the normal command |
+| G6 | Not guaranteed | End-to-end exactly-once delivery to the handset; carrier-level duplicates or losses | Out of the system's control |
+
+Handler outcome classification (D4 approved; processor change only, no DDL, since both status columns are unconstrained text):
 
 | Handler outcome | Classification | Action |
 | --- | --- | --- |
 | Provider accepted (message SID returned) | `delivered` | As today |
-| Provider refused definitively (4xx such as an invalid number) | `failed` | Terminal, as today |
+| Provider refused definitively (4xx such as an invalid number or opted-out recipient) | `failed` | Terminal, as today |
 | Connection could not be established (nothing sent) | `retry` | Backoff and retry, as today |
 | Read timeout, 5xx, reset after send, or a `processing` event reclaimed after a crash | **`uncertain`** | **No automatic resend.** `outbox_events.status = 'uncertain'`, `dispatch_messages.delivery_status = 'delivery_unknown'`, realtime event, operator list |
 
-Reconciliation of an `uncertain` event can go three ways:
-1. A provider lookup (for Twilio, the Messages list filtered by recipient and send time, matched on body). If the message is found, mark it delivered with its SID.
-2. The operator confirms with the driver and marks it delivered.
-3. The operator resends as a **new** request: a new request ID and a new message row, never an automatic duplicate.
+**Reconciliation of an `uncertain` event:**
+1. **Provider lookup.** List messages filtered by recipient, sender and send date (Twilio's list operation documents the `To`, `From`, `DateSent`, `DateSent<` and `DateSent>` filters), matched on body. If found, mark delivered with its SID. Run it after a short propagation delay.
+2. **Operator confirmation.** The operator confirms with the driver and marks the message delivered.
+3. **Resend (G5).** A new request; never automatic.
 
-Provider-side idempotency is **not assumed**. Twilio documents an `Idempotency-Key` error (17534, "payload mismatch"), but its page does not say whether the Messages API honours the header, so this needs verification before use (D5). SMS is disabled by default (`SMS_ENABLED`), so the change only matters once SMS is enabled. Customer email (LC-07) would use the same classification; an SMTP timeout after `DATA` is `uncertain`, reconciled through the sent message's `Message-ID`.
+**D5, Twilio capability, verified 2026-12-29 (documentation level).** Twilio's Messages resource reference (`twilio.com/docs/messaging/api/message-resource`) documents **no header parameters and no idempotency key** for creating a message. Twilio documents `Idempotency-Key` for other products, for example Conversation Orchestrator configuration operations with 24-hour retention, and third-party write-ups disagree about messages. The design therefore **does not rely on provider idempotency** for SMS. Re-check before implementing step 5; a documented key for message creation would let G3 retry uncertain sends safely. This was not tested against the live API: no credentials or production access were used.
 
-### 4.7 Retention, privacy and storage
+Customer email (LC-07) will use the same layers. An SMTP timeout after `DATA` is `uncertain`, reconciled through the sent message's `Message-ID` in the sent folder.
 
-- **Stored:** account id, request id, command name, a SHA-256, aggregate type and id, and the outcome's identifiers, revisions and statuses.
+### 4.7 Retention, purge safety, privacy and storage
+
+**The requirement.** Purging a ledger row must never make its request ID valid again. Two designs meet it:
+
+| | Compact tombstones | Enforceable expiration (**recommended**) |
+| --- | --- | --- |
+| How | After N days, replace the full row with `(account_id, request_id)` kept indefinitely; a reused ID is refused | The ID carries its issue time (UUIDv7). The application refuses any request outside `[issued - 5 min, issued + 24 h]` before any lookup. The database refuses to claim one, and refuses to delete a row until `issued + 25 h` |
+| Storage | Grows without bound: 95 bytes per request forever (measured); about 6.9 MB per year at the nominal volume (estimated) | Bounded: rows live 7 days, about 0.55 MB at the nominal volume (estimated) |
+| Answer after purge | "Expired" (the outcome is gone) | "Expired", decided by the ID alone, identical before and after a purge |
+| What enforces it | The tombstone's presence. Losing or truncating the tombstones reopens every old ID | Arithmetic on the immutable ID, plus a database check at claim and a delete guard. Nothing to lose |
+| Client requirement | Any UUID | A UUIDv7 minted at first submission; a device clock no more than 5 minutes fast |
+| Failure modes | Unbounded table; purge-to-tombstone conversion must be atomic | A badly skewed web device is refused with a clear message (Streamlit uses the server clock) |
+
+Storage alone does not decide this: both are small at CaliTrans's volume (measured per-row sizes, estimated volumes). The decisive differences are elsewhere:
+- **Enforcement.** Expiration is decided from the immutable ID and enforced by the database. Tombstones depend on a table whose loss, truncation or faulty purge would silently reopen every old ID.
+- **Behaviour.** Expiration gives the same answer before and after a purge.
+- **Growth.** Expiration does not grow without bound.
+
+**Recommendation (D3, modified as requested): enforceable expiration, without tombstones.**
+- **Window:** acceptance window 24 hours, maximum future skew 5 minutes.
+- **Database guard:** no deletion until 25 hours after issue.
+- **Retention:** **7 days**, purged daily by a worker job (existing `worker_jobs`, idempotent per day) deleting by `created_at` in batches (the index exists).
+- **Why 24 hours is enough:** web sessions last 12 hours (`application/auth/session_tokens.py`; the only issuer, `api/routers/auth.py`, uses the default), and retries happen within seconds to minutes.
+- **Why 7 days:** it leaves 6 days of diagnostics beyond the guard. The permanent operational record is the business tables and their audit rows, not the ledger.
+- **Changing the window** changes the table's check constraint and guard, which is a migration on purpose. The purge horizon is a job setting that must stay at least 25 hours (the guard enforces the floor; P2, P3).
+
+**Storage.**
+- **Measured:** 395 bytes per ledger row, including its four indexes (primary key, unique key, `created_at`, aggregate), over 20,000 representative ready-to-dispatch rows. A compact tombstone with its primary key costs 95 bytes.
+- **Volume (estimated):** CaliTrans runs 10 to 20 drivers with one dispatcher. Assume 20 to 60 loads a day. Each load gives one ready-to-dispatch, about 2 to 5 logged communications and 1 to 3 documents, so about 200 covered requests a day nominally, up to about 600 at peak.
+- **Footprint (estimated):**
+
+| Retention | Nominal (200/day) | Peak (600/day) |
+| --- | --- | --- |
+| Ledger, 7 days | 0.55 MB | 1.7 MB |
+| Ledger, 30 days (for comparison) | 2.4 MB | 7.1 MB |
+| Tombstones, per year (not recommended) | 6.9 MB | 20.8 MB |
+
+**Privacy.**
+- **Stored:** account id, request id, its issue time, command name, a SHA-256, aggregate type and id, and the outcome's identifiers, revisions and statuses.
 - **Never stored:** message bodies, phone numbers, email addresses, filenames, file content, tokens.
-- **Retention:** proposed **30 days** (D3), purged daily by a worker job (existing `worker_jobs`, idempotent per day) deleting by `created_at` in batches (the index exists).
-  - **Safety lower bound:**
-    - A web client cannot retry a request after its session token expires (12 hours: the only issuer, `api/routers/auth.py`, uses the default in `application/auth/session_tokens.py`); it would be refused.
-    - Streamlit sessions are not token-bound. But Streamlit runs the command in its own server process and releases the request ID with the form snapshot after success, so a retry after a purge would need a committed request whose result never reached the page, retried more than the retention period later.
+- **Plain hash:** a plain hash is sufficient (section 4.2).
+- **Backups:** the ledger lives in the same database, so a restore keeps it consistent with the operational rows it describes. Because acceptance depends on the ID's age, a restore cannot revive an ID older than 24 hours either.
+- **Account deletion** is refused while rows exist (`ON DELETE RESTRICT`, D7). Accounts are deactivated, not deleted; deletion becomes possible 7 days after the account's last covered request.
 
-    Any retention of at least 12 hours therefore keeps web retries safe; the 30 days also cover the Streamlit case and support and diagnostics.
-  - **After a purge:** a reused ID executes as a new request.
-- **Storage (estimated):** about 250 bytes per row plus about 120 bytes of index. At 500 covered requests a day, 30 days is about 15,000 rows, or roughly 6 MB.
-- **Backups:** the ledger lives in the same database, so a restore keeps it consistent with the operational rows it describes.
-- **Account deletion** is refused while rows exist (`ON DELETE RESTRICT`). Accounts are deactivated, not deleted; deletion is possible after the retention purge.
+### 4.8 Event identities for legitimate repeated actions (D10)
+
+Every event key names the **occurrence** it describes, never a time window:
+
+| Event | Today | Proposed key | Why repeats stay distinct and retries do not |
+| --- | --- | --- | --- |
+| `load.updated` | `time_bucketed_key("load.updated", load, fields)` | `load.updated:<load id>:r<row_revision after the write>` | Every committed write gets a new revision (M-02, atomic trigger). A retry after success gets 409 and emits nothing |
+| `load.status_changed` | `time_bucketed_key(..., old, new)` | `load.status_changed:<load id>:r<row_revision after the write>` | A→B, B→A, A→B inside five minutes are three revisions, so three events; today the third is dropped |
+| `load.assignment_changed` | `time_bucketed_key(..., driver, truck)` | `load.assignment_changed:<load id>:r<row_revision after the write>` | Same |
+| `inbox.review_status_changed` | `time_bucketed_key(..., "Closed")` | `inbox.review_status_changed:<work item id>:r<work-item row_revision after the write>` | Close, reopen and close again are distinct; background bumps (owner decision 2 of M-02) only make revisions more distinct |
+| `driver_dispatch_sms` (outbox) | load + phone + message + 5-minute bucket | `driver_dispatch_sms:request:<ledger id>` | One per committed request; a legitimate resend of the same text is a new request, so a new key (A10) |
+| `communication.queued` (domain) | `communication.queued:<dispatch_message_id>` | Unchanged | Already one per message row |
+| `document.file.finalize` (outbox) | `document_finalize:<document_id>` | Unchanged | Already one per document row; a replayed attach creates no row |
+
+The revision in a key must be the one **returned by the statement that wrote the event's change** (`RETURNING row_revision`), not re-read later. A transaction that writes the same row twice emits each event with its own write's revision. Keys stay well within the existing `text` columns, so no DDL is needed.
+
+### 4.9 Compatibility
+
+**Current-account authorization (PR #40) precedes replay.** `authorize_current` is step 1 of every covered command, before the expiry check, the ledger lookup and any replay. A disabled account, or one whose role lost the permission, gets 403 even for a recorded ID (A6). The ledger binds the immutable `account_id`, never the email.
+
+**M-02 row revisions (PR #41), verified compatible:**
+- **Tables and triggers untouched.** M-01 does not touch `loads`, `order_intake`, `order_intake_drafts`, their row-revision triggers or `row_revision_floor` (measured, M1). The ledger's lock (`app_users`) is outside M-02's tables, so M-02's lock-order analysis is unchanged.
+- **Expected revisions are part of the request.** They are in the canonical hash, so the same request ID with a different expected revision is refused (422). A retry carries the same revision and replays.
+- **Replay returns the original revisions,** so the web re-pins exactly as after its own write (R2-P2-03). A later stale action gets 409, and the existing recovery applies (A9).
+- **The claim comes before the revision check,** inside the same transaction. A refused revision rolls back the claim, so a 409 is never recorded and never replayed (D9).
+- **No mutable revision in event keys.** Event keys use the revision returned by the write (section 4.8).
+
+**EI-1A safe-retry contracts, preserved:** `create_load_from_work_item` (`ux_loads_source_intake_id`), `approve_container_movements` (`ux_loads_source_intake_movement` and the quantity guard), and `confirm_work_item_customer` (audit-proven retry) are **not** covered by M-01 and do not change. Their existing suites are acceptance criterion A12. If one of them ever takes a request ID, the ledger step sits between authorization and the intake lock, and the existing guard remains the inner proof.
 
 ## 5. Migration safety assessment
 
@@ -434,6 +580,8 @@ PR #41's lessons, applied:
 | Lock modes are measured, not assumed | Forward on `app_users`: `SHARE ROW EXCLUSIVE` and `ACCESS SHARE`. Commands' `FOR SHARE` account checks proceed while it is held (F3). Destructive rollback: `ACCESS EXCLUSIVE` on `app_users`, taken up front so it never upgrades (R1); refuses cleanly while an account check is in flight (R0) |
 | Conflicts | The forward script waits only for account management writes (create, activate or deactivate, password; `repositories/user_repo.py`); login writes nothing |
 | No percent sign; one runner transaction per file; idempotent re-run | Measured: 0 `%`; re-run is a no-op (F2) |
+| Trust nothing the client sends about time | `created_at` and `issued_at` are stamped by a `BEFORE INSERT` trigger from the server clock and the ID (E5). The window is a table check constraint, and deletion is guarded by a `BEFORE DELETE` trigger (P1). `TRUNCATE` and `DROP` bypass row triggers; they belong only to the owner-approved rollback (3.4) |
+| A deferred trigger sees the row as of its event | The completion check re-reads the row at commit (L2) |
 | Keep a rollback safeguard against ABA (the `row_revision_floor` lesson) | The default rollback retains the table (3.3) |
 | Pooled test connections carry session settings (R4 hygiene) | The evidence script resets settings; M-01 tests must reset before and after use, as the M-02 helpers now do |
 | Document and test synchronized (`tests/test_m02_record_sync.py`) | At implementation, a sync test keeps the migration file and this record's SQL identical |
@@ -447,11 +595,21 @@ PR #41's lessons, applied:
 
 ## 6. Implementation sequence (after approval; one concern per commit)
 
-1. **M-01 migration.** Add `database/command_request_ledger_migration.sql` (section 3.2, verbatim) and append it to `MIGRATION_ORDER` after `row_revision_migration.sql`. Tests:
+1. **M-01 migration.** Add `database/command_request_ledger_migration.sql` (section 3.2, verbatim) and append it to `MIGRATION_ORDER` after `row_revision_migration.sql`. **This step needs separate approval to change the runner.** Tests:
    - the evidence checks converted to integration tests;
    - lock-budget tests (PR #41 T1 to T6 pattern) against an account writer;
    - the record-sync test.
-2. **Ledger service.** Add `application/common/command_requests.py`: `canonical_request_hash`, `claim_or_replay(conn, actor, request_id, command, hash, aggregate)` and `record_outcome(conn, claim, result)`, plus the `RequestIdReused` → 422 mapping in `api/errors.py`. Unit tests for canonicalization (exact BIGINTs, NFC, refused floats, sorted keys, golden vectors); integration tests for 4.3.
+2. **Ledger service.** Add `application/common/command_requests.py`:
+   - `uuid7()` and `request_issued_at()`;
+   - `require_request_in_window(request_id)`, which raises `request_expired` or `request_clock_skew`;
+   - `canonical_request_hash`;
+   - `claim_or_replay(conn, actor, request_id, command, hash, aggregate)`;
+   - `record_outcome(conn, claim, result)`.
+
+   Also add the 422 mappings in `api/errors.py`, and a small UUIDv7 generator for the web (`web/lib/state/`), with no new dependency. Tests:
+   - unit tests for canonicalization (exact BIGINTs, NFC, refused floats, sorted keys, golden vectors);
+   - unit tests for the UUIDv7 generators and window edges;
+   - integration tests for 4.3.
 3. **Covered commands:**
    - `log_dispatch_communication`, then `attach_load_document`, then `mark_load_ready_to_dispatch` (its outbox key from the ledger);
    - API schemas get a required `request_id`, and `generated.ts` is regenerated;
@@ -459,9 +617,9 @@ PR #41's lessons, applied:
    - Streamlit mints one per snapshot generation.
 
    Each comes with replay, mismatch, concurrency, authorization-before-replay, BIGINT and zero-write tests.
-4. **Deterministic event keys (no M-01).** Replace the four `time_bucketed_key` uses with `<event>:<aggregate id>:<new row_revision>`, per LC_01A section 3.4 adjusted to M-02.
-5. **Uncertain-delivery reconciliation (if D4 is approved).** Processor classification, `uncertain` and `delivery_unknown` statuses, an operator list, and a provider lookup (if D5 is verified).
-6. **Retention purge job (after D3).**
+4. **Event identities (D10, no M-01).** Replace the four `time_bucketed_key` uses with the revision-bound keys in section 4.8. Tests: repeated legitimate changes inside five minutes all emit; a refused retry emits nothing.
+5. **Delivery guarantees (D4 approved).** Processor classification (G3), `uncertain` and `delivery_unknown` statuses, an operator list, and the provider lookup through Twilio's documented list filters. Re-check Twilio's message-create documentation first (D5). This must be in place before SMS is enabled in production.
+6. **Retention purge job.** Daily, 7-day horizon, batched; it never needs to bypass the guard.
 7. **Certification.** PostgreSQL 16 and 17.12 full partitioned runs; focused ledger concurrency; web and Streamlit regressions; live browser to FastAPI; exact-head CI; independent review.
 
 ## 7. Acceptance criteria
@@ -485,20 +643,31 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 | A13 | The migration: forward is idempotent; bounded refusal (55P03, nothing created) against an account writer; commands are not blocked by it; rollback (retain) and rollback (drop) as in sections 3.3 and 3.4; the drop refuses rather than queues; re-application succeeds |
 | A14 | A committed claim without an outcome is impossible; identity and outcome immutability; account deletion refused while rows exist; retention purge deletes by age |
 | A15 | The record-sync test keeps sections 3.2 to 3.4 identical to the migration file; exact-head hosted CI green; independent review by a session that did not write it |
+| A16 | Expiration: a request whose UUIDv7 is more than 24 h old gets 422 `request_expired`, and one more than 5 min ahead gets 422 `request_clock_skew`. Both happen before any ledger lookup and write nothing, **whether or not its row still exists**. A non-v7 ID gets 422. The database refuses the same claims (E1 to E4) |
+| A17 | Purge safety: no row can be deleted before `issued_at + 25 h` (P1). After the 7-day purge, retrying any purged ID gets `request_expired`, never a new execution |
+| A18 | `created_at` and `issued_at` come from the server and the ID, whatever the client sends (E5) |
+| A19 | Delivery: one committed ready-to-dispatch request makes exactly one provider call in the success path. A timeout, 5xx or reclaimed event becomes `uncertain` with no automatic second call. A definitive refusal is terminal. Connection-refused is retried. "Delivered" requires a SID or operator confirmation. A resend is a new request |
+| A20 | Event identities: A→B, B→A, A→B status changes within five minutes emit three `load.status_changed` events (likewise for the other three keys). A refused or replayed request emits none |
+| A21 | Compatibility: M-02's triggers, floor and lock order are unchanged (M1, and the existing M-02 suites green). Authorization precedes the expiry check and replay (A6). EI-1A suites unchanged (A12) |
 
-## 8. Owner decisions required
+## 8. Owner decision record (2026-12-29)
 
-| # | Decision | Recommendation |
-| --- | --- | --- |
-| D1 | Approve M-01 (section 3) and the transaction and replay contracts (section 4) | Approve |
-| D2 | Request ID transport: body field `request_id` (consistent with the LC-01B.2 revision fields and generated types), or an `Idempotency-Key` header | Body field |
-| D3 | Retention period and purge cadence | 30 days, daily purge |
-| D4 | Uncertain external delivery: hold for reconciliation (at most one automatic send) instead of today's at-least-once automatic retry | Hold for reconciliation; implement before SMS is enabled in production |
-| D5 | Verify whether the provider (Twilio Messages API) honours an idempotency key before relying on it | Verify; do not assume |
-| D6 | Default rollback retains the table; drop only with separate written approval | Retain |
-| D7 | `ON DELETE RESTRICT` to `app_users` (accounts are deactivated, not deleted) | Restrict |
-| D8 | Scope now: the three commands in section 2; all others unchanged | Approve |
-| D9 | Record only committed outcomes; refusals are re-evaluated on retry | Approve |
-| D10 | Deterministic event keys (section 6, step 4) delivered in LC-01B.3 without M-01 | Approve |
+| # | Decision | Owner's decision | How this revision applies it |
+| --- | --- | --- | --- |
+| D1 | Architectural direction (sections 3 and 4) | **Approved, subject to independent design review** | Draft design PR for review; nothing implemented |
+| D2 | Request ID transport | **Body field `request_id`** | Section 4.1 |
+| D3 | Retention | **Modify the retention design** | Section 4.7: enforceable expiration (24 h window, 5 min skew, 25 h delete guard), 7-day retention, no tombstones; storage measured and estimated |
+| D4 | Uncertain SMS delivery reconciliation | **Approved** | Section 4.6, G3 to G5; implementation step 5, before SMS is enabled in production |
+| D5 | Provider idempotency | **Verify Twilio before relying on it** | Verified at documentation level 2026-12-29: no idempotency key for message create, so the design does not rely on one; re-check before step 5 |
+| D6 | Rollback | **Preserve the ledger by default** | Section 3.3; the drop rollback (3.4) needs separate written approval and waits at least 25 h |
+| D7 | Accounts with ledger records | **Restrict deletion** | `ON DELETE RESTRICT` (L7) |
+| D8 | Scope | **Three commands** | Section 2 |
+| D9 | What is recorded | **Committed outcomes only** | Section 4.3 |
+| D10 | Time-window event keys | **Replace all four** | Section 4.8 |
+
+**Still needed before implementation:**
+- the independent design review's verdict (D1);
+- approval to add the migration to `MIGRATION_ORDER` (implementation step 1);
+- a re-check of Twilio's documentation before the delivery work (step 5).
 
 Separately tracked, unchanged by this design: LC-08-SCHEMA-01, AUTH-READ-01, the remaining static coverage guard P3, backup restoration, and the legacy Streamlit inbox bypass.
