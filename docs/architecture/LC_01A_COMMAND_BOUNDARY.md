@@ -138,6 +138,8 @@ The independent review of PR #41 at `c85982cc0622fa95251ff27810d5efd597f512a5` r
 - **R2-P2-03:** update-load, link and close return the revisions they left (`work_item_row_revision`, `load_row_revision`). The web re-pins to them, so Update Load stays usable after an update that skipped every field.
 - **R2-P3-01:** the browser mock enforces both the work-item and target-load contracts.
 
+**LC-01B.2-R3-DEADLOCK-CLOSURE.** The third review at `658898efa88f39e9ad44a58eebae4c0f66a92935` (HOLD) reproduced a deadlock between the M-02 migration's blocking table locks and the link command. The command holds its intake row and then needs `loads`; the migration held `loads` while waiting for `order_intake`. Business commands do not share one table order: the movement-identity trigger goes `loads` then `order_intake`, and joins are unordered. So the migration and its rollback now take all three tables with NOWAIT, all or nothing, retrying with none held and bounded by `lock_timeout` (30 s when unset). They can no longer be part of a deadlock. No command changed; EI-1A's order is as above. See M02_ROW_REVISIONS.md, section 1B.
+
 The rest of section 0A stands as the record of LC-01B.2 itself. Where it says `updated_at`, version or `expected_review_status`, read row revision.
 
 ## 0A. LC-01B.2 implementation status

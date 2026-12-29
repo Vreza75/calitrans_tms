@@ -1,5 +1,16 @@
 # Session Handoff
 
+## LC-01B.2-R3-DEADLOCK-CLOSURE (2026-12-29)
+
+The third review of PR #41 at `658898e` returned HOLD with one P2. The M-02 migration's blocking `lock table loads, order_intake, order_intake_drafts` could deadlock with a link command holding its intake row. This is reproduced on PostgreSQL 17.12, together with the rollback, fresh-apply, drafts-first and mixed-order variants.
+
+- **Fix:** `database/row_revision_migration.sql`, forward and rollback. All three tables are taken with NOWAIT, all or nothing, in a subtransaction; the script retries with none held, bounded by `lock_timeout` (30 s when unset). On refusal it raises 55P03 and changes nothing. No application code changed.
+- **Not a reorder:** a blocking lock in business order still deadlocks with the movement-identity trigger's `loads` then `order_intake` order (evidence in `docs/architecture/evidence/lc01b2_r3/`).
+- **Tests:** `tests/integration/operations_inbox/test_m02_lock_order.py` (L1 to L7), M8a's wait helper, the rollback parser, and `tests/test_m02_record_sync.py`, which keeps the record's SQL verbatim with the file.
+- **Record:** [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), section 1B.
+- Still tracked separately: LC-08-SCHEMA-01, AUTH-READ-01, backup restoration and the legacy Streamlit inbox bypass.
+- Needs independent review.
+
 ## LC-01B.2-R2-CLOSURE (2026-12-28)
 
 The second independent review of PR #41 at `8e6ea09` returned HOLD. It confirmed the original four P2 findings closed and raised three P2 findings and one P3, now closed on the same branch with the M-02 architecture retained. The canonical record is [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), section 1A.
