@@ -1,5 +1,13 @@
 # Session Handoff
 
+## LC-01B.3-DESIGN (2026-12-29)
+
+The M-01 durable command-request ledger design is in [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md), on branch `design/lc-01b-3-m01-request-ledger` from `dcad062` (master after PR #41). It is **design only, awaiting owner approval (D1 to D10)**: no migration file, no `MIGRATION_ORDER` entry and no application change.
+
+- **Inventory:** existing idempotency (outbox, domain events, worker jobs, EI-1A unique indexes, audit-proven confirmation, M-02 revisions) is reused, not replaced.
+- **Durable request IDs now:** `log_dispatch_communication`, `attach_load_document`, `mark_load_ready_to_dispatch` (SMS). Everything else is already sufficient or out of scope.
+- **SQL validation:** forward and both rollbacks validated on disposable PostgreSQL 17.12 and 16.15, 18 of 18 checks each (`docs/architecture/evidence/lc01b3_design/`).
+
 ## LC-01B.2-R4-TIMEOUT-CLOSURE (2026-12-29)
 
 The fourth review of PR #41 at `1de3e0b` returned HOLD with one P2. The M-02 lock-acquisition loop checked its deadline only after failed attempts, slept a fixed 50 ms, and accepted a late success. This was reproduced on PostgreSQL 17.12 (20 ms budget, success at 58 to 65 ms).

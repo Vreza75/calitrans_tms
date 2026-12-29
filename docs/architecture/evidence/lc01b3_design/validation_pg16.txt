@@ -1,0 +1,23 @@
+# M-01 design SQL validation, PostgreSQL 16 (disposable cluster, synthetic data), base dcad062
+# command: python docs/architecture/evidence/lc01b3_design/validate_m01_design_sql.py  (inside the disposable-cluster wrapper)
+server 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
+PASS F1 forward: on app_users only SHARE ROW EXCLUSIVE (and ACCESS SHARE); no other existing table  [{"app_users": ["AccessShareLock", "ShareRowExclusiveLock"], "command_requests": ["AccessExclusiveLock", "AccessShareLock", "ShareLock", "ShareRowExclusiveLock"]}]
+PASS F2 re-running the forward script changes nothing
+PASS F3 command account checks (FOR SHARE) proceed while the migration holds its lock
+PASS F4 blocked forward refuses with 55P03 within budget and creates nothing  [0.303s]
+PASS L1 claim and outcome commit together; BIGINT exact
+PASS L2 a claim without an outcome is refused at commit  [23000]
+PASS L3 account cannot be changed after commit  [23000]
+PASS L3 hash cannot be changed after commit  [23000]
+PASS L3 outcome cannot be changed after commit  [23000]
+PASS L4 a request id is scoped to its account
+PASS L5 a concurrent duplicate waits, then replays the committed outcome (one logical outcome)
+PASS L6 a failed first claim leaves no row; the duplicate then executes
+PASS L7 deleting an account with ledger rows is refused (23503)  [23503]
+PASS L8 retention purge (DELETE by age) is permitted  [4]
+PASS RT retaining rollback keeps the ledger rows; re-application changes nothing  [1 -> 1]
+PASS R0 drop rollback with a command's account check in flight refuses 55P03, changing nothing  [55P03]
+PASS R1 drop rollback takes ACCESS EXCLUSIVE on app_users up front (no upgrade) and removes the ledger  [{"app_users": ["AccessExclusiveLock"], "schema_migrations": ["RowExclusiveLock"]}]
+PASS R2 re-application after the drop rollback succeeds
+0 failure(s)
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
