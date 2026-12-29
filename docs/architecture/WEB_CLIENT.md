@@ -133,6 +133,48 @@ re-exports the handful of schemas the app actually uses under readable
 names. Re-run after any FastAPI route/schema change; never hand-edit the
 generated file.
 
+### Identifiers and versions (LC-01B.2)
+
+- **Ids are strings.** Every BIGINT id (loads, work items, documents)
+  travels as a canonical decimal string (`EntityId`,
+  `web/lib/api/identifiers.ts`). Never pass one through `Number()`,
+  `parseInt()` or unary `+`: 2^53 + 1 and 2^53 are the same JavaScript
+  number. Route ids go through `parseEntityId`.
+- **Every state-updating request carries the row revision the operator
+  saw** (M-02, `docs/architecture/M02_ROW_REVISIONS.md`). Load commands
+  send `expected_row_revision` (plus `expected_status`, or the expected
+  driver and truck, where the matrix says so); close sends the work item's
+  `expected_row_revision`; inbox update and link send the work item's
+  `expected_row_revision` and the *target* load's
+  `expected_load_row_revision`. Revisions are decimal strings: compare for
+  equality only, never convert with `Number()` (values above 2^53 would
+  merge). `updated_at` is an audit timestamp, never a version.
+- **Pin at open, not at submit.** `useOpenedSnapshot`
+  (`web/lib/state/useOpenedVersion.ts`) pins the snapshot when a dialog
+  opens or a page loads; `usePinnedLoadVersion` pins a target load when
+  it is selected. A realtime refresh never changes a pinned value. After
+  a stale refusal the control waits for the refreshed record, then pins
+  that.
+- **Stale refusals** are 409 with `details.reason = "stale_version"` and
+  `details.record` naming the stale record (`isStaleConflict`,
+  `staleRecord` in `web/components/ConflictNotice.tsx`); the inbox re-pins
+  only that record. After the operator's own successful write, the panel
+  pins the revisions the server returned for it (`work_item_row_revision`,
+  `load_row_revision` on update-load, link and close), not "the next
+  different one". An update that skips every field leaves the load's
+  revision unchanged, and waiting for a change would disable the control
+  (LC-01B.2-R2-CLOSURE, R2-P2-03). `usePinnedLoadVersion.repinTo`
+  applies only to the load the write was sent for. Their
+  explanation goes to the per-record conflict store
+  (`web/lib/state/conflictNotices.ts`, tab `sessionStorage`) and is shown
+  by `ConflictNotice` until dismissed or until an action on that record
+  succeeds, across refresh, remount and reload. Other 409s keep their own
+  inline messages.
+- **Mount per record.** Components holding record state are keyed by the
+  record id (`LoadWorkspace key={loadId}`, `WorkItemDetail
+  key={workItemId}`), so edits, pins and pending actions never carry from
+  one record to another.
+
 Query keys are centralized in `web/lib/api/queryKeys.ts`
 (`loadKeys`/`inboxKeys`/`meKeys`) so realtime invalidation and
 components can never key the same resource two different ways.

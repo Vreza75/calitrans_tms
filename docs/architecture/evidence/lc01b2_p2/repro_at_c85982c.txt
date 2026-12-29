@@ -1,0 +1,23 @@
+# Reproductions at c85982cc0622fa95251ff27810d5efd597f512a5 (2026-12-28T19:06Z, disposable PostgreSQL 16)
+Verified initially empty PostgreSQL 16 bound to 127.0.0.1:52187
+tests/integration/operations_inbox/repro_at_c85982c.py::test_r1a_repeated_updates_in_one_transaction_get_distinct_versions FAILED [ 14%]
+tests/integration/operations_inbox/repro_at_c85982c.py::test_r1b_work_item_status_aba_is_refused FAILED [ 28%]
+tests/integration/operations_inbox/repro_at_c85982c.py::test_r2_stale_streamlit_form_submit_is_refused FAILED [ 42%]
+tests/integration/operations_inbox/repro_at_c85982c.py::test_r3a_link_after_another_link_is_refused FAILED [ 57%]
+tests/integration/operations_inbox/repro_at_c85982c.py::test_r3b_competing_links_to_different_loads_only_one_wins FAILED [ 71%]
+tests/integration/operations_inbox/repro_at_c85982c.py::test_r4a_stale_empty_legacy_status_update_is_refused FAILED [ 85%]
+tests/integration/operations_inbox/repro_at_c85982c.py::test_r4b_stale_empty_dispatch_assignment_is_refused FAILED [100%]
+            conn.execute(text("update loads set status = 'Booking Verified' where id = :i"), {"i": LOAD})
+E       AssertionError: both writes carry the same version 2026-12-28T13:06:10.510878-06:00
+E       AssertionError: stale close accepted: 200 {"ok":true,"work_item_id":"1","detail":"Closed"}
+E       assert 200 == 409
+E       AssertionError: the other operator's change was overwritten (now None)
+E       assert None == 'OTHER OPERATOR'
+E       AssertionError: second link accepted: 200; item now linked to {"ok":true,"work_item_id":"1","detail":"Linked to load 9007199254740993"}
+E       assert 200 == 409
+E       AssertionError: both links accepted: [200, 200]
+E       assert [200, 200] == [200, 409]
+E       Failed: DID NOT RAISE ConflictError
+E       Failed: DID NOT RAISE ConflictError
+========================= 7 failed, 1 warning in 7.11s =========================
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

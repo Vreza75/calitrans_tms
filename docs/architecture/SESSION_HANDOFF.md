@@ -1,5 +1,59 @@
 # Session Handoff
 
+## LC-01B.2-R4-TIMEOUT-CLOSURE (2026-12-29)
+
+The fourth review of PR #41 at `1de3e0b` returned HOLD with one P2. The M-02 lock-acquisition loop checked its deadline only after failed attempts, slept a fixed 50 ms, and accepted a late success. This was reproduced on PostgreSQL 17.12 (20 ms budget, success at 58 to 65 ms).
+
+- **Fix:** `database/row_revision_migration.sql`, forward and rollback (identical block). One budget (`lock_timeout`, else 30 s) counted from the transaction's start, with elapsed time summed from non-negative clock steps. Expiry is checked before and after every attempt, and back-off is capped at what remains. On expiry: 55P03, and the transaction rolls back with nothing changed.
+- **Tests:** `tests/integration/operations_inbox/test_m02_lock_budget.py` (T1 to T6, both directions). `tests/test_m02_record_sync.py` now also checks the loop's structure. Test helpers reset pooled-connection settings, because `lock_timeout` is now the migration's budget.
+- **Record:** [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), section 1C. Evidence: `docs/architecture/evidence/lc01b2_r4/`.
+- Needs independent review.
+
+## LC-01B.2-R3-DEADLOCK-CLOSURE (2026-12-29)
+
+The third review of PR #41 at `658898e` returned HOLD with one P2. The M-02 migration's blocking `lock table loads, order_intake, order_intake_drafts` could deadlock with a link command holding its intake row. This is reproduced on PostgreSQL 17.12, together with the rollback, fresh-apply, drafts-first and mixed-order variants.
+
+- **Fix:** `database/row_revision_migration.sql`, forward and rollback. All three tables are taken with NOWAIT, all or nothing, in a subtransaction; the script retries with none held, bounded by `lock_timeout` (30 s when unset). On refusal it raises 55P03 and changes nothing. No application code changed.
+- **Not a reorder:** a blocking lock in business order still deadlocks with the movement-identity trigger's `loads` then `order_intake` order (evidence in `docs/architecture/evidence/lc01b2_r3/`).
+- **Tests:** `tests/integration/operations_inbox/test_m02_lock_order.py` (L1 to L7), M8a's wait helper, the rollback parser, and `tests/test_m02_record_sync.py`, which keeps the record's SQL verbatim with the file.
+- **Record:** [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), section 1B.
+- Still tracked separately: LC-08-SCHEMA-01, AUTH-READ-01, backup restoration and the legacy Streamlit inbox bypass.
+- Needs independent review.
+
+## LC-01B.2-R2-CLOSURE (2026-12-28)
+
+The second independent review of PR #41 at `8e6ea09` returned HOLD. It confirmed the original four P2 findings closed and raised three P2 findings and one P3, now closed on the same branch with the M-02 architecture retained. The canonical record is [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), section 1A.
+
+- **R2-P2-01:** Streamlit snapshots are per record, with a release generation in the widget keys (`ui_components/revision_snapshot.py`, `pages_app/dispatch_board.py`).
+- **R2-P2-02:** the M-02 rollback takes `ACCESS EXCLUSIVE` on the three tables, in the forward order, before sampling the floor. The forward migration takes the same locks first.
+- **R2-P2-03:** inbox mutations return the revisions they left, and the web re-pins to them.
+- **R2-P3-01:** the browser mock enforces both revision contracts.
+- Reproductions at `8e6ea09`: `docs/architecture/evidence/lc01b2_r2/`. Closure tests: `tests/integration/operations_inbox/test_lc01b2_r2_closure.py`, M8a and M8b in `test_m02_row_revision_migration.py`, and `web/e2e/lc01b2-version-isolation.spec.ts`.
+- Still tracked separately: LC-08-SCHEMA-01, AUTH-READ-01, backup restoration (manual procedure) and the legacy Streamlit inbox bypass.
+- Needs independent review; the implementer cannot certify it.
+
+## LC-01B.2-P2-CLOSURE: M-02 row revisions (2026-12-28)
+
+The independent review of PR #41 at `c85982c` was HOLD with four P2 findings, now closed on the same branch. The canonical record is [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md).
+
+- **Migration M-02** (`database/row_revision_migration.sql`, owner-approved, disposable databases only) adds a trigger-maintained BIGINT `row_revision` to `loads`, `order_intake` and `order_intake_drafts`, plus `row_revision_floor` as the rollback/reapply safeguard. It is certified on PostgreSQL 16.15 and 17.12.
+- All version contracts use `expected_row_revision`. Inbox link and update-load also send `expected_load_row_revision`. Revisions are checked before no-op filtering and side effects. Streamlit binds every submit to the revision captured when the form was opened.
+- Reproductions at `c85982c`, with their output, are in `docs/architecture/evidence/lc01b2_p2/`. Closure tests are in `tests/integration/operations_inbox/test_lc01b2_p2_closure.py`.
+- **Outstanding:** LC-08-SCHEMA-01 (`save_dispatch_progress` columns have no migration; not fully certified). The direct Streamlit inbox call to `update_load_from_inbox_item` does not send revisions. AUTH-READ-01 and the residual static coverage guard P3 remain.
+- The remediation needs independent review; the implementer cannot certify it.
+
+## LC-01B.2 Exact identifiers and mandatory concurrency (2026-12-22)
+
+Branch `feat/lc-01b-2-identifiers-concurrency` from master `c819caf` (PR #40 squash). Design, coverage matrix and limitations: [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md), section 0A.
+
+- All 16 matrix rows (15 commands) require their contract: `expected_updated_at`, plus `expected_status` (transition) or the expected driver and truck (assignment); `close_work_item` requires `expected_review_status`. Missing → 422 before any transaction; stale → 409 with `details.reason = "stale_version"` (`StaleVersionError`, a `ConflictError`) and no write. Checked inside the write transaction; the inbox target-load check runs after the EI-1A email guard to keep its lock order.
+- `updated_at` is the version token (existing triggers). **No migration.**
+- Load ids are exact decimal strings in every request and response; the load read projections use `read_records`. Web types regenerated.
+- Web pins versions when a record is opened or selected, keeps stale explanations per record across refresh and reload, and mounts record state per id. Streamlit callers pass the frame's `updated_at`; no new Streamlit functionality.
+- Behaviour change: two writers at the same version → `[200, 409]` (F3 and the same-customer convergence test updated).
+- Limitation: `save_dispatch_progress` columns have no repository migration (pre-existing drift), so its stale case is certified with a mocked connection only.
+- **Gate B1 closed** on the owner's confirmation. **AUTH-READ-01** and the **residual static coverage guard P3** stay separate follow-ups.
+
 ## LC-01B.1 Shared current-account authorization (2026-12-21)
 
 Branch `feat/lc-01b-1-authorization` from master `d31679f` (PR #39 merge). Design and coverage matrix: [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md), section 0.

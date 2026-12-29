@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from unittest import mock
 
-import pandas as pd
 import pytest
 
 from application.exceptions import NotFoundError
@@ -20,8 +19,10 @@ from application.loads.queries import (
 )
 
 
-def _loads_df(rows: list[dict]) -> pd.DataFrame:
-    return pd.DataFrame(rows)
+def _loads_df(rows: list[dict]) -> list[dict]:
+    # LC-01B.2: the repository returns exact records (read_records), not a
+    # pandas DataFrame.
+    return [dict(row) for row in rows]
 
 
 def test_search_loads_returns_paginated_typed_items():
@@ -125,9 +126,9 @@ def test_get_load_timeline_raises_not_found_for_missing_load():
 
 
 def test_get_load_timeline_returns_typed_events():
-    events_df = pd.DataFrame(
-        [{"event_type": "status_change", "title": "Active", "details": "assigned", "actor": "dispatcher", "created_at": "2026-08-13"}]
-    )
+    events_df = [
+        {"event_type": "status_change", "title": "Active", "details": "assigned", "actor": "dispatcher", "created_at": "2026-08-13"}
+    ]
     with mock.patch("repositories.load_query_repo.get_load_detail_row", return_value={"id": 1}), mock.patch(
         "repositories.load_query_repo.count_load_timeline_events", return_value=1
     ), mock.patch("repositories.load_query_repo.list_load_timeline_page", return_value=events_df):
@@ -144,7 +145,7 @@ def test_get_load_communications_raises_not_found_for_missing_load():
 
 
 def test_get_load_communications_returns_typed_records():
-    comms_df = pd.DataFrame(
+    comms_df = (
         [
             {
                 "id": 1,

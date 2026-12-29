@@ -5,7 +5,8 @@ from typing import Any
 from application.auth.models import AuthenticatedActor
 from application.auth.current import authorize_current, authorizer
 from application.auth.permissions import Permission, require_permission
-from application.exceptions import AuthorizationError, CommandFailedError, ConflictError, NotFoundError, ValidationError
+from application.common.versions import require_expected, require_revision
+from application.exceptions import AuthorizationError, CommandFailedError, ConflictError, NotFoundError, StaleVersionError, ValidationError
 from application.loads.models import (
     CreateLoadResult,
     LoadCommandResult,
@@ -71,10 +72,21 @@ def transition_load(
     truck: str | None = None,
     override: bool = False,
     override_reason: str = "",
+    expected_status: str | None = None,
     expected_driver: str | None = None,
     expected_truck: str | None = None,
+    expected_row_revision: Any,
 ) -> TransitionResult:
-    """Status transition + optional driver/truck assignment. The one
+    """Status transition + optional driver/truck assignment.
+
+    LC-01B.2 mandatory concurrency contract (validated under the row lock,
+    inside apply_transition's transaction): every call sends the load's
+    `expected_row_revision` as the operator opened it; a status transition
+    also sends `expected_status`, and an assignment-only call
+    (new_status=None) sends `expected_driver` and `expected_truck` (empty
+    string for "unassigned"). Missing -> ValidationError (422); stale ->
+    ConflictError (409) with nothing written, even if the load already shows
+    the requested state. The one
     canonical application command wrapping
     services.dispatch_transition_service.apply_transition - called by
     both api/routers/loads.py and pages_app/dispatch_board.py (Phase 5B
@@ -123,6 +135,13 @@ def transition_load(
     assignment write already landed on this load since."""
     require_permission(actor, Permission.DISPATCH_TRANSITION)
 
+    require_revision(expected_row_revision)
+    if new_status is not None:
+        expected_status = require_expected(expected_status, field="expected_status", subject="this load's status")
+    else:
+        expected_driver = require_expected(expected_driver, field="expected_driver", subject="this load's driver")
+        expected_truck = require_expected(expected_truck, field="expected_truck", subject="this load's truck")
+
     if driver and driver.strip() and not (truck and truck.strip()):
         raise ValidationError("A truck must be specified when assigning a driver.")
 
@@ -137,8 +156,10 @@ def transition_load(
         override=override,
         override_reason=override_reason,
         actor_display_name=actor.actor,
+        expected_status=expected_status,
         expected_driver=expected_driver,
         expected_truck=expected_truck,
+        expected_row_revision=expected_row_revision,
         authorize=authorizer(actor, Permission.DISPATCH_TRANSITION),
     )
 
@@ -146,6 +167,8 @@ def transition_load(
         reason = str(result.get("reason") or "")
         if "not found" in reason.lower():
             raise NotFoundError(reason)
+        if result.get("stale"):
+            raise StaleVersionError(reason)
         raise ConflictError(reason)
 
     return TransitionResult(
@@ -153,6 +176,7 @@ def transition_load(
         reason="",
         status=str(result.get("status") or ""),
         closeout_stage=str(result.get("closeout_stage") or ""),
+        row_revision=result.get("row_revision"),
     )
 
 
@@ -208,6 +232,8 @@ def update_load_from_work_item(
     approved_fields: dict[str, Any],
     *,
     actor: AuthenticatedActor,
+    expected_row_revision: Any,
+    expected_load_row_revision: Any,
     **kwargs: Any,
 ) -> UpdateLoadResult:
     """Apply an existing-load update from an Operations Inbox work item.
@@ -218,15 +244,25 @@ def update_load_from_work_item(
     Same known limitation as create_load_from_work_item: delegates to
     services.operations_inbox_service.update_load_from_inbox_item, which
     is not yet single-transaction atomic. See docs/architecture/
-    BACKEND_BOUNDARY_PHASE_1.md."""
+    BACKEND_BOUNDARY_PHASE_1.md.
+
+    Both revisions are mandatory (LC-01B.2-P2-CLOSURE, P2-03): the work
+    item's `expected_row_revision` as the operator opened it and the target
+    load's `expected_load_row_revision` as they selected it. The service
+    checks both under row locks in its transaction, in EI-1A's lock order
+    (intake row, customer master, load row), before anything is written;
+    stale -> StaleVersionError (409), nothing written."""
     require_permission(actor, Permission.WORK_ITEM_MANAGE)
+    require_revision(expected_row_revision, subject="this work item")
+    require_revision(expected_load_row_revision, field="expected_load_row_revision")
 
     from services.operations_inbox_service import update_load_from_inbox_item
 
     try:
         result = update_load_from_inbox_item(
             int(work_item_id), int(load_id), approved_fields, authorize=authorizer(actor, Permission.WORK_ITEM_MANAGE),
-            **kwargs,
+            expected_work_item_row_revision=expected_row_revision,
+            expected_load_row_revision=expected_load_row_revision, **kwargs,
         )
     except (AuthorizationError, ConflictError, NotFoundError):  # LC-01B.1: refusals keep their 403
         raise
@@ -241,6 +277,8 @@ def update_load_from_work_item(
         load_id=result.get("load_id"),
         updated_fields=list(result.get("updated_fields") or []),
         skipped_fields=list(result.get("skipped_fields") or []),
+        work_item_row_revision=result.get("work_item_row_revision"),
+        load_row_revision=result.get("load_row_revision"),
     )
 
 
@@ -262,8 +300,8 @@ def update_load_from_work_item(
 
 def _update_load_fields_with_event(
     *, load_id: int, updates: dict[str, Any], actor: AuthenticatedActor, permission: Permission,
-    expected_updated_at: Any = None,
-) -> None:
+    expected_row_revision: Any,
+) -> Any:
     """Phase 9 STEP 8: shared helper for the direct-field-update commands
     below - wraps DispatchDatabaseClient.update_row_fields in an explicit
     transaction() (previously each call opened its own separate
@@ -273,21 +311,24 @@ def _update_load_fields_with_event(
     status_events audit row (when status changes) are now also atomic
     with each other, which they were not before.
 
-    `expected_updated_at` (P1 fix) is optional - update_row_fields()
-    already supports this WHERE-clause-based optimistic lock (used by
-    mark_load_ready_to_dispatch/update_dispatch_assignment); it raises
-    ConflictError itself (zero rows matched) rather than silently
-    overwriting a write that landed after the caller loaded this
-    load - propagates up unchanged to whichever caller passed it."""
+    `expected_row_revision` is mandatory (M-02): update_row_fields()
+    applies it as a WHERE-clause guard on the write itself, inside this
+    transaction, and raises StaleVersionError (zero rows matched) rather
+    than overwriting a write that landed after the caller opened this load.
+    The load.updated event is published only when fields were written
+    (P2-04). Returns the load's row revision."""
     from db_client import DispatchDatabaseClient, transaction
     from realtime.events import publish_event, time_bucketed_key
 
+    require_revision(expected_row_revision)
     with transaction() as conn:
         # LC-01B.1: current account and role, re-read in the write's transaction.
         authorize_current(conn, actor, permission)
-        DispatchDatabaseClient().update_row_fields(
-            load_id, updates, conn=conn, created_by=actor.actor, expected_updated_at=expected_updated_at
+        new_version = DispatchDatabaseClient().update_row_fields(
+            load_id, updates, conn=conn, created_by=actor.actor, expected_row_revision=expected_row_revision
         )
+        if not updates:  # P2-04: revision checked above; nothing written, so no event
+            return new_version
         publish_event(
             conn=conn,
             event_type="load.updated",
@@ -297,59 +338,79 @@ def _update_load_fields_with_event(
             actor=actor.actor,
             metadata={"updated_fields": sorted(updates.keys())},
         )
+    return new_version
 
 
-def mark_load_missing_info(*, actor: AuthenticatedActor, load_id: int, note: str = "") -> LoadCommandResult:
-    """Set a load's status to Hold/Need Info, with an optional note."""
+def mark_load_missing_info(
+    *, actor: AuthenticatedActor, load_id: int, expected_row_revision: Any, note: str = ""
+) -> LoadCommandResult:
+    """Set a load's status to Hold/Need Info, with an optional note.
+    `expected_row_revision` is mandatory (LC-01B.2)."""
     require_permission(actor, Permission.LOAD_EDIT)
 
     updates: dict[str, Any] = {"Status": "Hold/Need Info"}
     if note:
         updates["Dispatcher Notes"] = note
 
-    _update_load_fields_with_event(permission=Permission.LOAD_EDIT, load_id=load_id, updates=updates, actor=actor)
-    return LoadCommandResult(ok=True, load_id=load_id, status="Hold/Need Info")
+    version = _update_load_fields_with_event(
+        permission=Permission.LOAD_EDIT, load_id=load_id, updates=updates, actor=actor,
+        expected_row_revision=expected_row_revision,
+    )
+    return LoadCommandResult(ok=True, load_id=load_id, status="Hold/Need Info", row_revision=version)
 
 
 def save_load_note(
-    *, actor: AuthenticatedActor, load_id: int, note: str, expected_updated_at: Any = None
+    *, actor: AuthenticatedActor, load_id: int, note: str, expected_row_revision: Any
 ) -> LoadCommandResult:
-    """Update Dispatcher Notes only - no status change."""
+    """Update Dispatcher Notes only - no status change.
+    `expected_row_revision` is mandatory (LC-01B.2)."""
     require_permission(actor, Permission.LOAD_EDIT)
 
-    _update_load_fields_with_event(
+    version = _update_load_fields_with_event(
         permission=Permission.LOAD_EDIT,
-        load_id=load_id, updates={"Dispatcher Notes": note}, actor=actor, expected_updated_at=expected_updated_at
+        load_id=load_id, updates={"Dispatcher Notes": note}, actor=actor, expected_row_revision=expected_row_revision
     )
-    return LoadCommandResult(ok=True, load_id=load_id)
+    return LoadCommandResult(ok=True, load_id=load_id, row_revision=version)
 
 
-def verify_load_booking(*, actor: AuthenticatedActor, load_id: int, note: str = "") -> LoadCommandResult:
-    """Set a load's status to Booking Verified, with an optional note."""
+def verify_load_booking(
+    *, actor: AuthenticatedActor, load_id: int, expected_row_revision: Any, note: str = ""
+) -> LoadCommandResult:
+    """Set a load's status to Booking Verified, with an optional note.
+    `expected_row_revision` is mandatory (LC-01B.2)."""
     require_permission(actor, Permission.LOAD_VERIFY)
 
     updates: dict[str, Any] = {"Status": "Booking Verified"}
     if note:
         updates["Dispatcher Notes"] = note
 
-    _update_load_fields_with_event(permission=Permission.LOAD_VERIFY, load_id=load_id, updates=updates, actor=actor)
-    return LoadCommandResult(ok=True, load_id=load_id, status="Booking Verified")
+    version = _update_load_fields_with_event(
+        permission=Permission.LOAD_VERIFY, load_id=load_id, updates=updates, actor=actor,
+        expected_row_revision=expected_row_revision,
+    )
+    return LoadCommandResult(ok=True, load_id=load_id, status="Booking Verified", row_revision=version)
 
 
-def cancel_load(*, actor: AuthenticatedActor, load_id: int, note: str = "") -> LoadCommandResult:
-    """Set a load's status to Cancelled, with an optional note."""
+def cancel_load(
+    *, actor: AuthenticatedActor, load_id: int, expected_row_revision: Any, note: str = ""
+) -> LoadCommandResult:
+    """Set a load's status to Cancelled, with an optional note.
+    `expected_row_revision` is mandatory (LC-01B.2)."""
     require_permission(actor, Permission.LOAD_CANCEL)
 
     updates: dict[str, Any] = {"Status": "Cancelled"}
     if note:
         updates["Dispatcher Notes"] = note
 
-    _update_load_fields_with_event(permission=Permission.LOAD_CANCEL, load_id=load_id, updates=updates, actor=actor)
-    return LoadCommandResult(ok=True, load_id=load_id, status="Cancelled")
+    version = _update_load_fields_with_event(
+        permission=Permission.LOAD_CANCEL, load_id=load_id, updates=updates, actor=actor,
+        expected_row_revision=expected_row_revision,
+    )
+    return LoadCommandResult(ok=True, load_id=load_id, status="Cancelled", row_revision=version)
 
 
 def update_load_fields(
-    *, actor: AuthenticatedActor, load_id: int, updates: dict[str, Any], expected_updated_at: Any = None
+    *, actor: AuthenticatedActor, load_id: int, updates: dict[str, Any], expected_row_revision: Any
 ) -> LoadCommandResult:
     """Free-form multi-field save (the Booking Review / Order Detail Editor
     forms). `updates` is passed through to DispatchDatabaseClient.
@@ -361,8 +422,13 @@ def update_load_fields(
     if not updates:
         raise ValidationError("No fields supplied to update.")
 
-    _update_load_fields_with_event(permission=Permission.LOAD_EDIT, load_id=load_id, updates=updates, actor=actor, expected_updated_at=expected_updated_at)
-    return LoadCommandResult(ok=True, load_id=load_id, status=str(updates.get("status") or updates.get("Status") or ""))
+    version = _update_load_fields_with_event(
+        permission=Permission.LOAD_EDIT, load_id=load_id, updates=updates, actor=actor,
+        expected_row_revision=expected_row_revision,
+    )
+    return LoadCommandResult(
+        ok=True, load_id=load_id, status=str(updates.get("status") or updates.get("Status") or ""), row_revision=version
+    )
 
 
 def mark_load_ready_to_dispatch(
@@ -375,7 +441,7 @@ def mark_load_ready_to_dispatch(
     phone: str,
     message: str,
     note: str = "",
-    expected_updated_at: Any = None,
+    expected_row_revision: Any,
 ) -> ReadyToDispatchResult:
     """Assign driver/truck/chassis, mark the load Ready to Dispatch, and
     queue the driver dispatch SMS for asynchronous delivery. Requires both
@@ -403,12 +469,13 @@ def mark_load_ready_to_dispatch(
     enqueue - that's local validation, not an external call, so there's
     no reason to make it asynchronous.
 
-    `expected_updated_at` is optional - pass the load's `updated_at` as
-    displayed to the caller to reject this write with ConflictError if
-    someone else's write landed on this load first (see
-    db_client.DispatchDatabaseClient.update_row_fields)."""
+    `expected_row_revision` is mandatory (LC-01B.2) - the load's `updated_at`
+    as displayed to the operator; the write is refused with ConflictError,
+    with nothing written or queued, if someone else's write landed on this
+    load first (see db_client.DispatchDatabaseClient.update_row_fields)."""
     require_permission(actor, Permission.LOAD_READY_TO_DISPATCH)
     require_permission(actor, Permission.DRIVER_MESSAGE_SEND)
+    require_revision(expected_row_revision)
 
     from services.driver_sms_service import format_phone_e164
 
@@ -427,7 +494,7 @@ def mark_load_ready_to_dispatch(
     with transaction() as conn:
         authorize_current(conn, actor, Permission.LOAD_READY_TO_DISPATCH)  # LC-01B.1
         authorize_current(conn, actor, Permission.DRIVER_MESSAGE_SEND)
-        DispatchDatabaseClient().update_row_fields(
+        new_version = DispatchDatabaseClient().update_row_fields(
             load_id,
             {
                 "Driver Name": driver_name.strip(),
@@ -438,7 +505,7 @@ def mark_load_ready_to_dispatch(
             },
             conn=conn,
             created_by=actor.actor,
-            expected_updated_at=expected_updated_at,
+            expected_row_revision=expected_row_revision,
         )
 
         dispatch_message_id = _insert_dispatch_message(
@@ -491,4 +558,6 @@ def mark_load_ready_to_dispatch(
     from services.driver_sms_service import sms_enabled
 
     sms_status = "queued" if sms_enabled() else "disabled"
-    return ReadyToDispatchResult(ok=True, load_id=load_id, status="Ready to Dispatch", sms_status=sms_status)
+    return ReadyToDispatchResult(
+        ok=True, load_id=load_id, status="Ready to Dispatch", sms_status=sms_status, row_revision=new_version
+    )

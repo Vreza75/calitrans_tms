@@ -37,7 +37,7 @@ function loadDetail(loadId = "1") {
     invoice_status: "Not Invoiced", driver_pay_status: "Unpaid", closeout_stage: "Not Started", steamship_line: "MSC",
     vessel_name: "", terminal: "APM", pickup_appointment: null, delivery_appointment: null, empty_return_location: "",
     empty_return_date: null, parent_booking_key: "", container_sequence: null, container_total: null,
-    created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-19T12:00:00Z",
+    created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-19T12:00:00Z", row_revision: "1",
   };
 }
 

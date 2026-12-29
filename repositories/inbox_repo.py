@@ -90,6 +90,7 @@ def load_operations_inbox_df(where_clause: str) -> pd.DataFrame:
         f"""
         select
             oi.id,
+            oi.row_revision,
             oi.created_at,
             oi.source_received_at,
             oi.source,
@@ -169,6 +170,7 @@ def load_operations_inbox_record(intake_id: int) -> pd.DataFrame:
         """
         select
             oi.id,
+            oi.row_revision,
             oi.created_at,
             oi.source_received_at,
             oi.source,

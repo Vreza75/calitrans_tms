@@ -177,7 +177,9 @@ export default function InboxPage() {
           {selectedId === null ? (
             <p className="inbox-detail__empty">Select a work item to review it here.</p>
           ) : (
-            <WorkItemDetail workItemId={selectedId} />
+            // LC-01B.2: mounted per work item, so typed target ids, pinned
+            // versions and pending actions never carry to another item.
+            <WorkItemDetail key={selectedId} workItemId={selectedId} />
           )}
         </div>
       </div>

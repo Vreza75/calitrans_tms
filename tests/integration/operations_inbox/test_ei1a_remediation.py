@@ -261,7 +261,11 @@ def test_weak_customer_conflicting_labels_and_outage_still_abstain(engine):
 def _update(engine, intake, load_id, fields):
     from application.loads.commands import update_load_from_work_item
 
-    return update_load_from_work_item(intake, load_id, fields, actor=DISPATCHER)
+    from tests.version_support import current_load_revision, current_work_item_revision
+
+    return update_load_from_work_item(intake, load_id, fields, actor=DISPATCHER,
+                                      expected_row_revision=current_work_item_revision(engine, intake),
+                                      expected_load_row_revision=current_load_revision(engine, load_id))
 
 
 def test_weak_customer_cannot_authorize_an_existing_load_update(engine):

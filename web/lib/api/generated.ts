@@ -778,9 +778,15 @@ export interface components {
             /** Truck */
             truck?: string | null;
             /** Expected Driver */
-            expected_driver?: string | null;
+            expected_driver: string;
             /** Expected Truck */
-            expected_truck?: string | null;
+            expected_truck: string;
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
         };
         /**
          * AttachmentMetaOut
@@ -833,6 +839,12 @@ export interface components {
              * @default
              */
             reason: string;
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
         };
         /** CommandResultOut */
         CommandResultOut: {
@@ -849,6 +861,14 @@ export interface components {
              * @default
              */
             detail: string;
+            /**
+             * Work Item Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            work_item_row_revision: string;
+            /** Load Row Revision */
+            load_row_revision?: string | null;
         };
         /** CommunicationSummaryOut */
         CommunicationSummaryOut: {
@@ -1096,13 +1116,29 @@ export interface components {
              * @example 9007199254740993
              */
             load_id: string;
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
+            /**
+             * Expected Load Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_load_row_revision: string;
         };
         /** LoadCommandResultOut */
         LoadCommandResultOut: {
             /** Ok */
             ok: boolean;
-            /** Load Id */
-            load_id: number;
+            /**
+             * Load Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            load_id: string;
             /**
              * Status
              * @default
@@ -1113,11 +1149,17 @@ export interface components {
              * @default
              */
             reason: string;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** LoadCommunicationOut */
         LoadCommunicationOut: {
-            /** Id */
-            id: number;
+            /**
+             * Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            id: string;
             /** Message Type */
             message_type: string;
             /** Direction */
@@ -1264,6 +1306,8 @@ export interface components {
             created_at: string | null;
             /** Updated At */
             updated_at: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /**
          * LoadDocumentMetaOut
@@ -1326,12 +1370,15 @@ export interface components {
             driver_pay_status: string;
             /** Updated At */
             updated_at: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /**
          * LoadNoteOnlyIn
          * @description Shared body shape for the three status quick-actions - each takes
          *     an optional note, same as application/loads/commands.py's
-         *     mark_load_missing_info/verify_load_booking/cancel_load.
+         *     mark_load_missing_info/verify_load_booking/cancel_load - and, since
+         *     LC-01B.2 / M-02, the load's row revision as the operator opened it.
          */
         LoadNoteOnlyIn: {
             /**
@@ -1339,6 +1386,12 @@ export interface components {
              * @default
              */
             note: string;
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
         };
         /** LoadPageOut */
         LoadPageOut: {
@@ -1365,8 +1418,12 @@ export interface components {
         };
         /** LoadSummaryOut */
         LoadSummaryOut: {
-            /** Id */
-            id: number;
+            /**
+             * Id
+             * @description PostgreSQL BIGINT identifier as a decimal string (exact beyond 2^53).
+             * @example 9007199254740993
+             */
+            id: string;
             /** Type */
             type: string;
             /** Booking Number */
@@ -1385,6 +1442,8 @@ export interface components {
             truck_assigned: string;
             /** Updated At */
             updated_at: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** LoadTimelineEventOut */
         LoadTimelineEventOut: {
@@ -1491,6 +1550,10 @@ export interface components {
             container_qty?: number | null;
             /** Service Flow */
             service_flow?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** OrderDraftSummaryOut */
         OrderDraftSummaryOut: {
@@ -1506,6 +1569,10 @@ export interface components {
             container_qty?: number | null;
             /** Service Flow */
             service_flow?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** QueueCountOut */
         QueueCountOut: {
@@ -1537,8 +1604,12 @@ export interface components {
         SaveLoadNoteIn: {
             /** Note */
             note: string;
-            /** Expected Updated At */
-            expected_updated_at?: string | null;
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
         };
         /** SortMetaOut */
         SortMetaOut: {
@@ -1570,6 +1641,14 @@ export interface components {
              * @default
              */
             override_reason: string;
+            /** Expected Status */
+            expected_status: string;
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
         };
         /** TransitionResultOut */
         TransitionResultOut: {
@@ -1581,6 +1660,8 @@ export interface components {
             status: string;
             /** Closeout Stage */
             closeout_stage: string;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** UpdateLoadFieldsIn */
         UpdateLoadFieldsIn: {
@@ -1588,8 +1669,12 @@ export interface components {
             updates: {
                 [key: string]: unknown;
             };
-            /** Expected Updated At */
-            expected_updated_at?: string | null;
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
         };
         /** UpdateLoadIn */
         UpdateLoadIn: {
@@ -1608,6 +1693,18 @@ export interface components {
              * @default true
              */
             fill_blank_only: boolean;
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
+            /**
+             * Expected Load Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_load_row_revision: string;
         };
         /** UpdateLoadOut */
         UpdateLoadOut: {
@@ -1625,6 +1722,18 @@ export interface components {
              * @default []
              */
             skipped_fields: string[];
+            /**
+             * Work Item Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            work_item_row_revision: string;
+            /**
+             * Load Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            load_row_revision: string;
         };
         /** UpdateOrderDraftIn */
         UpdateOrderDraftIn: {
@@ -1632,6 +1741,12 @@ export interface components {
             fields: {
                 [key: string]: unknown;
             };
+            /**
+             * Expected Row Revision
+             * @description Row revision (PostgreSQL BIGINT) as a decimal string, exactly as last returned by the API; sent back unchanged. Stale -> 409 with nothing written; missing -> 422.
+             * @example 42
+             */
+            expected_row_revision: string;
         };
         /** UpdateOrderDraftOut */
         UpdateOrderDraftOut: {
@@ -1641,6 +1756,8 @@ export interface components {
             conversation_key: string;
             /** Updated Fields */
             updated_fields: string[];
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** ValidationError */
         ValidationError: {
@@ -1690,6 +1807,8 @@ export interface components {
             order_draft: components["schemas"]["OrderDraftSummaryOut"];
             /** Allowed Actions */
             allowed_actions: string[];
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** WorkItemPageOut */
         WorkItemPageOut: {
@@ -1757,6 +1876,8 @@ export interface components {
             service_flow: string;
             /** Attachment Count */
             attachment_count: number;
+            /** Row Revision */
+            row_revision?: string | null;
         };
         /** WorkerJobStatusOut */
         WorkerJobStatusOut: {
@@ -2478,7 +2599,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2511,7 +2632,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2548,7 +2669,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2584,7 +2705,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2620,7 +2741,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2653,7 +2774,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2692,7 +2813,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2725,7 +2846,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2762,8 +2883,8 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
-                document_id: number;
+                load_id: string;
+                document_id: string;
             };
             cookie?: never;
         };
@@ -2796,7 +2917,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2833,7 +2954,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2870,7 +2991,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2907,7 +3028,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2944,7 +3065,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };
@@ -2981,7 +3102,7 @@ export interface operations {
                 authorization?: string | null;
             };
             path: {
-                load_id: number;
+                load_id: string;
             };
             cookie?: never;
         };

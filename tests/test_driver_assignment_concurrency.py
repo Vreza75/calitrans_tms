@@ -3,7 +3,7 @@ silently let an earlier save win over a later one.
 
 Reproduces the manual test that found the bug: Window A loads a load, then
 saves Driver A. Window B loaded the SAME load *before* A's save (so it
-holds the same stale `updated_at`), then tries to save Driver B. Before
+holds the same stale row revision), then tries to save Driver B. Before
 this fix, both writes went through db_client.DispatchDatabaseClient.
 update_row_fields() with a blind `UPDATE ... WHERE id = :id` - whichever
 write physically landed last in Postgres won, with no rejection and no
@@ -12,10 +12,10 @@ audit trail identifying the conflict.
 Required contract (see application/dispatch/commands.py's
 update_dispatch_assignment and db_client.py's update_row_fields):
   - A saves first: succeeds, load now shows Driver A.
-  - B saves next with the stale `updated_at` it loaded before A's save:
+  - B saves next with the stale row revision it loaded before A's save:
     rejected with ConflictError - Driver A remains in the database. No
     silent overwrite.
-  - If B reloads (picks up the fresh `updated_at` after A's save) and
+  - If B reloads (picks up the fresh row revision after A's save) and
     saves again: succeeds, load now shows Driver B - a genuinely later
     write is not blocked forever, only a *stale* one.
 
@@ -91,7 +91,7 @@ def _load_row(url: str) -> dict:
 
     with db_client.get_engine(url).connect() as conn:
         row = conn.execute(
-            text("select driver_name, updated_at from loads where id = 1")
+            text("select driver_name, truck_assigned, updated_at, row_revision from loads where id = 1")
         ).mappings().first()
         return dict(row)
 
@@ -105,7 +105,7 @@ def test_stale_second_save_is_rejected_not_silently_overwritten(scratch_db):
     principal = human_actor("dispatcher@calitranscorp.com", Role.DISPATCHER)
 
     # Both windows load the row before either saves - same starting
-    # updated_at, exactly like two dispatchers with the same load open.
+    # row revision, exactly like two dispatchers with the same load open.
     stale_snapshot = _load_row(scratch_db)
 
     # Window A saves Driver A first.
@@ -113,14 +113,16 @@ def test_stale_second_save_is_rejected_not_silently_overwritten(scratch_db):
         actor=principal,
         load_id=1,
         updates={"Driver Name": "Driver A"},
-        expected_updated_at=stale_snapshot["updated_at"],
+        expected_row_revision=stale_snapshot["row_revision"],
+        expected_driver=stale_snapshot["driver_name"] or "",  # LC-01B.2
+        expected_truck=stale_snapshot["truck_assigned"] or "",
     )
 
     after_a = _load_row(scratch_db)
     assert after_a["driver_name"] == "Driver A"
-    assert after_a["updated_at"] != stale_snapshot["updated_at"]
+    assert after_a["row_revision"] == stale_snapshot["row_revision"] + 1
 
-    # Window B saves Driver B using the SAME stale updated_at it loaded
+    # Window B saves Driver B using the SAME stale row revision it loaded
     # before A's save (it never reloaded) - must be rejected, not silently
     # overwrite Driver A.
     with pytest.raises(ConflictError):
@@ -128,7 +130,9 @@ def test_stale_second_save_is_rejected_not_silently_overwritten(scratch_db):
             actor=principal,
             load_id=1,
             updates={"Driver Name": "Driver B"},
-            expected_updated_at=stale_snapshot["updated_at"],
+            expected_row_revision=stale_snapshot["row_revision"],
+            expected_driver=stale_snapshot["driver_name"] or "",  # LC-01B.2
+            expected_truck=stale_snapshot["truck_assigned"] or "",
         )
 
     after_b_rejected = _load_row(scratch_db)
@@ -137,7 +141,7 @@ def test_stale_second_save_is_rejected_not_silently_overwritten(scratch_db):
 
 def test_reloaded_second_save_succeeds_and_becomes_final(scratch_db):
     """A later write is only blocked while it targets a stale
-    updated_at - once Window B reloads (picks up A's fresh updated_at)
+    row revision - once Window B reloads (picks up A's fresh revision)
     and saves again, B legitimately becomes the final assignment."""
     from application.auth.models import Role
     from tests.auth_support import human_actor
@@ -150,7 +154,9 @@ def test_reloaded_second_save_succeeds_and_becomes_final(scratch_db):
         actor=principal,
         load_id=1,
         updates={"Driver Name": "Driver A"},
-        expected_updated_at=stale_snapshot["updated_at"],
+        expected_row_revision=stale_snapshot["row_revision"],
+        expected_driver=stale_snapshot["driver_name"] or "",  # LC-01B.2
+        expected_truck=stale_snapshot["truck_assigned"] or "",
     )
 
     fresh_snapshot = _load_row(scratch_db)
@@ -158,7 +164,9 @@ def test_reloaded_second_save_succeeds_and_becomes_final(scratch_db):
         actor=principal,
         load_id=1,
         updates={"Driver Name": "Driver B"},
-        expected_updated_at=fresh_snapshot["updated_at"],
+        expected_row_revision=fresh_snapshot["row_revision"],
+        expected_driver=fresh_snapshot["driver_name"] or "",  # LC-01B.2
+        expected_truck=fresh_snapshot["truck_assigned"] or "",
     )
 
     final_row = _load_row(scratch_db)
@@ -180,7 +188,9 @@ def test_driver_only_update_writes_an_audit_row_identifying_actor_and_change(scr
         actor=principal,
         load_id=1,
         updates={"Driver Name": "Driver A"},
-        expected_updated_at=stale_snapshot["updated_at"],
+        expected_row_revision=stale_snapshot["row_revision"],
+        expected_driver=stale_snapshot["driver_name"] or "",  # LC-01B.2
+        expected_truck=stale_snapshot["truck_assigned"] or "",
     )
 
     with db_client.get_engine(scratch_db).connect() as conn:

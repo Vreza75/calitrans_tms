@@ -28,6 +28,17 @@ class ConflictError(ApplicationError):
     CommandFailedError (400, an unexpected failure)."""
 
 
+class StaleVersionError(ConflictError):
+    """LC-01B.2: the record changed after the operator opened or selected it
+    (its version, status or assignment no longer matches what the request
+    expected). Still a ConflictError and HTTP 409 - every existing handler
+    keeps working - but the API marks it (details.reason = "stale_version")
+    so a client can tell "refresh and look again" apart from a business
+    refusal such as an invalid transition or a customer-authority decision."""
+
+    reason = "stale_version"
+
+
 class AuthorizationError(ApplicationError):
     """The authenticated actor does not have the business permission
     required for this command. Maps to HTTP 403 - distinct from a missing/

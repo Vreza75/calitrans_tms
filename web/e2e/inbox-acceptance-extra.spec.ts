@@ -26,6 +26,7 @@ const WORK_ITEM_SUMMARY = {
   work_queue: "New Orders",
   department_lane: "Dispatch",
   review_status: "Open",
+  row_revision: "1",
   confidence_score: 85,
   matched_load_id: null,
   conversation_key: "conv-42",
@@ -57,6 +58,7 @@ const WORK_ITEM_DETAIL = {
   matched_load_id: null,
   conversation_key: "conv-42",
   review_status: "Open",
+  row_revision: "1",
   confidence_score: 85,
   attachments: { current: [], prior: [] },
   communication_summary: { message_count: 1, last_message_at: "2026-08-15T12:00:00Z" },
@@ -162,7 +164,7 @@ test("Close action calls the command endpoint and the item leaves the queue (ite
   await page.getByRole("button", { name: "Close" }).click();
 
   await expect.poll(() => closeCalled).toBe(true);
-  expect(closeBody).toEqual({ reason: "" });
+  expect(closeBody).toEqual({ reason: "", expected_row_revision: "1" }); // M-02: the revision opened
 
   // After the mutation, the query invalidation path must refetch the list
   // through the same application-command boundary - not a client-side

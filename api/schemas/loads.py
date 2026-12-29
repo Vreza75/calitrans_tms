@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from api.schemas.identifiers import BigIntIdIn, BigIntIdOut
+from api.schemas.versions import RevisionIn, RevisionOut
 from api.schemas.pagination import PageOut
 from application.loads.models import (
     LoadCommunication,
@@ -18,7 +19,7 @@ from application.loads.models import (
 
 
 class LoadSummaryOut(BaseModel):
-    id: int
+    id: BigIntIdOut
     type: str
     booking_number: str
     reference_number: str
@@ -27,7 +28,9 @@ class LoadSummaryOut(BaseModel):
     status: str
     driver_name: str
     truck_assigned: str
-    updated_at: datetime | None
+    updated_at: datetime | None  # audit timestamp only
+    # M-02: the version a client sends back as expected_row_revision.
+    row_revision: RevisionOut | None = None
 
     @classmethod
     def from_domain(cls, load: LoadSummary) -> "LoadSummaryOut":
@@ -41,6 +44,11 @@ class TransitionLoadIn(BaseModel):
     truck: str | None = None
     override: bool = False
     override_reason: str = ""
+    # LC-01B.2 / M-02 mandatory contract: the status and row revision the
+    # operator saw when they opened the transition control. Stale -> 409,
+    # nothing written.
+    expected_status: str
+    expected_row_revision: RevisionIn
 
 
 class TransitionResultOut(BaseModel):
@@ -48,20 +56,19 @@ class TransitionResultOut(BaseModel):
     reason: str
     status: str
     closeout_stage: str
+    row_revision: RevisionOut | None = None  # M-02: the load's row revision after this write
 
 
 class AssignDriverIn(BaseModel):
     driver: str
     truck: str | None = None
-    # P1 fix: optional optimistic-concurrency guard. Pass the driver/
-    # truck fields exactly as the caller last displayed them (e.g. from
-    # LoadListItemOut.driver_name/truck_assigned) - the write is refused
-    # with a 409 if either no longer matches what's actually persisted,
-    # instead of silently overwriting a concurrent dispatcher's
-    # assignment. Omit either (leave None) to skip that specific check -
-    # existing callers that don't send them keep today's behavior.
-    expected_driver: str | None = None
-    expected_truck: str | None = None
+    # LC-01B.2 mandatory contract: the driver and truck exactly as the
+    # assignment dialog showed them when it opened (empty string for
+    # unassigned), plus the load's row revision then. Any mismatch -> 409
+    # with nothing written; missing -> 422.
+    expected_driver: str
+    expected_truck: str
+    expected_row_revision: RevisionIn
 
 
 class CreateLoadIn(BaseModel):
@@ -78,6 +85,10 @@ class UpdateLoadIn(BaseModel):
     load_id: BigIntIdIn
     approved_fields: dict[str, Any]
     fill_blank_only: bool = True
+    # P2-03: both revisions - the work item's as the operator opened it and
+    # the target load's as they selected it.
+    expected_row_revision: RevisionIn
+    expected_load_row_revision: RevisionIn
 
 
 class UpdateLoadOut(BaseModel):
@@ -85,6 +96,10 @@ class UpdateLoadOut(BaseModel):
     load_id: BigIntIdOut | None
     updated_fields: list[str] = []
     skipped_fields: list[str] = []
+    # LC-01B.2-R2-CLOSURE, R2-P2-03: revisions as this update left them -
+    # the work item always advances; the load only when a field was written.
+    work_item_row_revision: RevisionOut
+    load_row_revision: RevisionOut
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +124,9 @@ class LoadListItemOut(BaseModel):
     document_cutoff: date | None
     invoice_status: str
     driver_pay_status: str
-    updated_at: datetime | None
+    updated_at: datetime | None  # audit timestamp only
+    # M-02: the version a client sends back as expected_row_revision.
+    row_revision: RevisionOut | None = None
 
     @classmethod
     def from_domain(cls, item: LoadListItem) -> "LoadListItemOut":
@@ -156,7 +173,9 @@ class LoadDetailOut(BaseModel):
     container_sequence: int | None
     container_total: int | None
     created_at: datetime | None
-    updated_at: datetime | None
+    updated_at: datetime | None  # audit timestamp only
+    # M-02: the version a client sends back as expected_row_revision.
+    row_revision: RevisionOut | None = None
 
     @classmethod
     def from_domain(cls, detail: LoadDetail) -> "LoadDetailOut":
@@ -180,7 +199,7 @@ class LoadTimelinePageOut(PageOut[LoadTimelineEventOut]):
 
 
 class LoadCommunicationOut(BaseModel):
-    id: int
+    id: BigIntIdOut
     message_type: str
     direction: str
     recipient: str
@@ -235,33 +254,34 @@ class LoadDocumentMetaOut(BaseModel):
 
 class UpdateLoadFieldsIn(BaseModel):
     updates: dict[str, Any]
-    # P1 fix: optional optimistic-concurrency guard - pass the load's
-    # updated_at exactly as last displayed (LoadDetailOut.updated_at).
-    # update_row_fields() already supports this as a WHERE-clause check
-    # under its own write, atomic with the write itself; a mismatch
-    # raises ConflictError (409), never a silent overwrite. Omit to skip
-    # the check (existing non-Next.js callers keep today's behavior).
-    expected_updated_at: datetime | None = None
+    # M-02 mandatory: the load's row_revision exactly as returned when
+    # editing began (LoadDetailOut.row_revision). update_row_fields() applies
+    # it as a WHERE-clause guard on the write itself; a mismatch is a 409
+    # with nothing written, never a silent overwrite.
+    expected_row_revision: RevisionIn
 
 
 class SaveLoadNoteIn(BaseModel):
     note: str
-    expected_updated_at: datetime | None = None
+    expected_row_revision: RevisionIn
 
 
 class LoadNoteOnlyIn(BaseModel):
     """Shared body shape for the three status quick-actions - each takes
     an optional note, same as application/loads/commands.py's
-    mark_load_missing_info/verify_load_booking/cancel_load."""
+    mark_load_missing_info/verify_load_booking/cancel_load - and, since
+    LC-01B.2 / M-02, the load's row revision as the operator opened it."""
 
     note: str = ""
+    expected_row_revision: RevisionIn
 
 
 class LoadCommandResultOut(BaseModel):
     ok: bool
-    load_id: int
+    load_id: BigIntIdOut
     status: str = ""
     reason: str = ""
+    row_revision: RevisionOut | None = None  # M-02: the load's row revision after this write
 
 
 class LogCommunicationIn(BaseModel):

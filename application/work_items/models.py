@@ -29,6 +29,8 @@ class WorkItemSummary:
     reference_number: str
     service_flow: str
     attachment_count: int
+    # M-02: the work item's row revision (order_intake.row_revision).
+    row_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,9 @@ class OrderDraftSummary:
     container_number: str | None = None
     container_qty: int | None = None
     service_flow: str | None = None
+    updated_at: Any = None  # audit timestamp only
+    # M-02: the draft's row revision, required back by update_order_draft.
+    row_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +119,9 @@ class WorkItemDetail:
     communication_summary: CommunicationSummary
     order_draft: OrderDraftSummary
     allowed_actions: list[str]
+    # M-02: the work item's row revision, required back by close, link and
+    # update-load (P2-03).
+    row_revision: int | None = None
 
 
 @dataclass(frozen=True)

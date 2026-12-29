@@ -26,7 +26,9 @@ def _load_row_for_update(load_id: int, *, conn) -> dict | None:
                    driver_name as "Driver Name", truck_assigned as "Truck Assigned",
                    port as "Port", warehouse as "Warehouse",
                    empty_return_location, dispatcher_notes as "Dispatcher Notes",
-                   coalesce(closeout_stage, 'Not Started') as closeout_stage
+                   coalesce(closeout_stage, 'Not Started') as closeout_stage,
+                   -- M-02: the row revision, read under this same row lock.
+                   row_revision
             from loads
             where id = :load_id
             for update
@@ -35,6 +37,13 @@ def _load_row_for_update(load_id: int, *, conn) -> dict | None:
         {"load_id": load_id},
     ).mappings().first()
     return dict(row) if row is not None else None
+
+
+def _current_revision(load_id: int, *, conn) -> int:
+    """M-02: the load's row revision after this transaction's writes (the
+    trigger adds one on every update, so each write is distinguishable)."""
+    return int(conn.execute(text("select row_revision from loads where id = :load_id"),
+                            {"load_id": load_id}).scalar_one())
 
 
 def _update_load(load_id: int, updates: dict, *, conn, actor_display_name: str = "dispatcher") -> None:
@@ -82,8 +91,10 @@ def apply_transition(
     override: bool = False,
     override_reason: str = "",
     actor_display_name: str = "dispatcher",
+    expected_status: str | None = None,
     expected_driver: str | None = None,
     expected_truck: str | None = None,
+    expected_row_revision=None,
     authorize=None,
 ) -> dict:
     """Validate and apply an operational status transition for one load.
@@ -170,9 +181,33 @@ def apply_transition(
         existing_driver = str(row.get("Driver Name", "") or "").strip()
         existing_truck = str(row.get("Truck Assigned", "") or "").strip()
 
+        # LC-01B.2: the operator's view must still be current, under the row
+        # lock, before anything is validated or written. Never treated as a
+        # retry that "already succeeded" because the load now shows the
+        # requested state - a stale request is always refused.
+        if expected_row_revision is not None and int(row.get("row_revision") or 0) != int(expected_row_revision):
+            return {
+                "ok": False,
+                "stale": True,  # LC-01B.2 / M-02: the operator's view is out of date
+                "reason": "This load was changed by someone else since you opened it. "
+                "Refresh to see its current state, then try again.",
+                "status": current_status,
+                "closeout_stage": closeout_stage,
+            }
+        if expected_status is not None and str(row.get("Status", "") or "").strip() != expected_status.strip():
+            return {
+                "ok": False,
+                "stale": True,  # LC-01B.2 / M-02: the operator's view is out of date
+                "reason": f"This load's status changed to {current_status!r} since you opened it. "
+                "Refresh to see its current state, then try again.",
+                "status": current_status,
+                "closeout_stage": closeout_stage,
+            }
+
         if expected_driver is not None and existing_driver != expected_driver.strip():
             return {
                 "ok": False,
+                "stale": True,  # LC-01B.2 / M-02: the operator's view is out of date
                 "reason": "This load's driver assignment was changed by someone else. Refresh and try again.",
                 "status": current_status,
                 "closeout_stage": closeout_stage,
@@ -180,6 +215,7 @@ def apply_transition(
         if expected_truck is not None and existing_truck != expected_truck.strip():
             return {
                 "ok": False,
+                "stale": True,  # LC-01B.2 / M-02: the operator's view is out of date
                 "reason": "This load's truck assignment was changed by someone else. Refresh and try again.",
                 "status": current_status,
                 "closeout_stage": closeout_stage,
@@ -254,8 +290,12 @@ def apply_transition(
         _emit_load_status_changed_event(
             load_id, old_status=current_status, new_status=effective_new_status, conn=conn, actor=actor_display_name
         )
+        new_revision = _current_revision(load_id, conn=conn)
 
-    return {"ok": True, "reason": "", "status": effective_new_status, "closeout_stage": closeout_stage}
+    return {
+        "ok": True, "reason": "", "status": effective_new_status, "closeout_stage": closeout_stage,
+        "row_revision": new_revision,
+    }
 
 
 def _emit_load_status_changed_event(

@@ -31,6 +31,7 @@ const WORK_ITEM_DETAIL = {
   matched_load_id: null,
   conversation_key: "conv-42",
   review_status: "Open",
+  row_revision: "1",
   confidence_score: 85,
   attachments: { current: [], prior: [] },
   communication_summary: { message_count: 1, last_message_at: "2026-08-15T12:00:00Z" },

@@ -145,7 +145,9 @@ def update_work_item_draft(
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> UpdateOrderDraftOut:
     detail = get_work_item_detail(work_item_id)
-    result = update_order_draft(detail.conversation_key, payload.fields, actor=actor)
+    result = update_order_draft(
+        detail.conversation_key, payload.fields, actor=actor, expected_row_revision=payload.expected_row_revision
+    )
     return UpdateOrderDraftOut(**result.__dict__)
 
 
@@ -178,6 +180,8 @@ def update_load(
         payload.load_id,
         payload.approved_fields,
         actor=actor,
+        expected_row_revision=payload.expected_row_revision,
+        expected_load_row_revision=payload.expected_load_row_revision,
         fill_blank_only=payload.fill_blank_only,
     )
     return UpdateLoadOut(
@@ -185,6 +189,8 @@ def update_load(
         load_id=result.load_id,
         updated_fields=result.updated_fields,
         skipped_fields=result.skipped_fields,
+        work_item_row_revision=result.work_item_row_revision,
+        load_row_revision=result.load_row_revision,
     )
 
 
@@ -198,7 +204,9 @@ def close_work_item(
     payload: CloseWorkItemIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> CommandResultOut:
-    result = work_item_commands.close_work_item(work_item_id, actor=actor, reason=payload.reason)
+    result = work_item_commands.close_work_item(
+        work_item_id, actor=actor, reason=payload.reason, expected_row_revision=payload.expected_row_revision
+    )
     return CommandResultOut(**result.__dict__)
 
 
@@ -212,7 +220,10 @@ def link_work_item_to_load(
     payload: LinkLoadIn,
     actor: AuthenticatedActor = Depends(require_auth),
 ) -> CommandResultOut:
-    result = work_item_commands.link_work_item_to_load(work_item_id, payload.load_id, actor=actor)
+    result = work_item_commands.link_work_item_to_load(
+        work_item_id, payload.load_id, actor=actor, expected_row_revision=payload.expected_row_revision,
+        expected_load_row_revision=payload.expected_load_row_revision,
+    )
     return CommandResultOut(**result.__dict__)
 
 

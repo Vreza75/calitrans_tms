@@ -1866,6 +1866,8 @@ def update_load_from_inbox_item(
     approved_fields: dict[str, Any],
     *,
     authorize=None,
+    expected_work_item_row_revision=None,
+    expected_load_row_revision=None,
     fill_blank_only: bool = True,
     conversation_key: str = "",
     request_type: str = "Booking Update",
@@ -1906,9 +1908,22 @@ def update_load_from_inbox_item(
     with transaction() as conn:
         if authorize is not None:  # LC-01B.1: human command's current-account check, same transaction
             authorize(conn)
+        from application.common.versions import lock_load_at_revision, lock_work_item_at_revision
         from application.work_items.email_matching import require_email_load_match
 
+        if expected_work_item_row_revision is not None:
+            # P2-03: the work item's row revision as the operator opened it,
+            # under the intake row lock - first in EI-1A's lock order.
+            lock_work_item_at_revision(conn, int(work_item_id), expected_work_item_row_revision)
         require_email_load_match(conn, int(work_item_id), approved_fields=approved_fields, load_id=resolved_load_id)
+        if expected_load_row_revision is not None:
+            # P2-03: the target load's row revision as the operator selected
+            # it, under the load row lock, after the email guard (EI-1A's
+            # order: intake row, customer master, then load row) and before
+            # field filtering, the communication row or any other write
+            # (P2-04).
+            lock_load_at_revision(conn, resolved_load_id, expected_load_row_revision,
+                                  field="expected_load_row_revision")
         update_result = update_load_from_operations_pdf(
             resolved_load_id,
             approved_fields,
@@ -1939,6 +1954,19 @@ def update_load_from_inbox_item(
                 "conversation_key": conversation_key,
             },
         )
+        # LC-01B.2-R2-CLOSURE, R2-P2-03: the revisions this transaction
+        # leaves, read while it still holds both row locks - authoritative
+        # for the caller whether or not any load field was written (an
+        # all-fields-skipped update advances the work item, not the load).
+        revisions = conn.execute(
+            text(
+                "select (select row_revision from order_intake where id = :intake_id) as work_item_row_revision,"
+                " (select row_revision from loads where id = :load_id) as load_row_revision"
+            ),
+            {"intake_id": int(work_item_id), "load_id": resolved_load_id},
+        ).mappings().one()
+        update_result["work_item_row_revision"] = revisions["work_item_row_revision"]
+        update_result["load_row_revision"] = revisions["load_row_revision"]
 
     resolved_case_id = int_or_none(case_id)
     if resolved_case_id is not None:

@@ -18,7 +18,7 @@ from application.dispatch.commands import (
     update_dispatch_assignment,
 )
 from application.documents.commands import attach_load_document
-from application.exceptions import AuthorizationError, CommandFailedError, ConflictError, NotFoundError
+from application.exceptions import AuthorizationError, CommandFailedError, ConflictError, NotFoundError, ValidationError
 from application.loads.commands import transition_load
 from services.dispatch_data_service import (
     _read_dispatch_messages,
@@ -54,6 +54,37 @@ from services.workflow_constants import requires_port_pin
 from services.communications.communications_service import get_load_timeline
 from ui_components.dialog_presets import DIALOG_SIZE_PRESETS as _DIALOG_SIZE_PRESETS
 from ui_components.flow_filters import apply_service_flow_filter, render_service_flow_filter
+from ui_components.revision_snapshot import (
+    mark_stale,
+    opened_snapshot,
+    release_snapshot,
+    render_stale_notice,
+    snapshot_generation,
+)
+
+# P2-02: one snapshot per open workspace - the load as the operator opened
+# it. Every action in the workspace sends its row revision and compares
+# against its driver, truck and status, never the cache-refreshed row.
+_WORKSPACE_SCOPE = "dispatch_workspace"
+_SNAPSHOT_FIELDS = ("row_revision", "Status", "Driver Name", "Truck Assigned", "Chassis", "Dispatcher Notes")
+
+
+def _opened_load(selected_load):
+    """`selected_load` with the fields the operator opened it with."""
+    load_id = int(selected_load["_row_id"])
+    opened = opened_snapshot(_WORKSPACE_SCOPE, load_id, {f: selected_load.get(f) for f in _SNAPSHOT_FIELDS})
+    view = selected_load.copy()
+    for field in _SNAPSHOT_FIELDS:
+        view[field] = opened.get(field)
+    return view
+
+
+def _wk(load_id: int) -> str:
+    """Widget-key suffix for a workspace (R2-P2-01): it changes when the
+    load's snapshot is released (save or reload), so its widgets restart
+    from the current row instead of keeping values typed against the old
+    snapshot."""
+    return f"{int(load_id)}_g{snapshot_generation(_WORKSPACE_SCOPE, load_id)}"
 from ui_components.status_badge import render_status_badge
 
 # Shared by both the active-scope and completed-lane search filters so the
@@ -89,14 +120,19 @@ def _run_refresh(refresh_callback: Callable[[], None] | None = None) -> None:
             pass
 
 
-def _close_workspace_and_refresh(refresh_callback: Callable[[], None] | None = None) -> None:
+def _close_workspace_and_refresh(load_id: int, refresh_callback: Callable[[], None] | None = None) -> None:
     """Close the Dispatch Board's booking-workspace popup and refresh data.
 
     Called after every successful save/update inside the workspace, per
     dispatcher request: any commit inside the popup returns to the board
     rather than leaving the popup open. Safe to call from callers that
     don't use the Dispatch Board's own selection key (e.g. active_status.py)
-    — popping an absent session_state key is a no-op."""
+    — popping an absent session_state key is a no-op. Also releases the
+    workspace's revision snapshot (P2-02): closing the workspace for a run
+    discards its widget state, so reopening starts from the current row.
+    Only this load's snapshot is released; other workspaces rendered at the
+    same time (container tabs) keep theirs (R2-P2-01)."""
+    release_snapshot(_WORKSPACE_SCOPE, load_id)
     _run_refresh(refresh_callback)
     st.session_state.pop("dispatch_board_selected_row_ids", None)
     st.rerun()
@@ -126,27 +162,27 @@ def _render_operational_status_tab(
     current_index = status_options.index(current_status) if current_status in status_options else 0
 
     c1, c2, c3, c4 = st.columns(4)
-    new_status = c1.selectbox("New Status", status_options, index=current_index, key=f"new_status_{load_id}")
-    driver = c2.text_input("Driver Name", value=str(selected_load.get("Driver Name", "") or ""), key=f"status_driver_{load_id}")
-    truck = c3.text_input("Truck Assigned", value=str(selected_load.get("Truck Assigned", "") or ""), key=f"status_truck_{load_id}")
-    chassis = c4.text_input("Chassis", value=str(selected_load.get("Chassis", "") or ""), key=f"status_chassis_{load_id}")
+    new_status = c1.selectbox("New Status", status_options, index=current_index, key=f"new_status_{_wk(load_id)}")
+    driver = c2.text_input("Driver Name", value=str(selected_load.get("Driver Name", "") or ""), key=f"status_driver_{_wk(load_id)}")
+    truck = c3.text_input("Truck Assigned", value=str(selected_load.get("Truck Assigned", "") or ""), key=f"status_truck_{_wk(load_id)}")
+    chassis = c4.text_input("Chassis", value=str(selected_load.get("Chassis", "") or ""), key=f"status_chassis_{_wk(load_id)}")
     customer_email = st.text_input(
         "Customer Email",
         value=str(selected_load.get("Customer Email", "") or ""),
-        key=f"customer_email_{load_id}",
+        key=f"customer_email_{_wk(load_id)}",
     )
-    note = st.text_area("Status / Dispatch Note", value=str(selected_load.get("Dispatcher Notes", "") or ""), height=120, key=f"status_note_{load_id}")
+    note = st.text_area("Status / Dispatch Note", value=str(selected_load.get("Dispatcher Notes", "") or ""), height=120, key=f"status_note_{_wk(load_id)}")
 
-    override = st.checkbox("Override transition rules (requires a reason)", key=f"status_override_{load_id}")
+    override = st.checkbox("Override transition rules (requires a reason)", key=f"status_override_{_wk(load_id)}")
     override_reason = ""
     if override:
-        override_reason = st.text_input("Override reason", key=f"status_override_reason_{load_id}")
+        override_reason = st.text_input("Override reason", key=f"status_override_reason_{_wk(load_id)}")
 
     can_transition = has_permission(principal, Permission.DISPATCH_TRANSITION)
     if not can_transition:
         st.caption("Your role does not have permission to update dispatch status.")
 
-    if st.button("Save Status Update", key=f"save_status_{load_id}", disabled=not can_transition):
+    if st.button("Save Status Update", key=f"save_status_{_wk(load_id)}", disabled=not can_transition):
         detail_updates = {}
         if driver.strip() != str(selected_load.get("Driver Name", "") or "").strip():
             detail_updates["Driver Name"] = driver.strip()
@@ -155,13 +191,20 @@ def _render_operational_status_tab(
         if chassis.strip() != str(selected_load.get("Chassis", "") or "").strip():
             detail_updates["Chassis"] = chassis.strip()
 
+        # LC-01B.2: the version and assignment this page showed. When the
+        # assignment write lands first, the transition is guarded by the
+        # version that write produced - a change by anyone else in between
+        # still makes the transition stale.
+        version = selected_load.get("row_revision")
         try:
             if detail_updates:
-                update_dispatch_assignment(
+                version = update_dispatch_assignment(
                     actor=principal,
                     load_id=load_id,
                     updates=detail_updates,
-                    expected_updated_at=selected_load.get("updated_at"),
+                    expected_driver=str(selected_load.get("Driver Name", "") or ""),
+                    expected_truck=str(selected_load.get("Truck Assigned", "") or ""),
+                    expected_row_revision=version,
                 )
 
             if new_status != current_status:
@@ -172,13 +215,18 @@ def _render_operational_status_tab(
                     note=note.strip(),
                     override=override,
                     override_reason=override_reason.strip(),
+                    expected_status=current_status,
+                    expected_row_revision=version,
                 )
             else:
                 result = None
         except AuthorizationError as exc:
             st.error(str(exc))
             return
-        except (NotFoundError, ConflictError) as exc:
+        except ConflictError as exc:
+            mark_stale(_WORKSPACE_SCOPE, load_id, str(exc))
+            st.rerun()
+        except (NotFoundError, ValidationError) as exc:
             st.error(str(exc))
             return
 
@@ -191,10 +239,10 @@ def _render_operational_status_tab(
             else:
                 st.warning(f"Status updated, but customer email was not sent: {email_msg}")
 
-            _close_workspace_and_refresh(refresh_callback)
+            _close_workspace_and_refresh(load_id, refresh_callback)
         elif detail_updates:
             st.success("Load details updated.")
-            _close_workspace_and_refresh(refresh_callback)
+            _close_workspace_and_refresh(load_id, refresh_callback)
         else:
             st.info("No changes detected.")
 
@@ -207,23 +255,23 @@ def _render_legacy_status_tab(selected_load, load_id: int, current_status: str, 
     c1, c2, c3, c4 = st.columns(4)
     status_index = LOAD_STATUS_FLOW.index(current_status) if current_status in LOAD_STATUS_FLOW else 0
 
-    new_status = c1.selectbox("New Status", LOAD_STATUS_FLOW, index=status_index, key=f"legacy_status_{load_id}")
-    driver = c2.text_input("Driver Name", value=str(selected_load.get("Driver Name", "") or ""), key=f"legacy_driver_{load_id}")
-    truck = c3.text_input("Truck Assigned", value=str(selected_load.get("Truck Assigned", "") or ""), key=f"legacy_truck_{load_id}")
-    chassis = c4.text_input("Chassis", value=str(selected_load.get("Chassis", "") or ""), key=f"legacy_chassis_{load_id}")
+    new_status = c1.selectbox("New Status", LOAD_STATUS_FLOW, index=status_index, key=f"legacy_status_{_wk(load_id)}")
+    driver = c2.text_input("Driver Name", value=str(selected_load.get("Driver Name", "") or ""), key=f"legacy_driver_{_wk(load_id)}")
+    truck = c3.text_input("Truck Assigned", value=str(selected_load.get("Truck Assigned", "") or ""), key=f"legacy_truck_{_wk(load_id)}")
+    chassis = c4.text_input("Chassis", value=str(selected_load.get("Chassis", "") or ""), key=f"legacy_chassis_{_wk(load_id)}")
     customer_email = st.text_input(
         "Customer Email",
         value=str(selected_load.get("Customer Email", "") or ""),
-        key=f"legacy_customer_email_{load_id}",
+        key=f"legacy_customer_email_{_wk(load_id)}",
     )
 
-    note = st.text_area("Status / Dispatch Note", value=str(selected_load.get("Dispatcher Notes", "") or ""), height=120, key=f"legacy_note_{load_id}")
+    note = st.text_area("Status / Dispatch Note", value=str(selected_load.get("Dispatcher Notes", "") or ""), height=120, key=f"legacy_note_{_wk(load_id)}")
 
     can_transition = has_permission(principal, Permission.DISPATCH_TRANSITION)
     if not can_transition:
         st.caption("Your role does not have permission to update dispatch status.")
 
-    if st.button("Save Status Update", key=f"legacy_save_status_{load_id}", disabled=not can_transition):
+    if st.button("Save Status Update", key=f"legacy_save_status_{_wk(load_id)}", disabled=not can_transition):
         readiness = _load_readiness_details(selected_load, documents_df=_read_documents_for_load(load_id))
         if (
             new_status in ["Ready to Dispatch", "Dispatched"]
@@ -250,12 +298,15 @@ def _render_legacy_status_tab(selected_load, load_id: int, current_status: str, 
                     actor=principal,
                     load_id=load_id,
                     updates=updates,
-                    expected_updated_at=selected_load.get("updated_at"),
+                    expected_row_revision=selected_load.get("row_revision"),
                 )
             except AuthorizationError as exc:
                 st.error(str(exc))
                 return
             except ConflictError as exc:
+                mark_stale(_WORKSPACE_SCOPE, load_id, str(exc))
+                st.rerun()
+            except (NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
                 return
 
@@ -270,7 +321,7 @@ def _render_legacy_status_tab(selected_load, load_id: int, current_status: str, 
             else:
                 st.success("Load details updated.")
 
-            _close_workspace_and_refresh(refresh_callback)
+            _close_workspace_and_refresh(load_id, refresh_callback)
         else:
             st.info("No changes detected.")
 
@@ -282,6 +333,11 @@ def render_dispatch_workspace(
     port_houston_panel_renderer: Callable | None = None,
 ) -> None:
     load_id = int(selected_load["_row_id"])
+    selected_load = _opened_load(selected_load)  # P2-02: as opened, not as refreshed
+    render_stale_notice(
+        _WORKSPACE_SCOPE, load_id, refresh=lambda: _close_workspace_and_refresh(load_id, refresh_callback),
+        key=f"dispatch_reload_{_wk(load_id)}",
+    )
     booking = str(selected_load.get("Booking Number", "") or "")
     container = str(selected_load.get("Container Number", "") or "-")
     customer = str(selected_load.get("Customer", "") or "-")
@@ -344,24 +400,24 @@ def render_dispatch_workspace(
                 "Current Location",
                 value=str(selected_load.get("current_location", "") or ""),
                 placeholder="Example: Bayport Terminal, I-10 East, Baytown DC...",
-                key=f"current_location_{load_id}",
+                key=f"current_location_{_wk(load_id)}",
             )
 
-            eta_date = st.date_input("ETA Date", value=None, key=f"eta_date_{load_id}")
-            eta_time = st.time_input("ETA Time", value=None, key=f"eta_time_{load_id}")
+            eta_date = st.date_input("ETA Date", value=None, key=f"eta_date_{_wk(load_id)}")
+            eta_time = st.time_input("ETA Time", value=None, key=f"eta_time_{_wk(load_id)}")
 
             live_load_status = st.selectbox(
                 "Live Load Status",
                 ["", "Not Started", "Waiting", "In Progress", "Completed", "Issue / Delay"],
                 index=0,
-                key=f"live_load_{load_id}",
+                key=f"live_load_{_wk(load_id)}",
             )
 
             live_unload_status = st.selectbox(
                 "Live Unload Status",
                 ["", "Not Started", "Waiting", "In Progress", "Completed", "Issue / Delay"],
                 index=0,
-                key=f"live_unload_{load_id}",
+                key=f"live_unload_{_wk(load_id)}",
             )
 
         eta_value = None
@@ -369,7 +425,7 @@ def render_dispatch_workspace(
             eta_value = pd.Timestamp.combine(eta_date, eta_time).to_pydatetime()
 
         can_track_progress = has_permission(principal, Permission.DISPATCH_TRANSITION)
-        if st.button("Save Dispatch Progress", key=f"save_dispatch_progress_{load_id}", disabled=not can_track_progress):
+        if st.button("Save Dispatch Progress", key=f"save_dispatch_progress_{_wk(load_id)}", disabled=not can_track_progress):
             try:
                 save_dispatch_progress(
                     actor=principal,
@@ -378,12 +434,16 @@ def render_dispatch_workspace(
                     eta_value=eta_value,
                     live_load_status=live_load_status,
                     live_unload_status=live_unload_status,
+                    expected_row_revision=selected_load.get("row_revision"),
                 )
-            except AuthorizationError as exc:
+            except ConflictError as exc:
+                mark_stale(_WORKSPACE_SCOPE, load_id, str(exc))
+                st.rerun()
+            except (AuthorizationError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
             else:
                 st.success("Dispatch progress saved.")
-                _close_workspace_and_refresh(refresh_callback)
+                _close_workspace_and_refresh(load_id, refresh_callback)
 
     if port_tab is not None:
         with port_tab:
@@ -453,7 +513,7 @@ def render_dispatch_workspace(
             "Dispatch Message",
             value=generated_message,
             height=260,
-            key=f"generated_dispatch_msg_{load_id}",
+            key=f"generated_dispatch_msg_{_wk(load_id)}",
         )
 
         can_log_comms = has_permission(principal, Permission.DISPATCH_COMMUNICATION_LOG)
@@ -462,7 +522,7 @@ def render_dispatch_workspace(
         with action_cols[0]:
             if st.button(
                 "Save Message",
-                key=f"save_generated_driver_msg_{load_id}",
+                key=f"save_generated_driver_msg_{_wk(load_id)}",
                 use_container_width=True,
                 disabled=not packet_ready or not can_log_comms,
             ):
@@ -479,7 +539,7 @@ def render_dispatch_workspace(
                     st.error(str(exc))
                 else:
                     st.success("Driver dispatch message saved to history.")
-                    _close_workspace_and_refresh(refresh_callback)
+                    _close_workspace_and_refresh(load_id, refresh_callback)
 
         with action_cols[1]:
             st.download_button(
@@ -487,7 +547,7 @@ def render_dispatch_workspace(
                 data=edited_message,
                 file_name=f"dispatch_message_{booking}.txt",
                 mime="text/plain",
-                key=f"download_dispatch_msg_{load_id}",
+                key=f"download_dispatch_msg_{_wk(load_id)}",
                 use_container_width=True,
                 disabled=not packet_ready,
             )
@@ -495,7 +555,7 @@ def render_dispatch_workspace(
         with action_cols[2]:
             if st.button(
                 "Copy/Paste Ready",
-                key=f"copy_ready_{load_id}",
+                key=f"copy_ready_{_wk(load_id)}",
                 use_container_width=True,
                 disabled=not packet_ready or not can_log_comms,
             ):
@@ -516,7 +576,7 @@ def render_dispatch_workspace(
         with action_cols[3]:
             st.button(
                 "Send via Motive",
-                key=f"send_motive_placeholder_{load_id}",
+                key=f"send_motive_placeholder_{_wk(load_id)}",
                 disabled=True,
                 use_container_width=True,
                 help="Future FastAPI + Motive integration",
@@ -559,26 +619,26 @@ def render_dispatch_workspace(
         quick_cols = st.columns(4)
         for idx, (status_label, default_note) in enumerate(quick_statuses):
             with quick_cols[idx % 4]:
-                if st.button(status_label, key=f"quick_status_{load_id}_{status_label}", use_container_width=True):
+                if st.button(status_label, key=f"quick_status_{_wk(load_id)}_{status_label}", use_container_width=True):
                     email_sent, email_msg = _save_status_quick_update(load_id, selected_load, status_label, default_note)
                     if email_sent:
                         st.success(f"Updated to {status_label}. {email_msg}")
                     else:
                         st.warning(f"Updated to {status_label}, but customer email was not sent: {email_msg}")
-                    _close_workspace_and_refresh(refresh_callback)
+                    _close_workspace_and_refresh(load_id, refresh_callback)
 
         st.markdown("#### Manual Driver Note / Message")
         manual_cols = st.columns([1, 2])
         recipient = manual_cols[0].text_input(
             "Driver / Phone",
             value=driver_name,
-            key=f"driver_recipient_{load_id}",
+            key=f"driver_recipient_{_wk(load_id)}",
         )
         message_body = manual_cols[1].text_area(
             "Message / Note",
             placeholder="Example: Confirm container released. Send ETA when loaded.",
             height=120,
-            key=f"manual_driver_msg_{load_id}",
+            key=f"manual_driver_msg_{_wk(load_id)}",
         )
 
         msg_cols = st.columns(3)
@@ -586,21 +646,21 @@ def render_dispatch_workspace(
             message_type = st.selectbox(
                 "Message Type",
                 ["driver_note", "driver_message", "driver_reply_log", "motive_message_log"],
-                key=f"driver_msg_type_{load_id}",
+                key=f"driver_msg_type_{_wk(load_id)}",
             )
 
         with msg_cols[1]:
             direction = st.selectbox(
                 "Direction",
                 ["outbound", "inbound", "internal"],
-                key=f"driver_msg_direction_{load_id}",
+                key=f"driver_msg_direction_{_wk(load_id)}",
             )
 
         can_log_comms = has_permission(principal, Permission.DISPATCH_COMMUNICATION_LOG)
         with msg_cols[2]:
             st.write("")
             st.write("")
-            save_manual = st.button("Save Driver Communication", key=f"save_manual_driver_msg_{load_id}", disabled=not can_log_comms)
+            save_manual = st.button("Save Driver Communication", key=f"save_manual_driver_msg_{_wk(load_id)}", disabled=not can_log_comms)
 
         if save_manual:
             if not message_body.strip():
@@ -619,7 +679,7 @@ def render_dispatch_workspace(
                     st.error(str(exc))
                 else:
                     st.success("Driver communication saved.")
-                    _close_workspace_and_refresh(refresh_callback)
+                    _close_workspace_and_refresh(load_id, refresh_callback)
 
         st.markdown("#### Driver Communication Thread")
         messages = _read_dispatch_messages(load_id)
@@ -651,10 +711,10 @@ def render_dispatch_workspace(
             "Customer Update Note",
             placeholder="Example: Container picked up. ETA to warehouse 2:30 PM.",
             height=100,
-            key=f"customer_note_{load_id}",
+            key=f"customer_note_{_wk(load_id)}",
         )
         can_log_comms = has_permission(principal, Permission.DISPATCH_COMMUNICATION_LOG)
-        if st.button("Save Customer Note", key=f"save_customer_note_{load_id}", disabled=not can_log_comms):
+        if st.button("Save Customer Note", key=f"save_customer_note_{_wk(load_id)}", disabled=not can_log_comms):
             if not customer_note.strip():
                 st.error("Customer note is required.")
             else:
@@ -671,7 +731,7 @@ def render_dispatch_workspace(
                     st.error(str(exc))
                 else:
                     st.success("Customer note saved.")
-                    _close_workspace_and_refresh(refresh_callback)
+                    _close_workspace_and_refresh(load_id, refresh_callback)
 
         messages = _read_dispatch_messages(load_id)
         customer_messages = messages[messages["message_type"].astype(str).str.contains("customer", case=False, na=False)] if not messages.empty else pd.DataFrame()
@@ -684,10 +744,10 @@ def render_dispatch_workspace(
             "Add Operational Note",
             placeholder="Example: Chassis swapped at yard before dispatch, confirmed with yard checker.",
             height=100,
-            key=f"operational_note_{load_id}",
+            key=f"operational_note_{_wk(load_id)}",
         )
         can_log_comms = has_permission(principal, Permission.DISPATCH_COMMUNICATION_LOG)
-        if st.button("Save Operational Note", key=f"save_operational_note_{load_id}", disabled=not can_log_comms):
+        if st.button("Save Operational Note", key=f"save_operational_note_{_wk(load_id)}", disabled=not can_log_comms):
             if not operational_note.strip():
                 st.error("Note is required.")
             else:
@@ -704,7 +764,7 @@ def render_dispatch_workspace(
                     st.error(str(exc))
                 else:
                     st.success("Operational note saved.")
-                    _close_workspace_and_refresh(refresh_callback)
+                    _close_workspace_and_refresh(load_id, refresh_callback)
 
         messages = _read_dispatch_messages(load_id)
         operational_notes = messages[
@@ -724,18 +784,18 @@ def render_dispatch_workspace(
         st.markdown("### Documents")
         docs = _read_documents_for_load(load_id)
         st.dataframe(docs, use_container_width=True, hide_index=True)
-        uploaded = st.file_uploader("Attach document to this load", type=["pdf", "png", "jpg", "jpeg"], key=f"doc_upload_{load_id}")
+        uploaded = st.file_uploader("Attach document to this load", type=["pdf", "png", "jpg", "jpeg"], key=f"doc_upload_{_wk(load_id)}")
         can_attach = has_permission(principal, Permission.DOCUMENT_ATTACH)
         if not can_attach:
             st.caption("Your role does not have permission to attach documents.")
-        if st.button("Attach Document", key=f"attach_doc_{load_id}", disabled=not can_attach) and uploaded is not None:
+        if st.button("Attach Document", key=f"attach_doc_{_wk(load_id)}", disabled=not can_attach) and uploaded is not None:
             try:
                 attach_load_document(actor=principal, load_id=load_id, uploaded_file=uploaded, source="dispatch_workspace")
             except (AuthorizationError, CommandFailedError) as exc:
                 st.error(str(exc))
             else:
                 st.success("Document received - finalizing storage.")
-                _close_workspace_and_refresh(refresh_callback)
+                _close_workspace_and_refresh(load_id, refresh_callback)
 
     with billing_tab:
         st.markdown("### Billing Readiness")
@@ -750,12 +810,17 @@ def render_dispatch_workspace(
         can_mark_billing = has_permission(principal, Permission.DISPATCH_TRANSITION)
         if not can_mark_billing:
             st.caption("Your role does not have permission to mark loads ready for billing.")
-        if st.button("Mark Ready for ProfitTools", key=f"mark_billing_{load_id}", disabled=not can_mark_billing):
+        if st.button("Mark Ready for ProfitTools", key=f"mark_billing_{_wk(load_id)}", disabled=not can_mark_billing):
             old_status = str(selected_load.get("Status", "") or "")
             new_status = "Ready for ProfitTools"
             try:
-                mark_load_ready_for_billing(actor=principal, load_id=load_id)
-            except AuthorizationError as exc:
+                mark_load_ready_for_billing(
+                    actor=principal, load_id=load_id, expected_row_revision=selected_load.get("row_revision")
+                )
+            except ConflictError as exc:
+                mark_stale(_WORKSPACE_SCOPE, load_id, str(exc))
+                st.rerun()
+            except (AuthorizationError, NotFoundError, ValidationError) as exc:
                 st.error(str(exc))
                 return
             email_sent, email_msg = _send_customer_status_update_email(
@@ -769,7 +834,7 @@ def render_dispatch_workspace(
                 st.success(f"Marked Ready for ProfitTools. {email_msg}")
             else:
                 st.warning(f"Marked Ready for ProfitTools, but customer email was not sent: {email_msg}")
-            _close_workspace_and_refresh(refresh_callback)
+            _close_workspace_and_refresh(load_id, refresh_callback)
 
 def _render_booking_card(card: dict) -> None:
     display_status = get_display_label(card["move_type"], card["canonical_status"])

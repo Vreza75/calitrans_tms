@@ -1,0 +1,13 @@
+# R2-P2-01 reproduction at 8e6ea09bf2b8b4676f797f1c31d8be4b36e7e69c, PostgreSQL 17.12 (disposable, synthetic data)
+# command: PGBIN=/opt/pg17-12/bin PGMAJOR=17 bash pg_run_cmd_v.sh . python -m pytest -q tests/integration/operations_inbox/repro_streamlit_at_8e6ea09.py -rA
+E       AssertionError: container A's stale save overwrote the other writer's truck
+E       assert None == 'OTHER-TRUCK'
+E        +  where None = _truck({'engine': Engine(postgresql://<disposable>), 'client': <starlette.testclient.TestClient object at 0x7fdcfa683cb0>, 'item': 1, 'key': 'LC01B2-e65cfbad', ...}, 6161)
+E       AssertionError: after reload the form still shows ''
+E       assert '' == 'OTHER-TRUCK'
+E         
+E         - OTHER-TRUCK
+PASSED tests/integration/operations_inbox/repro_streamlit_at_8e6ea09.py::test_s2b_active_status_after_a_save_the_form_follows_the_current_record
+FAILED tests/integration/operations_inbox/repro_streamlit_at_8e6ea09.py::test_s1_container_tabs_keep_their_own_snapshot
+FAILED tests/integration/operations_inbox/repro_streamlit_at_8e6ea09.py::test_s2_active_status_reload_resets_the_form_to_the_current_record
+2 failed, 1 passed, 1 warning in 3.39s

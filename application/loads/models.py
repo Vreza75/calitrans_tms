@@ -10,6 +10,8 @@ class TransitionResult:
     reason: str
     status: str
     closeout_stage: str
+    # M-02: the load's row revision after this write.
+    row_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,9 @@ class UpdateLoadResult:
     updated_fields: list[str] = field(default_factory=list)
     skipped_fields: list[str] = field(default_factory=list)
     reason: str = ""
+    # LC-01B.2-R2-CLOSURE, R2-P2-03: revisions as this update left them.
+    work_item_row_revision: int | None = None
+    load_row_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -42,6 +47,8 @@ class LoadCommandResult:
     load_id: int
     status: str = ""
     reason: str = ""
+    # M-02: the load's row revision after this write.
+    row_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,7 @@ class ReadyToDispatchResult:
     status: str = ""
     sms_status: str = ""
     reason: str = ""
+    row_revision: int | None = None  # M-02: the load's row revision after this write
 
 
 @dataclass(frozen=True)
@@ -75,6 +83,8 @@ class LoadSummary:
     driver_name: str
     truck_assigned: str
     updated_at: Any
+    # M-02: the version token an operator acts on (updated_at is audit only).
+    row_revision: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -103,9 +113,8 @@ class LoadFilters:
 @dataclass(frozen=True)
 class LoadListItem:
     """List DTO - deliberately lighter than LoadDetail (STEP: "list DTO
-    != detail DTO"). `updated_at` doubles as this record's staleness/
-    change indicator (STEP 25) - no version column added solely for
-    that, per STEP 25's own guidance not to."""
+    != detail DTO"). `row_revision` (M-02) is the
+    version a client sends back; `updated_at` is an audit timestamp."""
 
     id: int
     type: str
@@ -123,6 +132,8 @@ class LoadListItem:
     invoice_status: str
     driver_pay_status: str
     updated_at: Any
+    # M-02: the version token an operator acts on (updated_at is audit only).
+    row_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +180,8 @@ class LoadDetail:
     container_total: int | None
     created_at: Any
     updated_at: Any
+    # M-02: the version token an operator acts on (updated_at is audit only).
+    row_revision: int | None = None
 
 
 @dataclass(frozen=True)
