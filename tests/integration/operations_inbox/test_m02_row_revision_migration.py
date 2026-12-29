@@ -64,6 +64,7 @@ def rollback_statements() -> list[str]:
 
 def rollback(engine) -> None:
     with engine.begin() as conn:
+        conn.execute(text("set local lock_timeout to default"))  # the default budget, whatever the pool carries
         for statement in rollback_statements():
             conn.execute(text(statement))
 
@@ -380,6 +381,8 @@ def test_m8b_writer_arriving_during_rollback_waits_and_obsolete_revisions_stay_i
         issued = _max_revision(conn)
         acl_before = conn.execute(text(acl)).all()
     rollback_conn = engine.connect()
+    rollback_conn.execute(text("reset all"))  # its lock budget is lock_timeout: start from the default
+    rollback_conn.commit()
     rollback_tx = rollback_conn.begin()
     try:
         # Run the rollback up to and including the floor sample.
@@ -399,6 +402,8 @@ def test_m8b_writer_arriving_during_rollback_waits_and_obsolete_revisions_stay_i
             except Exception as exc:
                 assert "lock timeout" in str(exc).lower(), exc
                 blocked = True
+            writer.execute(text("reset lock_timeout"))  # pooled connection
+            writer.commit()
         for statement in statements[sample + 1:]:
             rollback_conn.execute(text(statement))
         rollback_tx.commit()

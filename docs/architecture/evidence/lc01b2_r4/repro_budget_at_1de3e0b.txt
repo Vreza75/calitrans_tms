@@ -1,0 +1,45 @@
+# R4 reproduction: tests/integration/operations_inbox/test_m02_lock_budget.py (added in this closure)
+# against database/row_revision_migration.sql as committed at 1de3e0b35bca201ea2ed2bc385594e2c9e606b09
+# PostgreSQL 17.12, disposable cluster, synthetic data. Two consecutive runs, identical outcome.
+# command: PGBIN=/opt/pg17-12/bin PGMAJOR=17 bash pg_run_cmd_v.sh . python -m pytest -q -rA tests/integration/operations_inbox/test_m02_lock_budget.py
+
+## run 1
+PASSED test_t2_blocker_released_before_the_deadline_is_acquired[forward]
+PASSED test_t2_blocker_released_before_the_deadline_is_acquired[rollback]
+PASSED test_t3_blocker_held_past_the_deadline_is_refused_within_the_budget[forward]
+PASSED test_t3_blocker_held_past_the_deadline_is_refused_within_the_budget[rollback]
+PASSED test_t4_repeated_failed_nowait_attempts_back_off_holding_nothing[forward]
+PASSED test_t4_repeated_failed_nowait_attempts_back_off_holding_nothing[rollback]
+PASSED test_t6_ordinary_writes_unaffected_after_a_refusal
+FAILED test_t1_blocker_released_after_the_deadline_before_the_next_retry_is_refused[forward]
+FAILED test_t1_blocker_released_after_the_deadline_before_the_next_retry_is_refused[rollback]
+FAILED test_t5_budget_already_spent_in_the_transaction_refuses_before_any_attempt[forward]
+FAILED test_t5_budget_already_spent_in_the_transaction_refuses_before_any_attempt[rollback]
+4 failed, 7 passed, 1 warning in 10.71s
+E       AssertionError: acquired after 65 ms against a 20 ms budget
+E       AssertionError: acquired after 58 ms against a 20 ms budget
+E       AssertionError: acquired although its 20 ms budget was already spent
+E       AssertionError: acquired although its 20 ms budget was already spent
+
+## run 2
+PASSED test_t2_blocker_released_before_the_deadline_is_acquired[forward]
+PASSED test_t2_blocker_released_before_the_deadline_is_acquired[rollback]
+PASSED test_t3_blocker_held_past_the_deadline_is_refused_within_the_budget[forward]
+PASSED test_t3_blocker_held_past_the_deadline_is_refused_within_the_budget[rollback]
+PASSED test_t4_repeated_failed_nowait_attempts_back_off_holding_nothing[forward]
+PASSED test_t4_repeated_failed_nowait_attempts_back_off_holding_nothing[rollback]
+PASSED test_t6_ordinary_writes_unaffected_after_a_refusal
+FAILED test_t1_blocker_released_after_the_deadline_before_the_next_retry_is_refused[forward]
+FAILED test_t1_blocker_released_after_the_deadline_before_the_next_retry_is_refused[rollback]
+FAILED test_t5_budget_already_spent_in_the_transaction_refuses_before_any_attempt[forward]
+FAILED test_t5_budget_already_spent_in_the_transaction_refuses_before_any_attempt[rollback]
+4 failed, 7 passed, 1 warning in 10.75s
+E       AssertionError: acquired after 65 ms against a 20 ms budget
+E       AssertionError: acquired after 58 ms against a 20 ms budget
+E       AssertionError: acquired although its 20 ms budget was already spent
+E       AssertionError: acquired although its 20 ms budget was already spent
+
+# Cause: the loop checked the deadline only after a failed attempt, slept a fixed 50 ms whatever
+# remained, and accepted a successful attempt without checking the deadline; the deadline also
+# started at the DO block, not the transaction. With a 20 ms budget, a blocker released during the
+# first back-off let the retry at ~50 ms succeed - the reported 20 ms budget / 66 ms success.

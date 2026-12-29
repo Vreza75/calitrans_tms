@@ -33,32 +33,61 @@
 -- before retrying. It never waits while holding them, so it cannot be part
 -- of a deadlock, and it never queues ahead of business traffic. Once it
 -- holds all three it waits for nothing else that business transactions
--- hold. The wait is bounded by lock_timeout (30 s when unset); past it the
--- script fails with SQLSTATE 55P03 and its transaction - the runner's, one
--- per file - rolls back, changing nothing. Ordinary reads and writes are
--- unaffected once it commits.
+-- hold. Ordinary reads and writes are unaffected once it commits.
+--
+-- Budget (LC-01B.2-R4-TIMEOUT-CLOSURE): one elapsed-time budget covers every
+-- attempt - lock_timeout, or 30 s when unset - counted from the start of
+-- the migration's transaction. It is checked before every attempt (so
+-- before every retry) and after every attempt, failed or successful, and
+-- each back-off sleeps at most what remains. PostgreSQL offers SQL no
+-- monotonic clock, so elapsed time is summed from clock_timestamp() steps
+-- floored at zero: it never decreases, and a clock step forward can only
+-- make the refusal earlier. Past the budget the script fails with SQLSTATE
+-- 55P03 and its transaction - the runner's, one per file - rolls back,
+-- releasing any lock it took and changing nothing.
 
 -- 0. All three tables, all or nothing, before anything else ------------------
 do $$
 declare
     budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
-    deadline timestamptz := clock_timestamp() + budget;
+    elapsed interval := interval '0';   -- only ever grows (see "Budget" above)
+    mark timestamptz := now();          -- the budget counts from the transaction's start
+    tick timestamptz;
+    acquired boolean;
 begin
     loop
+        -- Before every attempt, the first and every retry.
+        tick := clock_timestamp();
+        elapsed := elapsed + greatest(tick - mark, interval '0');
+        mark := tick;
+        exit when elapsed >= budget;
+
+        acquired := false;
         begin
             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
-            exit;
+            acquired := true;
         exception when lock_not_available then
-            if clock_timestamp() >= deadline then
-                raise exception using
-                    errcode = 'lock_not_available',
-                    message = 'M-02: order_intake_drafts, order_intake and loads were not all free within '
-                        || budget::text || '; nothing was changed - retry when they are idle',
-                    hint = 'Raise lock_timeout for this session to wait longer.';
-            end if;
-            perform pg_sleep(0.05);
+            null;  -- the subtransaction released whatever this attempt took
         end;
+
+        -- After the attempt, failed or successful: a success past the budget
+        -- is refused too (the locks go with the transaction's rollback).
+        tick := clock_timestamp();
+        elapsed := elapsed + greatest(tick - mark, interval '0');
+        mark := tick;
+        exit when elapsed >= budget;
+        if acquired then
+            return;
+        end if;
+
+        -- Back off holding none of the three, never past the budget.
+        perform pg_sleep(least(0.05, extract(epoch from budget - elapsed)));
     end loop;
+    raise exception using
+        errcode = 'lock_not_available',
+        message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+            || budget::text || '; nothing was changed - retry when they are idle',
+        hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end
 $$;
 
@@ -131,31 +160,53 @@ $$ language plpgsql;
 -- ever issued (R2-P2-02). It records the floor before dropping anything
 -- and keeps row_revision_floor: that table is the rollback/reapply
 -- safeguard. Drop it only with written owner approval, and only if M-02
--- will never be applied again to this database. Its wait is bounded by
--- lock_timeout (30 s when unset); past it, it fails with 55P03 and the
--- whole rollback rolls back, changing nothing.
+-- will never be applied again to this database. Its wait is bounded
+-- exactly as above (R4): lock_timeout, else 30 s, from the transaction's
+-- start; past it, it fails with 55P03 - roll the transaction back (psql
+-- needs an explicit rollback after an error) and nothing has changed.
 --
 -- begin;
 -- do $$
 -- declare
 --     budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
---     deadline timestamptz := clock_timestamp() + budget;
+--     elapsed interval := interval '0';   -- only ever grows (see "Budget" above)
+--     mark timestamptz := now();          -- the budget counts from the transaction's start
+--     tick timestamptz;
+--     acquired boolean;
 -- begin
 --     loop
+--         -- Before every attempt, the first and every retry.
+--         tick := clock_timestamp();
+--         elapsed := elapsed + greatest(tick - mark, interval '0');
+--         mark := tick;
+--         exit when elapsed >= budget;
+--
+--         acquired := false;
 --         begin
 --             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
---             exit;
+--             acquired := true;
 --         exception when lock_not_available then
---             if clock_timestamp() >= deadline then
---                 raise exception using
---                     errcode = 'lock_not_available',
---                     message = 'M-02: order_intake_drafts, order_intake and loads were not all free within '
---                         || budget::text || '; nothing was changed - retry when they are idle',
---                     hint = 'Raise lock_timeout for this session to wait longer.';
---             end if;
---             perform pg_sleep(0.05);
+--             null;  -- the subtransaction released whatever this attempt took
 --         end;
+--
+--         -- After the attempt, failed or successful: a success past the budget
+--         -- is refused too (the locks go with the transaction's rollback).
+--         tick := clock_timestamp();
+--         elapsed := elapsed + greatest(tick - mark, interval '0');
+--         mark := tick;
+--         exit when elapsed >= budget;
+--         if acquired then
+--             return;
+--         end if;
+--
+--         -- Back off holding none of the three, never past the budget.
+--         perform pg_sleep(least(0.05, extract(epoch from budget - elapsed)));
 --     end loop;
+--     raise exception using
+--         errcode = 'lock_not_available',
+--         message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+--             || budget::text || '; nothing was changed - retry when they are idle',
+--         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 -- end
 -- $$;
 -- insert into row_revision_floor (singleton, floor_revision)

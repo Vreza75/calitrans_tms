@@ -1,12 +1,13 @@
 # M-02: database-managed row revisions
 
-Canonical review record for LC-01B.2-P2-CLOSURE, LC-01B.2-R2-CLOSURE and LC-01B.2-R3-DEADLOCK-CLOSURE (PR #41). It covers the design, forward SQL, rollback SQL, test plan, acceptance criteria and evidence.
+Canonical review record for LC-01B.2-P2-CLOSURE, LC-01B.2-R2-CLOSURE, LC-01B.2-R3-DEADLOCK-CLOSURE and LC-01B.2-R4-TIMEOUT-CLOSURE (PR #41). It covers the design, forward SQL, rollback SQL, test plan, acceptance criteria and evidence.
 
 - **Status:** implemented on `feat/lc-01b-2-identifiers-concurrency`.
 - **Reviewed heads:**
   - `c85982cc0622fa95251ff27810d5efd597f512a5`: held by the first independent review with four P2 findings (section 1).
   - `8e6ea09bf2b8b4676f797f1c31d8be4b36e7e69c`: held by the second review (R2). It confirmed those four closed and raised three P2 findings and one P3 (section 1A). The M-02 architecture is retained.
   - `658898efa88f39e9ad44a58eebae4c0f66a92935`: held by the third review (R3) with one P2. The migration could deadlock with business commands (section 1B).
+  - `1de3e0b35bca201ea2ed2bc385594e2c9e606b09`: held by the fourth review (R4) with one P2. The lock-acquisition loop could finish past its budget without refusing (section 1C).
 - **Owner decisions (2026-12-28):**
   1. The M-02 direction is approved, with bounded implementation and disposable-database testing.
   2. Every work-item update increments its row revision.
@@ -62,14 +63,36 @@ Reproductions and their output at `8e6ea09` are in [evidence/lc01b2_r2/](evidenc
 
 The migration and its rollback therefore never wait while holding any of the three tables:
 - They take all three with `LOCK TABLE ... NOWAIT` inside a PL/pgSQL subtransaction.
-- A failed attempt releases whatever it took; the script sleeps 50 ms holding none of them, then retries.
+- A failed attempt releases whatever it took; the script sleeps holding none of them (at most 50 ms, and never past the budget; section 1C), then retries.
 - Once it holds all three, it waits for nothing that business transactions hold. The only other object it touches is `row_revision_floor`, which no business transaction uses, and the ALTER/DROP statements on these tables lock nothing else.
 
 A wait-for cycle needs every member to be waiting while holding something another member needs. The migration never is such a member, so it cannot be part of a deadlock, whatever order commands use now or later. It also never queues an `ACCESS EXCLUSIVE` request ahead of business traffic.
 
-The wait is bounded by `lock_timeout`, or 30 s when that is unset. Past it, the script raises `55P03` with an M-02 message. The runner's per-file transaction, or the rollback's, then rolls back, changing nothing; retry when the tables are idle. The tables are listed in business order (drafts, intake, loads) for readability only; with all-or-nothing acquisition the order is immaterial.
+The wait is bounded by `lock_timeout`, or 30 s when that is unset, enforced as section 1C describes. Past it, the script raises `55P03` with an M-02 message. The runner's per-file transaction, or the rollback's, then rolls back, changing nothing; retry when the tables are idle. The tables are listed in business order (drafts, intake, loads) for readability only; with all-or-nothing acquisition the order is immaterial.
 
 **Preserved.** Trigger and function bodies are unchanged, so atomic increments are unchanged. Transaction semantics are unchanged: one runner transaction per file, and the rollback runs as one transaction. Floor correctness is unchanged: the rollback still holds all three tables before sampling (M8a, M8b). Obsolete requests are still refused after rollback and reapply (M7, M8b). EI-1A command order, PR #39 and PR #40 are untouched, because no application code changes.
+
+## 1C. R4: the acquisition budget (LC-01B.2-R4-TIMEOUT-CLOSURE)
+
+**Defect at `1de3e0b`.** The loop could finish past its budget without refusing:
+- the deadline was checked only after a *failed* attempt;
+- each back-off was a fixed 50 ms, whatever remained;
+- a successful attempt was accepted without checking the deadline;
+- the deadline started at the DO block, not the transaction.
+
+With a 20 ms budget, a blocker released during the first back-off let the retry at about 50 ms succeed. The reported "20 ms budget, 66 ms success" was reproduced on PostgreSQL 17.12: T1 forward 65 ms, rollback 58 ms, in two consecutive runs. T5 also reproduced: a budget already spent in the transaction was ignored. See [evidence/lc01b2_r4/repro_budget_at_1de3e0b.txt](evidence/lc01b2_r4/repro_budget_at_1de3e0b.txt).
+
+**Fix (forward and rollback, identical block).**
+- **One budget:** `lock_timeout`, else 30 s, counted from the start of the migration's transaction (`now()`). It covers every attempt.
+- **Elapsed time only grows.** PostgreSQL exposes no monotonic clock to SQL, so elapsed time is summed from `clock_timestamp()` steps floored at zero. It never decreases. A wall-clock step forward can only make the refusal earlier; a step backward adds nothing.
+- **Checked four ways.** Expiry is checked:
+  - before every attempt (the first, and every retry);
+  - after every attempt, failed or successful. A success past the budget is refused, and the locks it took go with the transaction's rollback.
+- **Sleeps never pass the budget:** each back-off is `least(50 ms, remaining)`, and is followed by the before-attempt check.
+- **On expiry:** `55P03` with an M-02 message. The DO statement fails, the transaction (the runner's per-file transaction, or the rollback's) rolls back, and every lock taken, partial or complete, is released. No schema, trigger, floor or `schema_migrations` change survives (T1, T3 to T6 check this, including that the session holds none of the three tables afterwards).
+- **Unchanged:** all-or-nothing `NOWAIT` acquisition, the listed table order, trigger and function bodies (revision integrity), and ordinary writes (T6: an update after a refusal increments normally).
+
+**Test hygiene found on the way.** The budget follows `lock_timeout`, so a test connection carrying another test's `lock_timeout` changes the migration's budget. The shared engine pools connections, and earlier tests set `lock_timeout` and `application_name` at session level. The helpers now `RESET ALL` before and after use, the M8b and L5 writers reset theirs, and the shared `rollback()` helper pins the default budget. Session lookups go by pid or put the wait condition in SQL, because pooled idle sessions keep old application names. Without this, L4 (drafts first) failed whenever it ran after the budget tests.
 
 ## 2. Design
 
@@ -85,7 +108,7 @@ The wait is bounded by `lock_timeout`, or 30 s when that is unset. Past it, the 
 | Existing data | A constant-default column add is metadata-only. No `UPDATE` runs, so no `updated_at` changes (measured). |
 | Audit timestamps | `updated_at` and both `updated_at` triggers are untouched. `updated_at` stays in every response as an audit field and is never a version again. |
 | Transactional enforcement | A guarded `UPDATE ... and row_revision = :expected returning row_revision`, or a compare under the row lock the command already takes, inside the write's own transaction. A mismatch is `StaleVersionError` (409, `details.reason = "stale_version"`, `details.record` = `load`, `work_item` or `order_draft`) and rolls back everything. |
-| Lock order | The migration and its rollback take `ACCESS EXCLUSIVE` on `order_intake_drafts`, `order_intake` and `loads` all or nothing (`NOWAIT` in a subtransaction, retried with nothing held, bounded by `lock_timeout` or 30 s) before touching `row_revision_floor`. They never wait while holding one, so they cannot deadlock with any command order (section 1B). The trigger reads and locks no other table. Inbox update and link lock the intake row first, then the EI-1A email guard runs (customer master, then load ownership), then the target load row. This is EI-1A's order (intake row, customer master, load row). Close locks only the intake row. |
+| Lock order | The migration and its rollback take `ACCESS EXCLUSIVE` on `order_intake_drafts`, `order_intake` and `loads` all or nothing (`NOWAIT` in a subtransaction, retried with nothing held, within one budget: `lock_timeout` or 30 s from the transaction's start, checked before and after every attempt, sleeps capped at what remains; section 1C) before touching `row_revision_floor`. They never wait while holding one, so they cannot deadlock with any command order (section 1B). The trigger reads and locks no other table. Inbox update and link lock the intake row first, then the EI-1A email guard runs (customer master, then load ownership), then the target load row. This is EI-1A's order (intake row, customer master, load row). Close locks only the intake row. |
 
 **Background writers:** by owner decision, every work-item update increments, including attachment processing, classification and inbox sync. An operator whose open item was re-processed gets a 409 and sees the refreshed item. One no-op `UPDATE` (the case-to-load sync in `services/operations_case_service.py`) now skips rows whose value would not change, so unlinking a case does not bump its items' revisions.
 
@@ -151,32 +174,61 @@ File: [`database/row_revision_migration.sql`](../../database/row_revision_migrat
 -- before retrying. It never waits while holding them, so it cannot be part
 -- of a deadlock, and it never queues ahead of business traffic. Once it
 -- holds all three it waits for nothing else that business transactions
--- hold. The wait is bounded by lock_timeout (30 s when unset); past it the
--- script fails with SQLSTATE 55P03 and its transaction - the runner's, one
--- per file - rolls back, changing nothing. Ordinary reads and writes are
--- unaffected once it commits.
+-- hold. Ordinary reads and writes are unaffected once it commits.
+--
+-- Budget (LC-01B.2-R4-TIMEOUT-CLOSURE): one elapsed-time budget covers every
+-- attempt - lock_timeout, or 30 s when unset - counted from the start of
+-- the migration's transaction. It is checked before every attempt (so
+-- before every retry) and after every attempt, failed or successful, and
+-- each back-off sleeps at most what remains. PostgreSQL offers SQL no
+-- monotonic clock, so elapsed time is summed from clock_timestamp() steps
+-- floored at zero: it never decreases, and a clock step forward can only
+-- make the refusal earlier. Past the budget the script fails with SQLSTATE
+-- 55P03 and its transaction - the runner's, one per file - rolls back,
+-- releasing any lock it took and changing nothing.
 
 -- 0. All three tables, all or nothing, before anything else ------------------
 do $$
 declare
     budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
-    deadline timestamptz := clock_timestamp() + budget;
+    elapsed interval := interval '0';   -- only ever grows (see "Budget" above)
+    mark timestamptz := now();          -- the budget counts from the transaction's start
+    tick timestamptz;
+    acquired boolean;
 begin
     loop
+        -- Before every attempt, the first and every retry.
+        tick := clock_timestamp();
+        elapsed := elapsed + greatest(tick - mark, interval '0');
+        mark := tick;
+        exit when elapsed >= budget;
+
+        acquired := false;
         begin
             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
-            exit;
+            acquired := true;
         exception when lock_not_available then
-            if clock_timestamp() >= deadline then
-                raise exception using
-                    errcode = 'lock_not_available',
-                    message = 'M-02: order_intake_drafts, order_intake and loads were not all free within '
-                        || budget::text || '; nothing was changed - retry when they are idle',
-                    hint = 'Raise lock_timeout for this session to wait longer.';
-            end if;
-            perform pg_sleep(0.05);
+            null;  -- the subtransaction released whatever this attempt took
         end;
+
+        -- After the attempt, failed or successful: a success past the budget
+        -- is refused too (the locks go with the transaction's rollback).
+        tick := clock_timestamp();
+        elapsed := elapsed + greatest(tick - mark, interval '0');
+        mark := tick;
+        exit when elapsed >= budget;
+        if acquired then
+            return;
+        end if;
+
+        -- Back off holding none of the three, never past the budget.
+        perform pg_sleep(least(0.05, extract(epoch from budget - elapsed)));
     end loop;
+    raise exception using
+        errcode = 'lock_not_available',
+        message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+            || budget::text || '; nothing was changed - retry when they are idle',
+        hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end
 $$;
 
@@ -245,30 +297,51 @@ $$ language plpgsql;
 
 ## 5. Rollback SQL
 
-Roll back the application code first; the previous code does not know `row_revision`. Then run this in one transaction. Its first statement waits until it can take all three tables at once, holding none of them meanwhile, for at most `lock_timeout` (30 s when unset). Past that it fails with `55P03`, and the whole block rolls back, changing nothing. It is the commented block at the end of the migration file, and `test_m02_row_revision_migration.py` runs it exactly as committed.
+Roll back the application code first; the previous code does not know `row_revision`. Then run this in one transaction. Its first statement waits until it can take all three tables at once, holding none of them meanwhile, within `lock_timeout` (30 s when unset) counted from the transaction's start (section 1C). Past that it fails with `55P03`. Roll the transaction back (psql needs an explicit `rollback` after an error) and nothing has changed. It is the commented block at the end of the migration file, and `test_m02_row_revision_migration.py` runs it exactly as committed.
 
 ```sql
 begin;
 do $$
 declare
     budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
-    deadline timestamptz := clock_timestamp() + budget;
+    elapsed interval := interval '0';   -- only ever grows (see "Budget" above)
+    mark timestamptz := now();          -- the budget counts from the transaction's start
+    tick timestamptz;
+    acquired boolean;
 begin
     loop
+        -- Before every attempt, the first and every retry.
+        tick := clock_timestamp();
+        elapsed := elapsed + greatest(tick - mark, interval '0');
+        mark := tick;
+        exit when elapsed >= budget;
+
+        acquired := false;
         begin
             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
-            exit;
+            acquired := true;
         exception when lock_not_available then
-            if clock_timestamp() >= deadline then
-                raise exception using
-                    errcode = 'lock_not_available',
-                    message = 'M-02: order_intake_drafts, order_intake and loads were not all free within '
-                        || budget::text || '; nothing was changed - retry when they are idle',
-                    hint = 'Raise lock_timeout for this session to wait longer.';
-            end if;
-            perform pg_sleep(0.05);
+            null;  -- the subtransaction released whatever this attempt took
         end;
+
+        -- After the attempt, failed or successful: a success past the budget
+        -- is refused too (the locks go with the transaction's rollback).
+        tick := clock_timestamp();
+        elapsed := elapsed + greatest(tick - mark, interval '0');
+        mark := tick;
+        exit when elapsed >= budget;
+        if acquired then
+            return;
+        end if;
+
+        -- Back off holding none of the three, never past the budget.
+        perform pg_sleep(least(0.05, extract(epoch from budget - elapsed)));
     end loop;
+    raise exception using
+        errcode = 'lock_not_available',
+        message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+            || budget::text || '; nothing was changed - retry when they are idle',
+        hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end
 $$;
 insert into row_revision_floor (singleton, floor_revision)
@@ -312,6 +385,8 @@ commit;
 | M8a, M8b | A writer in flight when the rollback starts is covered by the floor. A writer arriving after the sample waits. Writes between rollback and re-application; the obsolete revision is refused; table ACLs are preserved | `tests/integration/operations_inbox/test_m02_row_revision_migration.py` (PostgreSQL 16.15 and 17.12) |
 | R3 repro | L1, L2, L3, L4 (drafts first), L6 and L7 fail at `658898e` (deadlocks; L6 only lacks the bounded, explained refusal). With the blocking order swapped to the business order, L4 (`loads` first) and L7 still deadlock | `docs/architecture/evidence/lc01b2_r3/` |
 | L1–L7 | Link paused after its intake lock vs the forward migration (L1) and the rollback (L2). A fresh runner application vs an intake-then-loads writer (L3). Loads-first and drafts-first writers vs both directions (L4). Writers arriving during the migration wait and then get a fresh revision (L5). Bounded clean refusal with nothing changed (column, floor, `schema_migrations`), both directions (L6). Mixed-order writers across three forward/rollback/re-apply cycles: no deadlock, every attempt completes or is refused cleanly (L7) | `tests/integration/operations_inbox/test_m02_lock_order.py` (PostgreSQL 16.15 and 17.12) |
+| R4 repro | T1 (both directions: acquired after 65 and 58 ms against a 20 ms budget) and T5 (both directions) fail at `1de3e0b`; T2 to T4 and T6 pass there | `docs/architecture/evidence/lc01b2_r4/` |
+| T1–T6 | Blocker released during the first back-off with a 20 ms budget: refused, never acquired late (T1). Blocker released before the deadline: acquired (T2). Blocker held past the deadline: refused within budget + 100 ms (T3). Repeated failed NOWAIT attempts: refused at 600 to 700 ms, with no table held at any sampled back-off (T4). Budget already spent in the transaction: refused before any attempt (T5). Ordinary write after a refusal (T6). All in both directions, with no locks, schema, trigger, floor or `schema_migrations` change after a refusal | `tests/integration/operations_inbox/test_m02_lock_budget.py` (PostgreSQL 16.15 and 17.12) |
 | R2 web | `repinTo` adopts an unchanged returned revision and ignores another load's. The mock enforces both contracts: stale target, stale item, informed retry, Update Load after skipped and ordinary updates | `web/tests/lc01b2-version-pinning.test.tsx`, `web/e2e/lc01b2-version-isolation.spec.ts` |
 
 Acceptance criteria:
@@ -333,6 +408,8 @@ Acceptance criteria:
 - [x] R2-P3-01: the browser mock enforces both revision contracts.
 - [x] R3: the reported deadlock and its siblings reproduce at `658898e`, and a swapped blocking order still deadlocks. All of L1 to L7 pass at the new head, with no deadlock in any run.
 - [x] R3: atomic increments, transaction semantics, floor correctness and obsolete-request refusal are preserved (M1 to M8b). EI-1A order, PR #39 and PR #40 are unchanged (no application code change).
+- [x] R4: T1 and T5 reproduce the budget overrun at `1de3e0b`. All of T1 to T6 pass at the new head in both directions. The budget is checked before and after every attempt, sleeps are capped, and a refusal leaves nothing behind.
+- [x] R4: the all-or-nothing NOWAIT strategy, table order, revision integrity (M1 to M8b), the lock-order regressions (L1 to L7) and ordinary writes are preserved.
 - [ ] Independent review of the remediation (the implementer cannot certify it).
 
 ## 7. Outstanding

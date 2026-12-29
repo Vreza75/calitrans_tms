@@ -70,12 +70,19 @@ class _Run(threading.Thread):
     def run(self):
         try:
             with self.engine.connect() as conn:
+                conn.execute(text("reset all"))  # whatever an earlier user of this pooled connection set
                 conn.execute(text(f"set application_name = '{self.name}'"))
                 for setting in self.settings:
                     conn.execute(text(setting))
                 conn.commit()
-                with conn.begin():
-                    self.result = self.work(conn)
+                try:
+                    with conn.begin():
+                        self.result = self.work(conn)
+                finally:
+                    # Pooled connection: do not hand its settings (lock_timeout,
+                    # application_name) to the next test.
+                    conn.execute(text("reset all"))
+                    conn.commit()
         except BaseException as exc:  # recorded, asserted by the test
             self.error = exc
 
@@ -95,10 +102,13 @@ def _waiting(engine, name, timeout=20.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with engine.connect() as conn:
+            # The condition is in SQL: pooled idle sessions keep earlier
+            # attempts' application_name and must not hide the waiting one.
             row = conn.execute(text(
                 "select wait_event_type, wait_event from pg_stat_activity where application_name = :n"
+                " and (wait_event_type = 'Lock' or wait_event = 'PgSleep')"
             ), {"n": name}).first()
-        if row and (row[0] == "Lock" or row[1] == "PgSleep"):
+        if row:
             return row
         time.sleep(0.02)
     raise AssertionError(f"{name} never waited")
@@ -297,6 +307,8 @@ def test_l5_writers_arriving_during_migration_wait_then_see_a_fresh_revision(env
                 with writer.begin():
                     writer.execute(text("update loads set status = 'Dispatched' where id = :i"), {"i": LOAD})
             assert _sqlstate(waited.value) == "55P03"  # it waited for the migration, then gave up
+            writer.execute(text("reset lock_timeout"))  # pooled connection
+            writer.commit()
         tx.commit()
     finally:
         if tx.is_active:
