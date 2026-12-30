@@ -1,0 +1,20 @@
+# M-01 R7 probes (probe_m01_r7.py), disposable clusters, synthetic data
+# FAILS at 6a7b0ce = the reviewed finding reproduced; LIMIT = the stated limit (procedure skipped), outside the guarantee; revision 7 rows must MEET
+== PostgreSQL 17.12
+Verified initially empty PostgreSQL 17 (postgres (PostgreSQL) 17.12) bound to 127.0.0.1:54951
+FAILS  R7-1 6a7b0ce: in-place restore must not let close conclude non-execution for a request that executed  [{'trust': 'trusted', 'lookup_b': 'no_record', 'close_b': 'closed'}]
+FAILS  R7-2 6a7b0ce: a claim with no request generation must be refused  [{'claim_without_generation': 'claimed'}]
+LIMIT  R7-1 revision 7, in-place restore WITHOUT the supported procedure (outside the guarantee)  [{'trust': 'trusted', 'close_b': 'closed'}]
+MEETS  R7-1 revision 7, in-place restore inside the supported procedure: no false non-execution conclusion  [{'after_invalidate_stale_marker': 'P4E08', 'restored_trust': 'trusted', 'close_b_maintenance_marker': 'P4E08', 'claim_b_maintenance_marker': 'P4E08', 'certify_while_looking_trusted': 'P4E13', 'stale_marker_g1_after_certify': 'P4E08', 'close_b': 'P4E07', 'claim_b': 'P4E07', 'lookup_b': 'unverifiable', 'replay_a': 'replay', 'report_b': ('reported',), 'reconcile_b': ('reconciled',), 'close_b_after': 'reconciled'}]
+MEETS  R7-2 revision 7: missing generation refused (P4E12), legacy lookup read-only, unknown refused, current executes  [{'claim_missing': 'P4E12', 'close_missing': 'P4E12', 'lookup_missing_no_row': 'unverifiable', 'lookup_missing_with_row': 'committed', 'claim_unknown': 'P4E07', 'claim_current': 'claimed'}]
+summary: R7-1 6a7b0ce=FAILS, R7-2 6a7b0ce=FAILS, R7-1 revision 7, in-place restore WITHOUT the supported procedure (outside the guarantee)=LIMIT, R7-1 revision 7, in-place restore inside the supported procedure=MEETS, R7-2 revision 7=MEETS
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+== PostgreSQL 16.15
+Verified initially empty PostgreSQL 16 bound to 127.0.0.1:39823
+FAILS  R7-1 6a7b0ce: in-place restore must not let close conclude non-execution for a request that executed  [{'trust': 'trusted', 'lookup_b': 'no_record', 'close_b': 'closed'}]
+FAILS  R7-2 6a7b0ce: a claim with no request generation must be refused  [{'claim_without_generation': 'claimed'}]
+LIMIT  R7-1 revision 7, in-place restore WITHOUT the supported procedure (outside the guarantee)  [{'trust': 'trusted', 'close_b': 'closed'}]
+MEETS  R7-1 revision 7, in-place restore inside the supported procedure: no false non-execution conclusion  [{'after_invalidate_stale_marker': 'P4E08', 'restored_trust': 'trusted', 'close_b_maintenance_marker': 'P4E08', 'claim_b_maintenance_marker': 'P4E08', 'certify_while_looking_trusted': 'P4E13', 'stale_marker_g1_after_certify': 'P4E08', 'close_b': 'P4E07', 'claim_b': 'P4E07', 'lookup_b': 'unverifiable', 'replay_a': 'replay', 'report_b': ('reported',), 'reconcile_b': ('reconciled',), 'close_b_after': 'reconciled'}]
+MEETS  R7-2 revision 7: missing generation refused (P4E12), legacy lookup read-only, unknown refused, current executes  [{'claim_missing': 'P4E12', 'close_missing': 'P4E12', 'lookup_missing_no_row': 'unverifiable', 'lookup_missing_with_row': 'committed', 'claim_unknown': 'P4E07', 'claim_current': 'claimed'}]
+summary: R7-1 6a7b0ce=FAILS, R7-2 6a7b0ce=FAILS, R7-1 revision 7, in-place restore WITHOUT the supported procedure (outside the guarantee)=LIMIT, R7-1 revision 7, in-place restore inside the supported procedure=MEETS, R7-2 revision 7=MEETS
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

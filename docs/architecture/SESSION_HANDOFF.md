@@ -1,5 +1,39 @@
 # Session Handoff
 
+## LC-01B.3-M01-R5-DESIGN-CLOSURE (2026-12-29)
+
+Revision 5 of the M-01 design (PR #42, draft, design only) resolves the two findings held against revision 4 (`a661a7d`):
+- **R5-1:** the commit deadline was bypassable with `SET CONSTRAINTS ... IMMEDIATE`, so it is removed. The MVP **retains every ledger row**: no purge, `DELETE` and `TRUNCATE` refused. Close is admitted at any age and serializes on the unique key.
+- **R5-2:** close could return another command's or load's outcome. Every row now stores `(command, aggregate_type, aggregate_id)`, and database functions for claim, close and lookup compare it on every path (`P4E05`).
+
+Evidence: both findings reproduced at `a661a7d`; revision 5 meets all 9 probes and passes 45 of 45 validator checks (17.12 and 16.15); 24 contract scenarios. New decisions: R5-D1 (retention without purge, superseding the 7-day retention and 25-hour guard) and R5-D2 (identity rule). Record: section 10 of `LC_01B3_M01_REQUEST_LEDGER.md`.
+
+## LC-01B.3-M01-DESIGN-P2-CLOSURE (2026-12-29)
+
+**Revision 4 (completion).** Built on the owner's revision 3 (`ac5dd1d`).
+- **Residual gaps closed** (found by probes D and E at revision 3):
+  - a one-hour commit deadline after admission (`P4E04`), so the 25-hour guard is sound;
+  - a content-free **close** for unresolved request IDs, which serializes with an in-flight original and forecloses the ID, so a late original gets 409 `request_closed`.
+- **SMS evidence:** one SID per message (partial unique index proposed for step 5); absence proves nothing; audited operator resolutions; a reclaimed `processing` event becomes `uncertain`.
+- **Evidence:** 40 of 40 SQL checks on 17.12 and 16.15; probes reproduce the defect at `e219f10` and close at revision 4; 21 synthetic contract scenarios.
+- **New owner decisions:** N1 (commit deadline), N2 (close), N3 (SID index).
+
+Revision 3 of [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md) addresses the three independent P2 design findings from review of `e219f10`: a single database claim-admission instant, durable account-bound pending request identity, and unambiguous SMS provider correlation. The prior SQL admitted a claim 0.202 seconds after expiry; the revised embedded SQL passed 32/32 checks on disposable PostgreSQL 17.12 UTF8, including authorization before expiry followed by claim afterward, completion after timely admission, exact boundaries, and expired conflict attempts. See [P2 evidence](evidence/lc01b3_design/p2_closure_pg17.txt). Client and SMS scenarios remain design acceptance criteria, not runtime implementation. No migration, runner, application or provider code changed. Independent review is next; the remaining owner decisions are recorded in section 8 of the canonical design.
+
+## LC-01B.3-DESIGN and DESIGN-REVIEW (2026-12-29)
+
+The M-01 durable command-request ledger design is in [LC_01B3_M01_REQUEST_LEDGER.md](LC_01B3_M01_REQUEST_LEDGER.md), revision 2. It is on branch `design/lc-01b-3-m01-request-ledger` from `dcad062` (master after PR #41), with a draft PR open for independent design review. **Design only:** no migration file, no `MIGRATION_ORDER` entry, no application change.
+
+- **Owner decisions D1 to D10 recorded** (section 8). D1 is subject to the independent review; D3 is modified.
+- **Retention:**
+  - request IDs are UUIDv7, accepted within 24 h of issue (5 min future skew);
+  - the database refuses expired claims and refuses to delete a row before issue + 25 h;
+  - 7-day purge, no tombstones (section 4.7).
+- **Storage, measured:** 395 bytes per ledger row against 95 per tombstone.
+- **Delivery:** guarantees G1 to G6 are separate from command idempotency. Twilio's message create documents no idempotency key (D5, verified), so delivery uses at most one automatic send plus reconciliation (D4).
+- **Events:** the four time-window keys become revision-bound occurrence keys (D10).
+- **SQL validation:** 28 of 28 checks on disposable PostgreSQL 17.12 and 16.15 (`docs/architecture/evidence/lc01b3_design/`).
+
 ## LC-01B.2-R4-TIMEOUT-CLOSURE (2026-12-29)
 
 The fourth review of PR #41 at `1de3e0b` returned HOLD with one P2. The M-02 lock-acquisition loop checked its deadline only after failed attempts, slept a fixed 50 ms, and accepted a late success. This was reproduced on PostgreSQL 17.12 (20 ms budget, success at 58 to 65 ms).

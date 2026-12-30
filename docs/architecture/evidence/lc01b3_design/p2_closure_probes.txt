@@ -1,0 +1,102 @@
+# M-01 claim-admission probes (probe_m01_admission.py) against the SQL embedded in each revision of the record
+# disposable PostgreSQL, synthetic data; command: python docs/architecture/evidence/lc01b3_design/probe_m01_admission.py <record at ref> <label>
+
+## e219f10 (PostgreSQL 17.12)
+record e219f10; server 17.12; closed claims: False; commit deadline: False
+FAILS A  authorized before expiry, claim after expiry
+      observed: claim ACCEPTED; created_at - issued_at = 23:59:59.850208
+      required: refused P4E01 (request_expired)
+MEETS B  admitted before expiry, completed after it
+      observed: committed (completion 0.6 s after admission, past issue + 24 h)
+      required: commits
+FAILS C  expired id with retained row, presented again
+      observed: refused, SQLSTATE 23514
+      required: refused P4E01 before any conflict lookup
+FAILS D  admitted claim committing 2 h after admission (admission simulated by backdating)
+      observed: COMMITTED two hours after its admission instant
+      required: refused P4E04 (request_commit_deadline): every row commits by issue + 25 h
+FAILS E  recovery while the original request is still in flight
+      observed: no close operation; a read-only lookup cannot see the uncommitted original and reports no outcome. Taking an 'intentional new action' now would execute twice once the original commits
+      required: recovery serializes with the original and returns one definitive answer (outcome or closed)
+N-A   F  original arriving after its id was closed
+      observed: no close operation in this revision
+      required: late original cannot claim
+N-A   G  close-window and commit-deadline boundaries
+      observed: predicates not present in this revision
+      required: inclusive bounds
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+
+## ac5dd1d (PostgreSQL 17.12)
+record ac5dd1d; server 17.12; closed claims: False; commit deadline: False
+MEETS A  authorized before expiry, claim after expiry
+      observed: claim refused, SQLSTATE P4E01
+      required: refused P4E01 (request_expired)
+MEETS B  admitted before expiry, completed after it
+      observed: committed (completion 0.6 s after admission, past issue + 24 h)
+      required: commits
+MEETS C  expired id with retained row, presented again
+      observed: refused, SQLSTATE P4E01
+      required: refused P4E01 before any conflict lookup
+FAILS D  admitted claim committing 2 h after admission (admission simulated by backdating)
+      observed: COMMITTED two hours after its admission instant
+      required: refused P4E04 (request_commit_deadline): every row commits by issue + 25 h
+FAILS E  recovery while the original request is still in flight
+      observed: no close operation; a read-only lookup cannot see the uncommitted original and reports no outcome. Taking an 'intentional new action' now would execute twice once the original commits
+      required: recovery serializes with the original and returns one definitive answer (outcome or closed)
+N-A   F  original arriving after its id was closed
+      observed: no close operation in this revision
+      required: late original cannot claim
+N-A   G  close-window and commit-deadline boundaries
+      observed: predicates not present in this revision
+      required: inclusive bounds
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+
+## revision 4 (PostgreSQL 17)
+record revision-4; server 17.12; closed claims: True; commit deadline: True
+MEETS A  authorized before expiry, claim after expiry
+      observed: claim refused, SQLSTATE P4E01
+      required: refused P4E01 (request_expired)
+MEETS B  admitted before expiry, completed after it
+      observed: committed (completion 0.6 s after admission, past issue + 24 h)
+      required: commits
+MEETS C  expired id with retained row, presented again
+      observed: refused, SQLSTATE P4E01
+      required: refused P4E01 before any conflict lookup
+MEETS D  admitted claim committing 2 h after admission (admission simulated by backdating)
+      observed: refused at commit, SQLSTATE P4E04
+      required: refused P4E04 (request_commit_deadline): every row commits by issue + 25 h
+MEETS E  recovery while the original request is still in flight
+      observed: close waited for the in-flight original, then returned its committed outcome
+      required: recovery serializes with the original and returns one definitive answer (outcome or closed)
+MEETS F  original arriving after its id was closed
+      observed: close recorded; late original claim conflicted; row kind closed
+      required: late original cannot claim (the application refuses 409 request_closed, zero writes)
+MEETS G  close until issue + 25 h; commit until admission + 1 h; command claim until issue + 24 h (inclusive)
+      observed: ('valid', 'request_expired', 'valid', 'request_commit_deadline', 'request_expired')
+      required: ('valid', 'request_expired', 'valid', 'request_commit_deadline', 'request_expired')
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+
+## revision 4 (PostgreSQL 16)
+record revision-4; server 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1); closed claims: True; commit deadline: True
+MEETS A  authorized before expiry, claim after expiry
+      observed: claim refused, SQLSTATE P4E01
+      required: refused P4E01 (request_expired)
+MEETS B  admitted before expiry, completed after it
+      observed: committed (completion 0.6 s after admission, past issue + 24 h)
+      required: commits
+MEETS C  expired id with retained row, presented again
+      observed: refused, SQLSTATE P4E01
+      required: refused P4E01 before any conflict lookup
+MEETS D  admitted claim committing 2 h after admission (admission simulated by backdating)
+      observed: refused at commit, SQLSTATE P4E04
+      required: refused P4E04 (request_commit_deadline): every row commits by issue + 25 h
+MEETS E  recovery while the original request is still in flight
+      observed: close waited for the in-flight original, then returned its committed outcome
+      required: recovery serializes with the original and returns one definitive answer (outcome or closed)
+MEETS F  original arriving after its id was closed
+      observed: close recorded; late original claim conflicted; row kind closed
+      required: late original cannot claim (the application refuses 409 request_closed, zero writes)
+MEETS G  close until issue + 25 h; commit until admission + 1 h; command claim until issue + 24 h (inclusive)
+      observed: ('valid', 'request_expired', 'valid', 'request_commit_deadline', 'request_expired')
+      required: ('valid', 'request_expired', 'valid', 'request_commit_deadline', 'request_expired')
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

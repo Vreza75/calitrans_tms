@@ -1,0 +1,74 @@
+# M-01 design SQL validation, revision 8.1, PostgreSQL 16 (disposable cluster, synthetic data)
+# command: python docs/architecture/evidence/lc01b3_design/validate_m01_design_sql.py  (inside the disposable-cluster wrapper)
+server 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
+PASS F1 forward: on app_users only SHARE ROW EXCLUSIVE (and ACCESS SHARE); no other existing table  [{"app_users": ["AccessShareLock", "ShareRowExclusiveLock"], "command_ledger_boundaries": ["AccessExclusiveLock", "AccessShareLock", "RowExclusiveLock", "ShareLock", "ShareRowExclusiveLock"], "command_request_resolutions": ["AccessExclusiveLock", "AccessShareLock", "ShareLock", "ShareRowExclusiveLock"], "command_requests": ["AccessExclusiveLock", "AccessShareLock", "ShareLock", "ShareRowExclusiveLock"]}]
+PASS F2 re-running the forward script changes nothing
+PASS F3 command account checks (FOR SHARE) proceed while the migration holds its lock
+PASS F4 blocked forward refuses with 55P03 within budget and creates nothing  [0.303s]
+PASS M1 M-02 row-revision triggers present and unchanged after M-01  [[('loads', 'trg_loads_row_revision'), ('order_intake', 'trg_order_intake_row_revision'), ('order_intake_drafts', 'trg_order_intake_drafts_row_revision')]]
+PASS L1 claim and outcome commit together; BIGINT exact
+PASS L2 a claim without an outcome is refused at commit  [23000]
+PASS L3 account cannot be changed after commit  [23000]
+PASS L3 hash cannot be changed after commit  [23000]
+PASS L3 outcome cannot be changed after commit  [23000]
+PASS L4 a request id is scoped to its account
+PASS L5 a concurrent duplicate waits, then replays the committed outcome (one logical outcome)
+PASS L6 a failed first claim leaves no row; the duplicate then executes
+PASS L7 deleting an account with ledger rows is refused (23503)  [23503]
+PASS E1 a UUIDv4 request id cannot be claimed
+PASS E2 an id issued more than 24 h ago cannot be claimed (expired)
+PASS E3 an id issued more than 5 min in the future cannot be claimed (clock skew)
+PASS E4 an id issued 23 h ago or 4 min ahead is claimable
+PASS E5 created_at comes from the server clock and issued_at from the id, whatever the client sends
+PASS E6 account authorized before expiry but claim afterward is refused  [P4E01]
+PASS E7 admitted before expiry may complete afterward
+PASS E8 expired existing request is refused before conflict replay lookup  [P4E01]
+PASS E9 inclusive window boundaries and adjacent milliseconds are exact  [('valid', 'request_clock_skew', 'valid', 'request_expired')]
+PASS K1 no ledger row can be deleted, young or 8 days old  [['23000', '23000']]
+PASS K2 TRUNCATE is refused (plain: 0A000 foreign key, revision 8; CASCADE: 23000 retention trigger)  [0A000, cascade=23000]
+PASS RT retaining rollback keeps the ledger rows; re-application changes nothing  [10 -> 10]
+PASS Y1 firing the deferred check early on a claim without its outcome fails at once (data check, not time)  [23000]
+PASS Y2 no commit deadline exists to bypass; a completed claim commits whenever its transaction ends
+PASS I1 claim, then an exact retry replays the recorded outcome  [('replay', 21, {'n': 1})]
+PASS I2 the same id under another command, another load or another hash is refused (P4E05)
+PASS I3 lookup returns the outcome only for the same identity
+PASS I4 close returns a committed outcome only for the same identity (command and load)
+PASS I5 close of an unknown id records 'closed'; a repeated close acknowledges only the same identity
+PASS I6 an original arriving after close: same identity P4E06 (request_closed), other identity P4E05
+PASS I7 lookup: unknown id 'no_record'; closed id 'closed' for its identity only
+PASS I8 close is admitted 30 h and 30 days after issue; a future-dated id is refused (P4E02)  [(('closed', {'closed': True}), None), (('closed', {'closed': True}), None), (None, 'P4E02')]
+PASS I9 close waiting for an in-flight original of the same identity returns its outcome once it commits  [waited=True, got=('committed', {'n': 7})]
+PASS I10 close waiting for an in-flight original of another command is refused once it commits (P4E05)  [waited=True, got=P4E05]
+PASS I11 close waiting for an in-flight original that rolls back closes the id  [waited=True, got=('closed', {'closed': True})]
+PASS I12 a closed row carries no hash; a command row must; every row carries its aggregate identity  [['23514', '23514', '23502']]
+PASS I13 kind, command and aggregate are immutable  [['23000', '23000', '23000']]
+MEASURED ledger 422 bytes/row (table + 4 indexes, 20,000 representative rows); tombstone 95 bytes/row (table + primary key)
+PASS S1 storage measured for the ledger and for a compact tombstone
+PASS R0 drop rollback with a command's account check in flight refuses 55P03, changing nothing  [55P03]
+PASS R1 drop rollback takes ACCESS EXCLUSIVE on app_users up front (no upgrade) and removes the ledger  [{"app_users": ["AccessExclusiveLock"], "schema_migrations": ["RowExclusiveLock"]}]
+PASS R2 re-application after the drop rollback succeeds
+PASS B1 M12: the migration records the first boundary (ledger_created, no recorder) and re-running it adds none; after a drop and re-creation an id that ran before is refused (P4E07, no row), looks up as outcome_unknown, and close blocks it as outcome_unknown (then P4E06)  [{"first": [["ledger_created", null]], "rerun_count": 1, "recent": true, "old_id_claim": "P4E07", "old_id_rows": 0, "old_id_lookup": "outcome_unknown", "old_id_close": "outcome_unknown", "old_id_claim_after_close": "P4E06"}]
+PASS B2 exact boundary equality: issued exactly at boundary + 5 min is after it (claims, lookup no_record); 1 ms earlier is before it (claim P4E07 with no row, lookup and close outcome_unknown)  [{"exact_ms_boundary": true, "classified": [false, true, false], "lookup_at": "no_record", "lookup_before": "outcome_unknown", "claim_before": "P4E07", "rows_before": 0, "claim_at": null, "claim_past": null, "close_before": "outcome_unknown"}]
+PASS B2b an id from after the boundary with no row: lookup no_record (not proof), close 'closed' (definitive), then P4E06
+PASS B3 only an active manager or administrator records a boundary (P4E14 otherwise); ledger_created is the migration's own (23514); a note is required; recorded_at is the server clock whatever the caller sends; boundaries are append-only (23000)  [{"dispatcher": "P4E14", "inactive_manager": "P4E14", "creation_reason_by_person": "23514", "blank_note": "23514", "unknown_reason": "23514", "admin": null, "stamped_now": true, "backdate_ignored": true, "update": "23000", "delete": "23000", "truncate": "23000"}]
+PASS B4 clock regression: recording a boundary on a clock behind the latest boundary or the latest admission is refused (P4E09)  [{'behind_boundary': 'P4E09', 'behind_admission': 'P4E09'}]
+PASS B5 maintenance isolation: recording a boundary with a governed transaction in flight is refused (55P03, maintenance_isolation_incomplete); after the stale session is terminated it succeeds; a claim arriving while the boundary is being recorded waits for it and is then refused as before-boundary (P4E07)  [busy=('55P03', True), after_terminate=None, waited=True, late_claim={'code': 'P4E07'}]
+PASS B6 SD4: only an active manager or administrator resolves (P4E14); only an outcome_unknown block can be resolved (P4E15), for the same identity (P4E05), with evidence (23514); the resolution is recorded once with who, when and evidence (already_resolved; 23000 on change or delete); the id stays blocked (P4E06)  [{"dispatcher": "P4E14", "inactive": "P4E14", "other_identity": "P4E05", "committed_row": "P4E15", "post_boundary_close": "P4E15", "no_row": "P4E15", "blank_evidence": "23514", "bad_value": "23514", "first": ["resolved", "not_executed"], "second": ["already_resolved", "not_executed"], "update": "23000", "delete": "23000", "claim_after": "P4E06", "lookup_after": "resolved", "close_after": "resolved"}]
+NOTE B11 stated limit (unsupported, ungoverned restoration): after an in-place restore with no boundary recorded, close of a request that ran answers 'closed'
+PASS B7 M13 supported in-place restore (procedure: everything stopped, restore, record boundary): the request lost with the restored history is never re-executed (P4E07, no row) and never reported as not executed (close outcome_unknown); the surviving one replays; a manager records 'executed'  [{"recorded": null, "claim_lost": "P4E07", "rows_lost": 0, "lookup_lost": "outcome_unknown", "close_lost": "outcome_unknown", "replay_kept": "replay", "resolve_lost": "resolved", "claim_after": "P4E06"}]
+PASS B8 M13 supported copy restore with a boundary recorded: the lost request is never re-executed (P4E07) or reported as not executed (outcome_unknown); the surviving one replays  [{"restored": 0, "recorded": null, "claim_lost": "P4E07", "rows_lost": 0, "close_lost": "outcome_unknown", "replay_kept": "replay"}]
+PASS B8 M13 supported logical restore with a boundary recorded: the lost request is never re-executed (P4E07) or reported as not executed (outcome_unknown); the surviving one replays  [{"restored": 0, "recorded": null, "claim_lost": "P4E07", "rows_lost": 0, "close_lost": "outcome_unknown", "replay_kept": "replay"}]
+PASS B9 SD7 time rule: every id admitted before a boundary (40 ids, issue skew from -23 h to +4 min 59.9 s, 32 random) is classified before it; an id issued more than 5 minutes ahead is refused at admission (P4E02); an id issued at boundary + 5 min is after it  [admitted=40/40, before=40, beyond=P4E02, after_ok=False]
+PASS B10 retention: ledger rows, boundaries and resolutions cannot be deleted or truncated (23000)
+PASS B11 the stated limit is measured, not claimed: an ungoverned in-place restore with no boundary is not detected (close answered 'closed' for a request that ran)  [closed]
+PASS C1 boundary commits while close waits: close is judged by the committed boundary and answers outcome_unknown; the persisted block says outcome unknown; the id never executes (P4E06)  [{'waited': True, 'state': ('outcome_unknown', {'closed': True, 'outcome': 'unknown'}), 'seconds': 0.007554292678833008}, persisted=('closed', {'closed': True, 'outcome': 'unknown'})]
+PASS C2 close before the boundary: it answers 'closed' and persists it; a boundary attempted while the close is open is refused at once (55P03, no wait); after the close commits the boundary records, and the closed id stays closed  [('closed', {'closed': True}), refused=55P03 in 0.001s, after=None]
+PASS C3 boundary recording rolls back: the waiting close answers 'closed' by the unchanged boundary, persists it, and no boundary was added  [{'waited': True, 'state': ('closed', {'closed': True}), 'seconds': 0.01394510269165039}]
+PASS C4 original, close and boundary together: (a) with the original in flight the boundary is refused (55P03) and the waiting close returns the original's committed outcome; (b) with the boundary first, the waiting original is refused, the waiting close answers outcome_unknown, nothing executes  [a: boundary=55P03, close={'waited': True, 'state': ('committed', {'n': 4}), 'seconds': 0.013072967529296875}; b: claim={'waited': True, 'state': 'P4E07', 'seconds': 0.019952774047851562}, close={'waited': True, 'state': ('outcome_unknown', {'closed': True, 'outcome': 'unknown'}), 'seconds': 0.008400440216064453}, executed=0]
+PASS C5 exact equality under the race: an id issued at the committed boundary + 5 min (first millisecond) is closed definitively; 1 ms earlier answers outcome_unknown; each persisted accordingly  [{'waited': True, 'state': ('closed', {'closed': True}), 'seconds': 0.02732229232788086}, {'waited': True, 'state': ('outcome_unknown', {'closed': True, 'outcome': 'unknown'}), 'seconds': 0.014657735824584961}]
+PASS C6 a REPEATABLE READ or SERIALIZABLE snapshot could predate the boundary: claim and close refuse it (P4E16) with nothing written  [{"repeatable read close": "P4E16", "repeatable read close rows": 0, "repeatable read claim": "P4E16", "repeatable read claim rows": 0, "serializable close": "P4E16", "serializable close rows": 0, "serializable claim": "P4E16", "serializable claim rows": 0}]
+PASS C7 bounded wait: behind an open boundary transaction a close gives up after the 5 s default (55P03) and a caller's stricter lock_timeout (1 s) is honoured; the caller's setting is restored afterwards  [default: {'waited': True, 'state': '55P03', 'seconds': 5.00101637840271}, strict: 55P03 in 1.00s, restored='0']
+PASS C8 claim waiting on a boundary that commits is refused (P4E07) with no row; an exact retry later is refused too  [{'waited': True, 'state': 'P4E07', 'seconds': 0.01463627815246582}]
+PASS C9 lookup takes no lock: during an open boundary it answers at once ('no_record', never proof); after the boundary commits it answers outcome_unknown; it writes nothing  [during=no_record in 0.001s, after=outcome_unknown]
+0 failure(s)
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

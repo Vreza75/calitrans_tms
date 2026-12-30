@@ -1,0 +1,22 @@
+# M-01 revision 8.1 race probe (probe_m01_r81_race.py), disposable clusters, synthetic data
+# FAILS at 7889040 = the reviewed defect (and its isolation variants) reproduced; revision 8.1 rows must MEET
+== PostgreSQL 17.12
+FAILS RACE-1 7889040 (revision 8): close waiting on a boundary that commits must not answer 'closed'  [waited=True, returned='closed', persisted=('closed', {'closed': True})]
+MEETS RACE-2 7889040 (revision 8): claim waiting on a boundary that commits must be refused  [waited=True, returned='P4E07']
+FAILS RACE-3 7889040 (revision 8): REPEATABLE READ close with a pre-boundary snapshot must not answer 'closed'  [returned='closed', persisted=('closed', {'closed': True})]
+FAILS RACE-4 7889040 (revision 8): REPEATABLE READ claim with a pre-boundary snapshot must not execute  [returned='claimed', persisted=('command', {'n': 1})]
+MEETS RACE-1 working tree (revision 8.1): close waiting on a boundary that commits must not answer 'closed'  [waited=True, returned='outcome_unknown', persisted=('closed', {'closed': True, 'outcome': 'unknown'})]
+MEETS RACE-2 working tree (revision 8.1): claim waiting on a boundary that commits must be refused  [waited=True, returned='P4E07']
+MEETS RACE-3 working tree (revision 8.1): REPEATABLE READ close with a pre-boundary snapshot must not answer 'closed'  [returned='P4E16', persisted=None]
+MEETS RACE-4 working tree (revision 8.1): REPEATABLE READ claim with a pre-boundary snapshot must not execute  [returned='P4E16', persisted=None]
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+== PostgreSQL 16.15
+FAILS RACE-1 7889040 (revision 8): close waiting on a boundary that commits must not answer 'closed'  [waited=True, returned='closed', persisted=('closed', {'closed': True})]
+MEETS RACE-2 7889040 (revision 8): claim waiting on a boundary that commits must be refused  [waited=True, returned='P4E07']
+FAILS RACE-3 7889040 (revision 8): REPEATABLE READ close with a pre-boundary snapshot must not answer 'closed'  [returned='closed', persisted=('closed', {'closed': True})]
+FAILS RACE-4 7889040 (revision 8): REPEATABLE READ claim with a pre-boundary snapshot must not execute  [returned='claimed', persisted=('command', {'n': 1})]
+MEETS RACE-1 working tree (revision 8.1): close waiting on a boundary that commits must not answer 'closed'  [waited=True, returned='outcome_unknown', persisted=('closed', {'closed': True, 'outcome': 
+MEETS RACE-2 working tree (revision 8.1): claim waiting on a boundary that commits must be refused  [waited=True, returned='P4E07']
+MEETS RACE-3 working tree (revision 8.1): REPEATABLE READ close with a pre-boundary snapshot must not answer 'closed'  [returned='P4E16', persisted=None]
+MEETS RACE-4 working tree (revision 8.1): REPEATABLE READ claim with a pre-boundary snapshot must not execute  [returned='P4E16', persisted=None]
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

@@ -1,0 +1,34 @@
+# M-01 design SQL validation (revision 2), PostgreSQL 17 (disposable cluster, synthetic data), base dcad062
+# command: python docs/architecture/evidence/lc01b3_design/validate_m01_design_sql.py  (inside the disposable-cluster wrapper)
+server 17.12
+PASS F1 forward: on app_users only SHARE ROW EXCLUSIVE (and ACCESS SHARE); no other existing table  [{"app_users": ["AccessShareLock", "ShareRowExclusiveLock"], "command_requests": ["AccessExclusiveLock", "AccessShareLock", "ShareLock", "ShareRowExclusiveLock"]}]
+PASS F2 re-running the forward script changes nothing
+PASS F3 command account checks (FOR SHARE) proceed while the migration holds its lock
+PASS F4 blocked forward refuses with 55P03 within budget and creates nothing  [0.304s]
+PASS M1 M-02 row-revision triggers present and unchanged after M-01  [[('loads', 'trg_loads_row_revision'), ('order_intake', 'trg_order_intake_row_revision'), ('order_intake_drafts', 'trg_order_intake_drafts_row_revision')]]
+PASS L1 claim and outcome commit together; BIGINT exact
+PASS L2 a claim without an outcome is refused at commit  [23000]
+PASS L3 account cannot be changed after commit  [23000]
+PASS L3 hash cannot be changed after commit  [23000]
+PASS L3 outcome cannot be changed after commit  [23000]
+PASS L4 a request id is scoped to its account
+PASS L5 a concurrent duplicate waits, then replays the committed outcome (one logical outcome)
+PASS L6 a failed first claim leaves no row; the duplicate then executes
+PASS L7 deleting an account with ledger rows is refused (23503)  [23503]
+PASS E1 a UUIDv4 request id cannot be claimed
+PASS E2 an id issued more than 24 h ago cannot be claimed (expired)
+PASS E3 an id issued more than 5 min in the future cannot be claimed (clock skew)
+PASS E4 an id issued 23 h ago or 4 min ahead is claimable
+PASS E5 created_at comes from the server clock and issued_at from the id, whatever the client sends
+PASS P1 rows whose ids were issued under 25 h ago cannot be deleted  [23000]
+PASS P2 the 7-day purge removes rows past the horizon and keeps younger ones  [purged 1, older-than-1-day kept 1]
+PASS P3 any row past 25 h may be purged (the guard is the floor, not the policy)
+PASS L8 retention purge by DELETE is permitted outside the guard window
+PASS RT retaining rollback keeps the ledger rows; re-application changes nothing  [8 -> 8]
+MEASURED ledger 395 bytes/row (table + 4 indexes, 20,000 representative rows); tombstone 95 bytes/row (table + primary key)
+PASS S1 storage measured for the ledger and for a compact tombstone
+PASS R0 drop rollback with a command's account check in flight refuses 55P03, changing nothing  [55P03]
+PASS R1 drop rollback takes ACCESS EXCLUSIVE on app_users up front (no upgrade) and removes the ledger  [{"app_users": ["AccessExclusiveLock"], "schema_migrations": ["RowExclusiveLock"]}]
+PASS R2 re-application after the drop rollback succeeds
+0 failure(s)
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

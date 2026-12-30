@@ -1,0 +1,18 @@
+# M-01 revision 8.2 timeout probe (probe_m01_r82_timeout.py), disposable clusters, synthetic data
+# FAILS at 5449829 = the reviewed defect reproduced (the wait only ended when the 8 s watchdog cancelled it, 57014); revision 8.2 rows must MEET
+== PostgreSQL 17.12
+FAILS TO-1 5449829 (revision 8.1): duplicate claim against an uncommitted original, caller lock_timeout 0, ends by the 5 s bound  [returned='57014' after 8.025 s (57014 = cancelled by the 8 s watchdog)]
+FAILS TO-2 5449829 (revision 8.1): close against an uncommitted original, caller lock_timeout 0, ends by the 5 s bound  [returned='57014' after 8.024 s (57014 = cancelled by the 8 s watchdog)]
+MEETS TO-3 5449829 (revision 8.1): duplicate claim with the caller's 125ms lock_timeout (control)  [returned='55P03' after 0.126 s]
+MEETS TO-1 working tree (revision 8.2): duplicate claim against an uncommitted original, caller lock_timeout 0, ends by the 5 s bound  [returned='55P03' after 5.003 s (57014 = cancelled by the 8 s watchdog)]
+MEETS TO-2 working tree (revision 8.2): close against an uncommitted original, caller lock_timeout 0, ends by the 5 s bound  [returned='55P03' after 5.002 s (57014 = cancelled by the 8 s watchdog)]
+MEETS TO-3 working tree (revision 8.2): duplicate claim with the caller's 125ms lock_timeout (control)  [returned='55P03' after 0.127 s]
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+== PostgreSQL 16.15
+FAILS TO-1 5449829 (revision 8.1): duplicate claim against an uncommitted original, caller lock_timeout 0, ends by the 5 s bound  [returned='57014' after 8.025 s (57014 = cancelled by the 8 s watchdog)]
+FAILS TO-2 5449829 (revision 8.1): close against an uncommitted original, caller lock_timeout 0, ends by the 5 s bound  [returned='57014' after 8.025 s (57014 = cancelled by the 8 s watchdog)]
+MEETS TO-3 5449829 (revision 8.1): duplicate claim with the caller's 125ms lock_timeout (control)  [returned='55P03' after 0.127 s]
+MEETS TO-1 working tree (revision 8.2): duplicate claim against an uncommitted original, caller lock_timeout 0, ends by the 5 s bound  [returned='55P03' after 5.004 s (57014 = cancelled by the 8 s watchdog)]
+MEETS TO-2 working tree (revision 8.2): close against an uncommitted original, caller lock_timeout 0, ends by the 5 s bound  [returned='55P03' after 5.001 s (57014 = cancelled by the 8 s watchdog)]
+MEETS TO-3 working tree (revision 8.2): duplicate claim with the caller's 125ms lock_timeout (control)  [returned='55P03' after 0.126 s]
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
