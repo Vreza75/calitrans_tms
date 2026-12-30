@@ -6,6 +6,12 @@ Usage (from the repository root, inside a disposable-cluster wrapper that
 sets INBOX_CERTIFICATION_DATABASE_URL):
     python docs/architecture/evidence/lc01b3_design/validate_m01_design_sql.py
 
+Revision 8 (simplified MVP): the revision-5 checks (F, L, E, K, Y, I, S, RT,
+R) run unchanged against the revision-8 SQL; B1 to B11 cover the recovery
+boundary, the supported restoration procedure, maintenance isolation,
+authorized resolution and the time rule. Revision 6/7 checks (G, H) belong to
+superseded designs and are kept only in their result files.
+
 Prints one line per check and exits 1 on any failure. Design evidence only:
 not an application test, not part of the test suite, never run against a
 production database."""
@@ -18,6 +24,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import timedelta
 
 from sqlalchemy import create_engine, text
 
@@ -103,7 +110,8 @@ for rel, mode in modes:
 check("F1 forward: on app_users only SHARE ROW EXCLUSIVE (and ACCESS SHARE); no other existing table",
       mode_map.get("app_users", set()) <= {"ShareRowExclusiveLock", "AccessShareLock"}
       and "ShareRowExclusiveLock" in mode_map.get("app_users", set())
-      and set(mode_map) <= {"app_users", "command_requests", "command_ledger_epochs", "command_request_reconciliations"},
+      and set(mode_map) <= {"app_users", "command_requests", "command_ledger_boundaries",
+                            "command_request_resolutions"},
       json.dumps({k: sorted(v) for k, v in mode_map.items()}))
 
 # F2 idempotent re-run
@@ -152,31 +160,18 @@ with engine.begin() as c:
     c.exec_driver_sql(FORWARD)
 
 
-def certify_backdated(days=60):
-    """Setup only: a certification of this instance dated `days` ago, so the
-    revision 2-5 checks below (ids issued up to 30 days ago) run inside one
-    continuity segment. The stamp trigger is bypassed for this insert only;
-    production certifies through command_ledger_certify (checks G2-G10)."""
-    for statement in ("alter table command_ledger_epochs disable trigger trg_command_ledger_epochs_stamp",
-                      "insert into command_ledger_epochs (generation, reason, certified_by, certified_at, note,"
-                      " system_identifier, timeline, database_oid, server_started_at, ledger_relid, epochs_relid)"
-                      " select gen_random_uuid(), 'initial', :a, now() - make_interval(days => :d),"
-                      " 'validator setup (backdated)', f.* from command_ledger_fingerprint() f",
-                      "alter table command_ledger_epochs enable trigger trg_command_ledger_epochs_stamp"):
-        with engine.begin() as c:
-            c.execute(text(statement), {"a": acct, "d": days})
+def set_boundary(at_sql):
+    """Setup only: replace the boundaries with one recorded at `at_sql` (a SQL timestamptz expression), bypassing
+    the append-only and stamp triggers. Production records boundaries through command_ledger_record_boundary."""
+    with engine.begin() as c:
+        c.execute(text("set local session_replication_role = replica"))
+        c.execute(text("delete from command_ledger_boundaries"))
+        return c.execute(text(f"insert into command_ledger_boundaries (recorded_at, reason, note) values ({at_sql},"
+                              " 'ledger_created', 'validator setup') returning recorded_at")).scalar_one()
 
 
-certify_backdated()
-
-
-def latest_cert():
-    """The deployment marker of an up-to-date application deployment (revision 7): the generation of the
-    newest certification, or None when there is none."""
-    with engine.connect() as c:
-        return c.execute(text("select generation from command_ledger_epochs where kind = 'certification'"
-                              " order by seq desc limit 1")).scalar()
-
+# The revision-5 checks below use ids issued up to 30 days ago: start their history 60 days back.
+set_boundary("now() - interval '60 days'")
 
 # L1 claim + complete in one transaction commits; exact BIGINT in aggregate and result
 rid = uuid7()
@@ -373,11 +368,9 @@ with engine.begin() as c:  # an 8-day-old row (stamp bypassed for this setup onl
 with engine.begin() as c:
     old_ms = ms_ago(8 * 86400)
     c.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, issued_at,"
-                   " created_at, command, hash_version, request_hash, result, completed_at, generation) values"
-                   " ('load', 1, :a, :r, to_timestamp(:ms / 1000.0), to_timestamp(:ms / 1000.0),"
-                   " 'dispatch.log_communication', 1, :h, '{}'::jsonb, now(),"
-                   " (select generation from command_ledger_epochs order by seq desc limit 1))"),
-              {"a": acct, "r": uuid7(old_ms), "ms": old_ms, "h": h})
+                   " created_at, command, hash_version, request_hash, result, completed_at) values ('load', 1, :a, :r,"
+                   " to_timestamp(:ms / 1000.0), to_timestamp(:ms / 1000.0), 'dispatch.log_communication', 1, :h,"
+                   " '{}'::jsonb, now())"), {"a": acct, "r": uuid7(old_ms), "ms": old_ms, "h": h})
 with engine.begin() as c:
     c.execute(text("alter table command_requests enable trigger trg_command_requests_stamp"))
 codes = []
@@ -391,7 +384,16 @@ for statement in ("delete from command_requests where account_id = :a",
     except Exception as exc:  # noqa: BLE001
         codes.append(sqlstate(exc))
 check("K1 no ledger row can be deleted, young or 8 days old", codes[:2] == ["23000", "23000"], str(codes[:2]))
-check("K2 TRUNCATE is refused", codes[2] == "23000", str(codes[2]))
+# Revision 8: command_request_resolutions references the ledger, so a plain TRUNCATE is refused even earlier
+# (0A000, referenced by a foreign key); with CASCADE it reaches the retention trigger (23000). Still refused.
+try:
+    with engine.begin() as c:
+        c.execute(text("truncate command_requests cascade"))
+    cascade_code = None
+except Exception as exc:  # noqa: BLE001
+    cascade_code = sqlstate(exc)
+check("K2 TRUNCATE is refused (plain: 0A000 foreign key, revision 8; CASCADE: 23000 retention trigger)",
+      codes[2] in ("23000", "0A000") and cascade_code == "23000", f"{codes[2]}, cascade={cascade_code}")
 
 # RT retaining rollback: deregisters only; the table and its rows stay; re-application is a no-op
 with engine.begin() as c:
@@ -453,9 +455,8 @@ def fn(sql_text, **params):
 
 def claim_fn(rid, command="dispatch.log_communication", load=LOAD_ID, hsh=h, complete=True):
     with engine.begin() as c:
-        g = latest_cert()
-        row = tuple(c.execute(text("select * from command_request_claim(:a, :r, :cmd, 1::smallint, :h, 'load', :l,"
-                                   " :g, :g)"), {"a": acct, "r": rid, "cmd": command, "h": hsh, "l": load, "g": g}).one())
+        row = tuple(c.execute(text("select * from command_request_claim(:a, :r, :cmd, 1::smallint, :h, 'load', :l)"),
+                              {"a": acct, "r": rid, "cmd": command, "h": hsh, "l": load}).one())
         if row[0] == "claimed" and complete:
             c.execute(text("update command_requests set result = '{\"n\": 1}'::jsonb, completed_at = clock_timestamp()"
                            " where id = :i"), {"i": row[1]})
@@ -471,13 +472,11 @@ def claim_err(rid, **kw):
 
 
 def close_fn(rid, command="dispatch.log_communication", load=LOAD_ID):
-    return fn("select * from command_request_close(:a, :r, :cmd, 'load', :l, :g, :g)", a=acct, r=rid, cmd=command,
-              l=load, g=latest_cert())
+    return fn("select * from command_request_close(:a, :r, :cmd, 'load', :l)", a=acct, r=rid, cmd=command, l=load)
 
 
 def lookup_fn(rid, command="dispatch.log_communication", load=LOAD_ID):
-    return fn("select * from command_request_lookup(:a, :r, :cmd, 'load', :l, :g, :g)", a=acct, r=rid, cmd=command,
-              l=load, g=latest_cert())
+    return fn("select * from command_request_lookup(:a, :r, :cmd, 'load', :l)", a=acct, r=rid, cmd=command, l=load)
 
 
 rid_i = uuid7()
@@ -530,9 +529,8 @@ for name, close_cmd, commit_original, expect in (
             c.execute(text("set application_name = 'm01_closer'")); c.commit()
             try:
                 with c.begin():
-                    out["row"] = tuple(c.execute(text("select * from command_request_close(:a, :r, :cmd, 'load', :l,"
-                                                      " :g, :g)"), {"a": acct, "r": rid_x, "cmd": close_cmd,
-                                                                    "l": LOAD_ID, "g": latest_cert()}).one())
+                    out["row"] = tuple(c.execute(text("select * from command_request_close(:a, :r, :cmd, 'load', :l)"),
+                                                 {"a": acct, "r": rid_x, "cmd": close_cmd, "l": LOAD_ID}).one())
             except Exception as exc:  # noqa: BLE001
                 out["code"] = sqlstate(exc)
             c.execute(text("reset all")); c.commit()
@@ -649,8 +647,8 @@ rb = {}
 for rel, mode in modes:
     rb.setdefault(rel, set()).add(mode)
 with engine.connect() as c:
-    gone = c.execute(text("select to_regclass('command_ledger_epochs') is null"
-                          " and to_regclass('command_request_reconciliations') is null")).scalar_one()
+    gone = c.execute(text("select to_regclass('command_ledger_boundaries') is null"
+                          " and to_regclass('command_request_resolutions') is null")).scalar_one()
 check("R1 drop rollback takes ACCESS EXCLUSIVE on app_users up front (no upgrade) and removes the ledger",
       not table_exists(engine) and gone and "AccessExclusiveLock" in rb.get("app_users", set())
       and set(rb) <= {"app_users", "schema_migrations"},
@@ -659,74 +657,47 @@ with engine.begin() as c:
     c.exec_driver_sql(FORWARD)
 check("R2 re-application after the drop rollback succeeds", table_exists(engine))
 
-# G1-G13 revision 6: continuity segments, recovery boundaries and operator reconciliation.
-# The ledger was just dropped and re-created (R1, R2): rid_i had a committed row before.
-def trust():
+
+# ---------------------------------------------------------------------------------------------- revision 8
+# B1-B11: recovery boundary, supported restoration, maintenance isolation, authorized resolution, time rule.
+# The ledger was just dropped and re-created (R1, R2): rid_i had a committed row before the drop.
+with engine.begin() as c:
+    mgr = c.execute(text("insert into app_users (email, display_name, password_hash, role) values"
+                         " ('manager@example.test', 'Manager', 'x', 'manager') returning id")).scalar_one()
+    admin = c.execute(text("insert into app_users (email, display_name, password_hash, role) values"
+                           " ('admin@example.test', 'Admin', 'x', 'admin') returning id")).scalar_one()
+    gone_mgr = c.execute(text("insert into app_users (email, display_name, password_hash, role, is_active) values"
+                              " ('former@example.test', 'Former', 'x', 'manager', false) returning id")).scalar_one()
+
+
+def rows_for(rid):
     with engine.connect() as c:
-        return tuple(c.execute(text("select * from command_ledger_trust()")).one())
+        return c.execute(text("select count(*) from command_requests where request_id = :r"), {"r": rid}).scalar_one()
 
 
-def certify(reason, expected, note="validator"):
-    return fn("select * from command_ledger_certify(:a, :reason, :note, :g)", a=acct, reason=reason, note=note,
-              g=expected)
+def boundaries():
+    with engine.connect() as c:
+        return c.execute(text("select reason, recorded_by, recorded_at from command_ledger_boundaries order by id")).all()
 
 
-CUR = object()  # "the current generation": what an up-to-date client and deployment send
+def latest_boundary():
+    with engine.connect() as c:
+        return c.execute(text("select max(recorded_at) from command_ledger_boundaries")).scalar_one()
 
 
-def cur(value):
-    return latest_cert() if value is CUR else value
+def record(operator, reason="restore", note="validator"):
+    return fn("select * from command_ledger_record_boundary(:o, :r, :n)", o=operator, r=reason, n=note)
 
 
-def gen_claim_err(rid, gen=CUR, marker=CUR, **kw):
-    try:
-        with engine.begin() as c:
-            row = tuple(c.execute(text("select * from command_request_claim(:a, :r, :cmd, 1::smallint, :h, 'load', :l,"
-                                       " :g, :m)"),
-                                  {"a": acct, "r": rid, "cmd": kw.get("command", "dispatch.log_communication"),
-                                   "h": h, "l": kw.get("load", LOAD_ID), "g": cur(gen), "m": cur(marker)}).one())
-            if row[0] == "claimed":
-                c.execute(text("update command_requests set result = '{\"n\": 2}'::jsonb, completed_at = clock_timestamp()"
-                               " where id = :i"), {"i": row[1]})
-            return row[0]
-    except Exception as exc:  # noqa: BLE001
-        return sqlstate(exc)
-
-
-def g_close(rid, gen=CUR, command="dispatch.log_communication", marker=CUR):
-    row, code = fn("select * from command_request_close(:a, :r, :cmd, 'load', :l, :g, :m)", a=acct, r=rid, cmd=command,
-                   l=LOAD_ID, g=cur(gen), m=cur(marker))
+def resolve(resolver, rid, resolution, evidence="provider log checked", command="dispatch.log_communication"):
+    row, code = fn("select * from command_request_resolve(:u, :a, :r, :cmd, 'load', :l, :res, :ev)", u=resolver,
+                   a=acct, r=rid, cmd=command, l=LOAD_ID, res=resolution, ev=evidence)
     return row or code
 
 
-def g_lookup(rid, gen=CUR, command="dispatch.log_communication", marker=CUR):
-    row, code = fn("select * from command_request_lookup(:a, :r, :cmd, 'load', :l, :g, :m)", a=acct, r=rid, cmd=command,
-                   l=LOAD_ID, g=cur(gen), m=cur(marker))
-    return row or code
-
-
-def g_report(rid, gen=CUR, command="dispatch.log_communication", marker=CUR):
-    row, code = fn("select * from command_request_report_unverifiable(:a, :r, :cmd, 'load', :l, :g, :m)", a=acct,
-                   r=rid, cmd=command, l=LOAD_ID, g=cur(gen), m=cur(marker))
-    return row or code
-
-
-def g_reconcile(rid, resolution, evidence="provider console checked", command="dispatch.log_communication",
-                marker=CUR):
-    row, code = fn("select * from command_request_reconcile(:op, :a, :r, :cmd, 'load', :l, :res, :ev, :m)", op=other,
-                   a=acct, r=rid, cmd=command, l=LOAD_ID, res=resolution, ev=evidence, m=cur(marker))
-    return row or code
-
-
-def raw_insert_err(rid):
-    try:
-        with engine.begin() as c:
-            c.execute(text("insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, command,"
-                           " hash_version, request_hash, result, completed_at) values ('load', 1, :a, :r,"
-                           " 'dispatch.log_communication', 1, :h, '{}'::jsonb, now())"), {"a": acct, "r": rid, "h": h})
-        return None
-    except Exception as exc:  # noqa: BLE001
-        return sqlstate(exc)
+def state(result):
+    row, code = result
+    return row[0] if row else code
 
 
 def statement_err(sql_text, **params):
@@ -738,88 +709,245 @@ def statement_err(sql_text, **params):
         return sqlstate(exc)
 
 
-# G1 missing generation: a re-created ledger has no certification; nothing is written, reads still answer
-fresh = uuid7()
-g1 = {"trust": trust()[0], "claim": gen_claim_err(fresh), "close": g_close(fresh), "report": g_report(fresh),
-      "reconcile": g_reconcile(fresh, "not_executed"), "raw": raw_insert_err(fresh),
-      "lookup_old": g_lookup(rid_i), "lookup_new": g_lookup(fresh)}
-check("G1 no certification (ledger re-created): claim, close, report, reconcile and raw inserts refused (P4E08);"
-      " lookup answers 'unverifiable', even for an id that had a row before the drop",
-      g1 == {"trust": "uncertified_missing", "claim": "P4E08", "close": "P4E08", "report": "P4E08",
-             "reconcile": "P4E08", "raw": "P4E08", "lookup_old": ("unverifiable", None),
-             "lookup_new": ("unverifiable", None)}, json.dumps(g1, default=str))
+def after_boundary_id(offset_ms=1):
+    """An id issued at or after the latest boundary + 5 minutes (and never more than 5 minutes ahead of now)."""
+    target = int((latest_boundary().timestamp() + 300) * 1000) + offset_ms
+    while int(time.time() * 1000) + 299_000 < target:     # stay inside the 5-minute admission skew
+        time.sleep(0.05)
+    return uuid7(max(target, int(time.time() * 1000)))
 
-# G2 certification: atomic, stamped by the server, and refused against a stale view
-interrupted = engine.connect(); itx = interrupted.begin()
-interrupted.execute(text("select * from command_ledger_certify(:a, 'ledger_recreated', 'interrupted', null)"), {"a": acct})
-itx.rollback(); interrupted.close()
-after_interrupt = trust()[0]
-stale = certify("ledger_recreated", uuid.uuid4())
-g2, _ = certify("ledger_recreated", None, note="drop rollback R1 then re-application R2")
+
+# B1 the migration records the first boundary; re-running it adds none; a re-created ledger starts after it
+first = boundaries()
+with engine.begin() as c:
+    c.exec_driver_sql(FORWARD)
+rerun = boundaries()
+b1 = {"first": [(r, by) for r, by, _ in first], "rerun_count": len(rerun),
+      "recent": abs(first[0][2].timestamp() - time.time()) < 120 if first else False,
+      "old_id_claim": claim_err(rid_i), "old_id_rows": rows_for(rid_i), "old_id_lookup": state(lookup_fn(rid_i)),
+      "old_id_close": state(close_fn(rid_i)), "old_id_claim_after_close": claim_err(rid_i)}
+check("B1 M12: the migration records the first boundary (ledger_created, no recorder) and re-running it adds none;"
+      " after a drop and re-creation an id that ran before is refused (P4E07, no row), looks up as"
+      " outcome_unknown, and close blocks it as outcome_unknown (then P4E06)",
+      b1 == {"first": [("ledger_created", None)], "rerun_count": 1, "recent": True, "old_id_claim": "P4E07",
+             "old_id_rows": 0, "old_id_lookup": "outcome_unknown", "old_id_close": "outcome_unknown",
+             "old_id_claim_after_close": "P4E06"}, json.dumps(b1, default=str))
+
+# B2 exact boundary equality: issued at boundary + 5 min is after; 1 ms earlier is before
+exact = set_boundary("date_trunc('milliseconds', clock_timestamp()) - interval '10 seconds'")
+edge_ms = int(round(exact.timestamp() * 1000)) + 300_000
+at_edge, before_edge, past_edge = uuid7(edge_ms), uuid7(edge_ms - 1), uuid7(edge_ms + 1)
 with engine.connect() as c:
-    stamped = c.execute(text(
-        "select e.certified_at > now() - interval '1 minute' and (e.system_identifier, e.timeline, e.database_oid,"
-        " e.server_started_at, e.ledger_relid, e.epochs_relid) = (select * from command_ledger_fingerprint())"
-        " from command_ledger_epochs e order by e.seq desc limit 1")).scalar_one()
-check("G2 an interrupted certification leaves the ledger uncertified; a stale expected generation is refused"
-      " (P4E10); a certification is stamped with the server's own clock and fingerprint",
-      after_interrupt == "uncertified_missing" and stale[1] == "P4E10" and g2 is not None and stamped
-      and trust()[0] == "trusted", f"{after_interrupt}, {stale}, {stamped}")
-gen2, certified_at, accepting_from = g2
+    classified = c.execute(text("select command_request_before_boundary(:a), command_request_before_boundary(:b),"
+                                " command_request_before_boundary(:c)"),
+                           {"a": at_edge, "b": before_edge, "c": past_edge}).one()
+b2 = {"exact_ms_boundary": exact.microsecond % 1000 == 0, "classified": tuple(classified),
+      "lookup_at": state(lookup_fn(at_edge)), "lookup_before": state(lookup_fn(before_edge)),
+      "claim_before": claim_err(before_edge), "rows_before": rows_for(before_edge),
+      "claim_at": claim_err(at_edge), "claim_past": claim_err(past_edge),
+      "close_before": state(close_fn(before_edge))}
+check("B2 exact boundary equality: issued exactly at boundary + 5 min is after it (claims, lookup no_record);"
+      " 1 ms earlier is before it (claim P4E07 with no row, lookup and close outcome_unknown)",
+      b2 == {"exact_ms_boundary": True, "classified": (False, True, False), "lookup_at": "no_record",
+             "lookup_before": "outcome_unknown", "claim_before": "P4E07", "rows_before": 0, "claim_at": None,
+             "claim_past": None, "close_before": "outcome_unknown"}, json.dumps(b2, default=str))
+fresh_after = after_boundary_id(10)
+check("B2b an id from after the boundary with no row: lookup no_record (not proof), close 'closed' (definitive),"
+      " then P4E06", state(lookup_fn(fresh_after)) == "no_record" and state(close_fn(fresh_after)) == "closed"
+      and claim_err(fresh_after) == "P4E06")
 
-# G3 the boundary is exact: issued before certification + 5 min is unverifiable, from it on is in the segment
-boundary_ms = int(accepting_from.timestamp() * 1000)
-if boundary_ms / 1000 < accepting_from.timestamp():
-    boundary_ms += 1
-before_b, at_b = uuid7(boundary_ms - 1), uuid7(boundary_ms)
-with engine.connect() as c:
-    states = c.execute(text("select command_request_continuity(:x, :g, :g), command_request_continuity(:y, :g, :g)"),
-                       {"x": before_b, "y": at_b, "g": gen2}).one()
-pre_cert = uuid7(int((certified_at.timestamp() - 1) * 1000))
-check("G3 boundary exact to the millisecond; an id issued before certification is never executed or closed (P4E07)"
-      " and leaves no row; an id issued at the boundary executes",
-      tuple(states) == ("unverifiable", "in_segment") and gen_claim_err(pre_cert) == "P4E07"
-      and g_close(pre_cert) == "P4E07" and raw_insert_err(pre_cert) == "P4E07"
-      and g_lookup(pre_cert) == ("unverifiable", None) and gen_claim_err(at_b) == "claimed",
-      str(tuple(states)))
-check("G4 the old id after drop and re-creation: never re-executed or closed, only reportable",
-      gen_claim_err(rid_i) == "P4E07" and g_close(rid_i) == "P4E07" and g_report(rid_i)[0] == "reported")
+# B3 recording a boundary: authorized, server-stamped, append-only
+b3 = {"dispatcher": record(acct)[1], "inactive_manager": record(gone_mgr)[1],
+      "creation_reason_by_person": record(mgr, reason="ledger_created")[1],
+      "blank_note": record(mgr, note=" ")[1], "unknown_reason": record(mgr, reason="whim")[1]}
+before_rec = time.time()
+row, code = record(admin, reason="ledger_repair", note="validator: repair")
+b3["admin"] = code
+b3["stamped_now"] = bool(row) and abs(row[1].timestamp() - before_rec) < 5 and row[2] == row[1] + timedelta(minutes=5)
+with engine.begin() as c:
+    c.execute(text("insert into command_ledger_boundaries (recorded_at, reason, recorded_by, note) values"
+                   " (now() - interval '30 days', 'restore', :m, 'backdated attempt')"), {"m": mgr})
+b3["backdate_ignored"] = abs(latest_boundary().timestamp() - time.time()) < 5
+b3["update"] = statement_err("update command_ledger_boundaries set note = 'x'")
+b3["delete"] = statement_err("delete from command_ledger_boundaries")
+b3["truncate"] = statement_err("truncate command_ledger_boundaries")
+check("B3 only an active manager or administrator records a boundary (P4E14 otherwise); ledger_created is the"
+      " migration's own (23514); a note is required; recorded_at is the server clock whatever the caller"
+      " sends; boundaries are append-only (23000)",
+      b3 == {"dispatcher": "P4E14", "inactive_manager": "P4E14", "creation_reason_by_person": "23514",
+             "blank_note": "23514", "unknown_reason": "23514", "admin": None, "stamped_now": True,
+             "backdate_ignored": True, "update": "23000", "delete": "23000", "truncate": "23000"},
+      json.dumps(b3, default=str))
 
-# G5 a client generation from another or an unknown segment makes an in-segment id unverifiable
-seg_id = uuid7(boundary_ms + 5)
-check("G5 client generation: unknown or other generation -> P4E07 / 'unverifiable'; none -> P4E12 (revision 7);"
-      " the current one executes",
-      gen_claim_err(seg_id, gen=uuid.uuid4()) == "P4E07" and g_close(seg_id, gen=uuid.uuid4()) == "P4E07"
-      and g_lookup(seg_id, gen=uuid.uuid4()) == ("unverifiable", None) and gen_claim_err(seg_id, gen=gen2) == "claimed"
-      and gen_claim_err(uuid7(boundary_ms + 6), gen=None) == "P4E12")
-
-# G6 certifications are append-only; a regressed clock cannot certify
-codes = [statement_err("update command_ledger_epochs set note = 'x'"),
-         statement_err("delete from command_ledger_epochs"), statement_err("truncate command_ledger_epochs cascade")]
-with engine.connect() as c:
-    tx = c.begin()
-    c.execute(text("alter table command_ledger_epochs disable trigger trg_command_ledger_epochs_stamp"))
-    ahead = c.execute(text("insert into command_ledger_epochs (generation, reason, certified_by, certified_at, note,"
-                           " system_identifier, timeline, database_oid, server_started_at, ledger_relid, epochs_relid)"
-                           " select gen_random_uuid(), 'maintenance', :a, now() + interval '1 hour', 'clock ahead', f.*"
-                           " from command_ledger_fingerprint() f returning generation"), {"a": acct}).scalar_one()
-    c.execute(text("alter table command_ledger_epochs enable trigger trg_command_ledger_epochs_stamp"))
-    try:
-        c.execute(text("select * from command_ledger_invalidate(:a, 'maintenance', 'behind', :g)"), {"a": acct, "g": ahead})
-        regress = None
-    except Exception as exc:  # noqa: BLE001
-        regress = sqlstate(exc)
-    tx.rollback()
-check("G6 certifications cannot be updated, deleted or truncated (23000); certifying or invalidating on a clock"
-      " behind the ledger is refused (P4E09)", codes == ["23000", "23000", "23000"] and regress == "P4E09", f"{codes}, {regress}")
-
-
-# G7 a real server restart (no data lost) is a boundary: writes stop until certified, surviving rows still replay
-def server_bin_and_data():
+# B4 clock regression: a boundary is never recorded on a clock behind the ledger
+codes = {}
+for label, setup in (("behind_boundary", "insert into command_ledger_boundaries (recorded_at, reason, note) values"
+                                         " (now() + interval '1 hour', 'ledger_created', 'clock ahead')"),
+                     ("behind_admission", "insert into command_requests (aggregate_type, aggregate_id, account_id,"
+                                          " request_id, issued_at, created_at, command, kind, result, completed_at)"
+                                          " values ('load', 1, :a, :r, now(), now() + interval '1 hour',"
+                                          " 'dispatch.log_communication', 'closed', '{\"closed\": true}', now())")):
     with engine.connect() as c:
-        data = c.execute(text("show data_directory")).scalar_one()
-    pid = open(os.path.join(data, "postmaster.pid")).readline().strip()
-    return os.path.dirname(os.readlink(f"/proc/{pid}/exe")), data
+        tx = c.begin()
+        c.execute(text("set local session_replication_role = replica"))
+        c.execute(text(setup), {"a": acct, "r": uuid7()})
+        c.execute(text("set local session_replication_role = origin"))
+        try:
+            c.execute(text("select * from command_ledger_record_boundary(:o, 'restore', 'regressed')"), {"o": mgr})
+            codes[label] = None
+        except Exception as exc:  # noqa: BLE001
+            codes[label] = sqlstate(exc)
+        tx.rollback()
+check("B4 clock regression: recording a boundary on a clock behind the latest boundary or the latest admission"
+      " is refused (P4E09)", codes == {"behind_boundary": "P4E09", "behind_admission": "P4E09"}, str(codes))
+
+# B5 maintenance isolation: never with a governed transaction in flight; the boundary keeps new ones out
+in_flight = engine.connect(); ftx = in_flight.begin()
+in_flight.execute(text("select * from command_request_claim(:a, :r, 'dispatch.log_communication', 1::smallint, :h,"
+                       " 'load', :l)"), {"a": acct, "r": after_boundary_id(20), "h": h, "l": LOAD_ID})
+try:
+    with engine.begin() as c:
+        c.execute(text("select * from command_ledger_record_boundary(:o, 'restore', 'busy')"), {"o": mgr})
+    busy = (None, None)
+except Exception as exc:  # noqa: BLE001
+    busy = (sqlstate(exc), "maintenance_isolation_incomplete" in str(exc))
+with engine.connect() as c:
+    pid = in_flight.execute(text("select pg_backend_pid()")).scalar_one()
+    c.execute(text("select pg_terminate_backend(:p)"), {"p": pid}); c.commit()
+try:
+    in_flight.close()
+except Exception:  # noqa: BLE001
+    pass
+time.sleep(0.2)
+terminated_then = record(mgr, note="after terminating the stale session")[1]
+boundary_tx = engine.connect(); btx = boundary_tx.begin()
+waiting_id = after_boundary_id(30)            # issued after the current boundary, before the one about to commit
+boundary_tx.execute(text("select * from command_ledger_record_boundary(:o, 'restore', 'isolation')"), {"o": mgr})
+out = {}
+
+
+def late_claim():
+    with engine.connect() as c:
+        c.execute(text("set application_name = 'm01_late_claim'")); c.commit()
+        try:
+            with c.begin():
+                c.execute(text("select * from command_request_claim(:a, :r, 'dispatch.log_communication',"
+                               " 1::smallint, :h, 'load', :l)"), {"a": acct, "r": waiting_id, "h": h, "l": LOAD_ID})
+            out["code"] = None
+        except Exception as exc:  # noqa: BLE001
+            out["code"] = sqlstate(exc)
+        c.execute(text("reset all")); c.commit()
+
+
+t = threading.Thread(target=late_claim); t.start()
+waited = False
+for _ in range(300):
+    with engine.connect() as c:
+        if c.execute(text("select count(*) from pg_stat_activity where application_name = 'm01_late_claim'"
+                          " and wait_event_type = 'Lock'")).scalar_one():
+            waited = True; break
+    time.sleep(0.01)
+btx.commit(); boundary_tx.close(); t.join(30)
+check("B5 maintenance isolation: recording a boundary with a governed transaction in flight is refused (55P03,"
+      " maintenance_isolation_incomplete); after the stale session is terminated it succeeds; a claim arriving"
+      " while the boundary is being recorded waits for it and is then refused as before-boundary (P4E07)",
+      busy == ("55P03", True) and terminated_then is None and waited and out.get("code") == "P4E07" and rows_for(waiting_id) == 0,
+      f"busy={busy}, after_terminate={terminated_then}, waited={waited}, late_claim={out}")
+
+# B6 authorized, audited resolution of an unknown outcome
+unknown_id = uuid7(ms_ago(60))                 # issued before the latest boundary
+close_fn(unknown_id)
+committed_id = after_boundary_id(40)
+claim_fn(committed_id)
+closed_id = after_boundary_id(41)
+close_fn(closed_id)
+b6 = {"dispatcher": resolve(acct, unknown_id, "not_executed"), "inactive": resolve(gone_mgr, unknown_id, "not_executed"),
+      "other_identity": resolve(mgr, unknown_id, "not_executed", command="documents.attach"),
+      "committed_row": resolve(mgr, committed_id, "executed"), "post_boundary_close": resolve(mgr, closed_id, "executed"),
+      "no_row": resolve(mgr, uuid7(ms_ago(90)), "executed"), "blank_evidence": resolve(mgr, unknown_id, "executed", " "),
+      "bad_value": resolve(mgr, unknown_id, "maybe")}
+first_res = resolve(mgr, unknown_id, "not_executed", "driver confirmed no message")
+second_res = resolve(admin, unknown_id, "executed")
+b6.update({"first": (first_res[0], first_res[1].get("resolution")),
+           "second": (second_res[0], second_res[1].get("resolution")),
+           "update": statement_err("update command_request_resolutions set resolution = 'executed'"),
+           "delete": statement_err("delete from command_request_resolutions"),
+           "claim_after": claim_err(unknown_id), "lookup_after": lookup_fn(unknown_id)[0][0],
+           "close_after": close_fn(unknown_id)[0][0]})
+with engine.connect() as c:
+    audit = c.execute(text("select r.resolved_by = :m and r.evidence = 'driver confirmed no message'"
+                           " and r.resolved_at is not null from command_request_resolutions r"
+                           " join command_requests cr on cr.id = r.ledger_id where cr.request_id = :r"),
+                      {"m": mgr, "r": unknown_id}).scalar_one()
+check("B6 SD4: only an active manager or administrator resolves (P4E14); only an outcome_unknown block can be"
+      " resolved (P4E15), for the same identity (P4E05), with evidence (23514); the resolution is recorded once"
+      " with who, when and evidence (already_resolved; 23000 on change or delete); the id stays blocked (P4E06)",
+      b6 == {"dispatcher": "P4E14", "inactive": "P4E14", "other_identity": "P4E05", "committed_row": "P4E15",
+             "post_boundary_close": "P4E15", "no_row": "P4E15", "blank_evidence": "23514", "bad_value": "23514",
+             "first": ("resolved", "not_executed"), "second": ("already_resolved", "not_executed"),
+             "update": "23000", "delete": "23000", "claim_after": "P4E06", "lookup_after": "resolved",
+             "close_after": "resolved"} and audit, json.dumps(b6, default=str))
+
+
+# B7/B8 restoration. In-place: a privileged data restore into the same tables. Copy: CREATE DATABASE ... TEMPLATE
+# then DROP and RENAME. Logical: pg_dump, then pg_restore --clean (where a matching pg_dump is installed).
+def backup_in_place():
+    with engine.begin() as c:
+        c.execute(text("drop schema if exists m01_backup cascade; create schema m01_backup"))
+        for t_ in ("command_ledger_boundaries", "command_requests", "command_request_resolutions"):
+            c.execute(text(f"create table m01_backup.{t_} as select * from {t_}"))
+
+
+def restore_in_place():
+    with engine.begin() as c:
+        c.execute(text("set local session_replication_role = replica"))
+        c.execute(text("truncate command_request_resolutions, command_requests, command_ledger_boundaries"))
+        for t_ in ("command_ledger_boundaries", "command_requests", "command_request_resolutions"):
+            c.execute(text(f"insert into {t_} overriding system value select * from m01_backup.{t_}"))
+        c.execute(text("drop schema m01_backup cascade"))
+
+
+# B11 (measured limit, before B7): the same in-place restore WITHOUT recording a boundary is not detected
+limit_lost = after_boundary_id(50)
+backup_in_place()
+claim_fn(limit_lost)
+restore_in_place()
+limit_close = state(close_fn(limit_lost))
+print(f"NOTE B11 stated limit (unsupported, ungoverned restoration): after an in-place restore with no boundary"
+      f" recorded, close of a request that ran answers {limit_close!r}")
+limit_check = limit_close == "closed"
+
+kept_b, lost_b = after_boundary_id(60), after_boundary_id(61)
+claim_fn(kept_b)
+backup_in_place()
+claim_fn(lost_b)                                   # runs after the backup: lost by the restore
+restore_in_place()                                 # deployments, workers and scheduled jobs stopped (procedure)
+rec_row, rec_code = record(mgr, note="validator in-place restore")
+b7 = {"recorded": rec_code, "claim_lost": claim_err(lost_b), "rows_lost": rows_for(lost_b),
+      "lookup_lost": state(lookup_fn(lost_b)), "close_lost": state(close_fn(lost_b)), "replay_kept": claim_fn(kept_b)[0],
+      "resolve_lost": state((resolve(mgr, lost_b, "executed", "message SID in provider log"), None)),
+      "claim_after": claim_err(lost_b)}
+b7["resolve_lost"] = b7["resolve_lost"][0] if isinstance(b7["resolve_lost"], tuple) else b7["resolve_lost"]
+check("B7 M13 supported in-place restore (procedure: everything stopped, restore, record boundary): the request lost"
+      " with the restored history is never re-executed (P4E07, no row) and never reported as not executed (close"
+      " outcome_unknown); the surviving one replays; a manager records 'executed'",
+      rec_code is None and b7 == {"recorded": None, "claim_lost": "P4E07", "rows_lost": 0,
+                                  "lookup_lost": "outcome_unknown", "close_lost": "outcome_unknown",
+                                  "replay_kept": "replay", "resolve_lost": "resolved", "claim_after": "P4E06"},
+      json.dumps(b7, default=str))
+
+admin_engine = create_engine(URL.rsplit("/", 1)[0] + "/postgres", isolation_level="AUTOCOMMIT")
+db_name = URL.rsplit("/", 1)[1]
+with engine.connect() as c:
+    server_major = c.execute(text("select current_setting('server_version_num')::int / 10000")).scalar_one()
+    datadir = c.execute(text("show data_directory")).scalar_one()
+pid_file = open(os.path.join(datadir, "postmaster.pid")).readline().strip()
+pgbin = os.path.dirname(os.readlink(f"/proc/{pid_file}/exe"))
+dump_tool = next((d for d in (pgbin, f"/usr/lib/postgresql/{server_major}/bin")
+                  if os.path.exists(os.path.join(d, "pg_restore"))), None)
+methods = ["copy"] + (["logical"] if dump_tool else [])
+if not dump_tool:
+    print(f"NOTE B8 logical restore not run: no pg_dump {server_major} installed (copy restore covers B8)")
 
 
 def as_postgres(*argv):
@@ -827,315 +955,71 @@ def as_postgres(*argv):
                           timeout=120)
 
 
-committed_a, unresolved_b = uuid7(boundary_ms + 10), uuid7(boundary_ms + 11)
-claim_a = gen_claim_err(committed_a, gen=gen2)
-pgbin, datadir = server_bin_and_data()
-engine.dispose()
-restarted = as_postgres(f"{pgbin}/pg_ctl", "-D", datadir, "-l", os.path.join(os.path.dirname(datadir), "log"),
-                        "-m", "fast", "-w", "restart")
-engine.dispose()
-g7 = {"restart": restarted.returncode, "trust": trust()[0], "claim_new": gen_claim_err(uuid7(), gen=gen2),
-      "lookup_a": g_lookup(committed_a, gen=gen2)[0], "lookup_b": g_lookup(unresolved_b, gen=gen2)}
-g7c, _ = certify("restart", gen2, note="validator server restart")
-gen3 = g7c[0] if g7c else None
-g7.update({"replay_a": gen_claim_err(committed_a, gen=gen2), "claim_b": gen_claim_err(unresolved_b, gen=gen2),
-           "close_b": g_close(unresolved_b, gen=gen2), "report_b": g_report(unresolved_b, gen=gen2)[0],
-           "reconcile_b": g_reconcile(unresolved_b, "not_executed", evidence="driver confirmed no message")[0]})
-g7.update({"after_claim_b": gen_claim_err(unresolved_b, gen=gen2), "after_close_b": g_close(unresolved_b, gen=gen2),
-           "after_lookup_b": g_lookup(unresolved_b, gen=gen2)})
-check("G7 server restart: uncertified until certified (P4E08), committed rows readable; after certification the"
-      " committed id replays, the unresolved id is P4E07 for claim and close, is reported, and an operator's"
-      " 'not_executed' closes it for good (P4E06, 'reconciled')",
-      claim_a == "claimed" and g7["restart"] == 0 and g7["trust"] == "uncertified_boundary"
-      and g7["claim_new"] == "P4E08" and g7["lookup_a"] == "committed" and g7["lookup_b"] == ("unverifiable", None)
-      and gen3 is not None and g7["replay_a"] == "replay" and g7["claim_b"] == "P4E07" and g7["close_b"] == "P4E07"
-      and g7["report_b"] == "reported" and g7["reconcile_b"] == "reconciled" and g7["after_claim_b"] == "P4E06"
-      and g7["after_close_b"][0] == "reconciled" and g7["after_close_b"][1]["reconciled"] == "not_executed"
-      and g7["after_lookup_b"][0] == "reconciled", json.dumps(g7, default=str))
-
-# G8 restoration to an earlier backup: history after the backup is lost. Two restore methods:
-#   copy   - CREATE DATABASE ... TEMPLATE as the backup, then DROP and RENAME it back (a file-level
-#            copy of the database: same relation OIDs, new database OID)
-#   logical - pg_dump, then pg_restore --clean into the same database (new relation OIDs); run only
-#            where a pg_dump of the server's major version is installed
-admin = create_engine(URL.rsplit("/", 1)[0] + "/postgres", isolation_level="AUTOCOMMIT")
-db_name = URL.rsplit("/", 1)[1]
-with engine.connect() as c:
-    server_major = c.execute(text("select current_setting('server_version_num')::int / 10000")).scalar_one()
-dump_tool = next((d for d in (pgbin, f"/usr/lib/postgresql/{server_major}/bin")
-                  if os.path.exists(os.path.join(d, "pg_restore"))), None)
-methods = ["copy"] + (["logical"] if dump_tool else [])
-if not dump_tool:
-    print(f"NOTE G8 logical restore not run: no pg_dump {server_major} installed (copy restore covers G8)")
-
-
-def take_backup(method):
+for method in methods:
+    kept_c, lost_c = after_boundary_id(70), after_boundary_id(71)
+    claim_fn(kept_c)
     engine.dispose()
     if method == "copy":
-        with admin.connect() as c:
+        with admin_engine.connect() as c:
+            # Maintenance isolation: end every remaining session before the backup copy.
+            c.execute(text("select pg_terminate_backend(pid) from pg_stat_activity where datname = :d"
+                           " and pid <> pg_backend_pid()"), {"d": db_name})
+            time.sleep(0.2)
             c.exec_driver_sql(f"create database m01_backup template {db_name}")
-        return None
-    dump = os.path.join(os.path.dirname(datadir), "m01_backup.dump")
-    done = as_postgres(f"{dump_tool}/pg_dump", "-Fc", "-f", dump, f"'{URL}'")
-    assert done.returncode == 0, done.stderr[-300:].replace(URL, "<url>")
-    return dump
-
-
-def restore_backup(method, dump):
+    else:
+        dump = os.path.join(os.path.dirname(datadir), "m01_backup.dump")
+        assert as_postgres(f"{dump_tool}/pg_dump", "-Fc", "-f", dump, f"'{URL}'").returncode == 0
+    claim_fn(lost_c)
     engine.dispose()
     if method == "copy":
-        with admin.connect() as c:
+        with admin_engine.connect() as c:
             c.exec_driver_sql(f"drop database {db_name} with (force)")
             c.exec_driver_sql(f"alter database m01_backup rename to {db_name}")
-        return 0
-    done = as_postgres(f"{dump_tool}/pg_restore", "--clean", "--if-exists", "-d", f"'{URL}'", dump)
-    os.remove(dump)
-    if done.returncode:
-        print("   restore:", done.stderr[-300:].replace(URL, "<url>"))
-    return done.returncode
+        restored = 0
+    else:
+        done = as_postgres(f"{dump_tool}/pg_restore", "--clean", "--if-exists", "-d", f"'{URL}'", dump)
+        os.remove(dump)
+        restored = done.returncode
+    engine.dispose()
+    rec_row, rec_code = record(mgr, note=f"validator {method} restore")
+    b8 = {"restored": restored, "recorded": rec_code, "claim_lost": claim_err(lost_c), "rows_lost": rows_for(lost_c),
+          "close_lost": state(close_fn(lost_c)), "replay_kept": claim_fn(kept_c)[0]}
+    check(f"B8 M13 supported {method} restore with a boundary recorded: the lost request is never re-executed"
+          " (P4E07) or reported as not executed (outcome_unknown); the surviving one replays",
+          b8 == {"restored": 0, "recorded": None, "claim_lost": "P4E07", "rows_lost": 0, "close_lost": "outcome_unknown",
+                 "replay_kept": "replay"}, json.dumps(b8, default=str))
+admin_engine.dispose()
 
-
-current_gen = gen3
-for method in methods:
-    with engine.connect() as c:
-        accepting = c.execute(text("select accepting_from from command_ledger_trust()")).scalar_one()
-    base_ms = int(accepting.timestamp() * 1000) + 1
-    kept_c, lost_d = uuid7(base_ms + 1), uuid7(base_ms + 2)
-    claim_c = gen_claim_err(kept_c, gen=current_gen)
-    dump = take_backup(method)
-    claim_d = gen_claim_err(lost_d, gen=current_gen)             # executed after the backup: will be lost
-    restored = restore_backup(method, dump)
-    g8 = {"restore": restored, "trust": trust()[0],
-          "lookup_c": g_lookup(kept_c, gen=current_gen)[0], "lookup_d": g_lookup(lost_d, gen=current_gen),
-          "claim_d": gen_claim_err(lost_d, gen=current_gen)}
-    with engine.connect() as c:
-        restored_gen = c.execute(text("select generation from command_ledger_epochs order by seq desc limit 1")).scalar_one()
-    g8c, _ = certify("restore", restored_gen, note=f"validator {method} restore")
-    g8.update({"certified": g8c is not None, "replay_c": gen_claim_err(kept_c, gen=current_gen),
-               "retry_d": gen_claim_err(lost_d, gen=current_gen), "close_d": g_close(lost_d, gen=current_gen),
-               "report_d": g_report(lost_d, gen=current_gen)[0],
-               "reconcile_d": g_reconcile(lost_d, "executed", evidence="message SID in provider log")[0],
-               "after_d": gen_claim_err(lost_d, gen=current_gen), "lookup_after_d": g_lookup(lost_d, gen=current_gen)})
-    check(f"G8 {method} restore to an earlier backup: the restored certification no longer matches (uncertified),"
-          " the lost request is never re-executed or closed, the surviving one replays, and an operator's"
-          " 'executed' is returned to the client without a second execution",
-          claim_c == "claimed" and claim_d == "claimed" and g8["restore"] == 0
-          and g8["trust"] == "uncertified_boundary" and g8["lookup_c"] == "committed"
-          and g8["lookup_d"] == ("unverifiable", None) and g8["claim_d"] == "P4E08" and g8["certified"]
-          and g8["replay_c"] == "replay" and g8["retry_d"] == "P4E07" and g8["close_d"] == "P4E07"
-          and g8["report_d"] == "reported" and g8["reconcile_d"] == "reconciled" and g8["after_d"] == "P4E06"
-          and g8["lookup_after_d"][1]["reconciled"] == "executed", json.dumps(g8, default=str))
-    current_gen = g8c[0] if g8c else None
-    boundary4 = int(g8c[2].timestamp() * 1000) + 1 if g8c else 0
-admin.dispose()
-gen4 = current_gen
-
-# G9 reconciliation is identity-checked and written once
-rec_id = uuid7(int(time.time() * 1000) - 3 * 86400 * 1000)          # issued before every segment: unverifiable
-first_report = g_report(rec_id)
-g9 = {"report": first_report[0], "report_other": g_report(rec_id, command="documents.attach"),
-      "reconcile_other": g_reconcile(rec_id, "executed", command="documents.attach"),
-      "not_reported": g_reconcile(uuid7(int(time.time() * 1000) - 4 * 86400 * 1000), "executed"),
-      "no_evidence": g_reconcile(rec_id, "executed", evidence=" "),
-      "first": g_reconcile(rec_id, "executed")[0], "second": g_reconcile(rec_id, "not_executed")[0],
-      "rewrite": statement_err("update command_request_reconciliations set resolution = 'not_executed'"
-                               " where request_id = :r", r=rec_id),
-      "delete": statement_err("delete from command_request_reconciliations where request_id = :r", r=rec_id),
-      "in_segment": g_report(uuid7(boundary4 + 1))[0]}
-check("G9 reports and resolutions are identity-checked (P4E05); unreported ids cannot be resolved (P4E11);"
-      " evidence is required (22023); a resolution is written once (already_reconciled, 23000) and never"
-      " deleted; an id of the current segment is not reportable",
-      g9 == {"report": "reported", "report_other": "P4E05", "reconcile_other": "P4E05", "not_reported": "P4E11",
-             "no_evidence": "22023", "first": "reconciled", "second": "already_reconciled", "rewrite": "23000",
-             "delete": "23000", "in_segment": "no_record"}, json.dumps(g9, default=str))
-
-# G10 maintenance boundary with an original in flight: the reconciliation waits and returns the real outcome
-flight = uuid7(boundary4 + 3)
-original = engine.connect(); otx = original.begin()
-original.execute(text("select * from command_request_claim(:a, :r, 'dispatch.log_communication', 1::smallint, :h,"
-                      " 'load', :l, :g, :g)"), {"a": acct, "r": flight, "h": h, "l": LOAD_ID, "g": gen4})
-inv10, _ = fn("select * from command_ledger_invalidate(:a, 'maintenance', 'validator', :g)", a=acct, g=gen4)
-g10c, _ = certify("maintenance", inv10[0] if inv10 else None, note="validator maintenance boundary")
-flight_lookup = g_lookup(flight)
-flight_report = g_report(flight)[0]
-out = {}
-
-
-def reconciler():
-    with engine.connect() as c:
-        c.execute(text("set application_name = 'm01_reconciler'")); c.commit()
-        try:
-            with c.begin():
-                out["row"] = tuple(c.execute(text("select * from command_request_reconcile(:op, :a, :r,"
-                                                  " 'dispatch.log_communication', 'load', :l, 'not_executed', 'no SMS',"
-                                                  " :m)"), {"op": other, "a": acct, "r": flight, "l": LOAD_ID,
-                                                            "m": latest_cert()}).one())
-        except Exception as exc:  # noqa: BLE001
-            out["code"] = sqlstate(exc)
-        c.execute(text("reset all")); c.commit()
-
-
-t = threading.Thread(target=reconciler); t.start()
-waited = False
-for _ in range(500):
-    with engine.connect() as c:
-        if c.execute(text("select count(*) from pg_stat_activity where application_name = 'm01_reconciler'"
-                          " and wait_event_type = 'Lock'")).scalar_one():
-            waited = True; break
-    time.sleep(0.01)
-original.execute(text("update command_requests set result = '{\"n\": 9}'::jsonb, completed_at = clock_timestamp()"
-                      " where account_id = :a and request_id = :r"), {"a": acct, "r": flight})
-otx.commit(); original.close(); t.join(30)
-check("G10 maintenance boundary (invalidate, certify) with an original in flight: the id is unverifiable, and the operator's"
-      " 'not_executed' waits on the key, then reports the real outcome ('record_found') instead",
-      g10c is not None and flight_lookup == ("unverifiable", None) and flight_report == "reported" and waited
-      and out.get("row") == ("record_found", {"n": 9}), f"{flight_lookup}, {flight_report}, waited={waited}, {out}")
-
-
-# H1-H6 revision 7: the supported maintenance boundary and explicit generations.
-def invalidate(expected, reason="maintenance"):
-    return fn("select * from command_ledger_invalidate(:a, :reason, 'validator', :g)", a=acct, reason=reason, g=expected)
-
-
-def ledger_rows():
-    with engine.connect() as c:
-        return c.execute(text("select count(*) from command_requests")).scalar_one()
-
-
-def next_id():
-    with engine.connect() as c:
-        accepting = c.execute(text("select certified_at + interval '5 minutes' from command_ledger_epochs"
-                                   " where kind = 'certification' order by seq desc limit 1")).scalar_one()
-    return uuid7(max(int(accepting.timestamp() * 1000) + 1, int(time.time() * 1000)))
-
-
-g5 = latest_cert()
-committed_h = next_id()
-claim_h = gen_claim_err(committed_h)
-
-# H1 a new generation needs an explicit boundary: no certification while the ledger looks trusted
-check("H1 certification is refused while the ledger looks trusted (P4E13)",
-      claim_h == "claimed" and certify("maintenance", g5)[1] == "P4E13")
-
-# H2 invalidation isolates every deployment at once, whatever marker it holds; reads still work
-inv_rolled = engine.connect(); irx = inv_rolled.begin()
-inv_rolled.execute(text("select * from command_ledger_invalidate(:a, 'maintenance', 'interrupted', :g)"),
-                   {"a": acct, "g": g5})
-irx.rollback(); inv_rolled.close()
-still_trusted = trust()[0]
-inv_h, _ = invalidate(g5)
-h2 = {"interrupted_invalidation_leaves": still_trusted, "trust": trust()[0],
-      "claim": gen_claim_err(next_id(), gen=g5, marker=g5), "close": g_close(next_id(), gen=g5, marker=g5),
-      "report": g_report(next_id(), gen=g5, marker=g5), "reconcile": g_reconcile(next_id(), "executed", marker=g5),
-      "raw": raw_insert_err(next_id()), "lookup_committed": g_lookup(committed_h, gen=g5, marker=g5)[0]}
-check("H2 an interrupted invalidation changes nothing (the procedure waits for 'invalidated'); a committed"
-      " invalidation refuses claim, close, report, reconcile and direct inserts for every deployment (P4E08);"
-      " surviving rows still read",
-      h2 == {"interrupted_invalidation_leaves": "trusted", "trust": "invalidated", "claim": "P4E08",
-             "close": "P4E08", "report": "P4E08", "reconcile": "P4E08", "raw": "P4E08",
-             "lookup_committed": "committed"}, json.dumps(h2, default=str))
-
-# H3 interrupted maintenance stays closed: no certification, a rolled-back certification, a wrong marker
-time.sleep(1)
-cert_rolled = engine.connect(); crx = cert_rolled.begin()
-cert_rolled.execute(text("select * from command_ledger_certify(:a, 'maintenance', 'interrupted', :g)"),
-                    {"a": acct, "g": inv_h[0]})
-crx.rollback(); cert_rolled.close()
-h3 = {"after_wait": trust()[0], "after_rolled_back_certification": trust()[0],
-      "claim_no_marker": gen_claim_err(next_id(), gen=g5, marker=None)}
-g6c, _ = certify("maintenance", inv_h[0])
-g6 = g6c[0] if g6c else None
-h3.update({"new_generation": g6 is not None and g6 not in (g5, inv_h[0]),
-           "stale_marker": g_close(next_id(), gen=g6, marker=g5), "wrong_marker": g_close(next_id(), gen=g6,
-                                                                                         marker=uuid.uuid4()),
-           "missing_marker": gen_claim_err(next_id(), gen=g6, marker=None)})
-check("H3 interrupted maintenance fails closed: invalidated until certified, also after a rolled-back"
-      " certification; certification makes a new generation, and a deployment with a missing, stale or"
-      " mistyped marker stays refused (P4E08)",
-      h3 == {"after_wait": "invalidated", "after_rolled_back_certification": "invalidated", "claim_no_marker": "P4E08",
-             "new_generation": True, "stale_marker": "P4E08", "wrong_marker": "P4E08", "missing_marker": "P4E08"},
-      json.dumps(h3, default=str))
-
-
-# H4 a privileged in-place restore inside the supported procedure never yields a false non-execution
-def backup_in_place():
-    with engine.begin() as c:
-        c.execute(text("drop schema if exists m01_backup cascade; create schema m01_backup"))
-        for t in ("command_ledger_epochs", "command_requests", "command_request_reconciliations"):
-            c.execute(text(f"create table m01_backup.{t} as select * from {t}"))
-
-
-def restore_in_place():
-    with engine.begin() as c:
-        c.execute(text("set local session_replication_role = replica"))
-        c.execute(text("truncate command_request_reconciliations, command_requests, command_ledger_epochs"))
-        for t in ("command_ledger_epochs", "command_requests", "command_request_reconciliations"):
-            c.execute(text(f"insert into {t} overriding system value select * from m01_backup.{t}"))
-        c.execute(text("drop schema m01_backup cascade"))
-
-
+# B9 SD7 time rule (evidence for the independent validation): whatever its skew, every id admitted before a
+# boundary is classified as before it; an id issued beyond the skew bound cannot be admitted at all
+set_boundary("now() - interval '30 hours'")
+ran = []
+now_ms = int(time.time() * 1000)
+offsets = [-23 * 3600_000, -3600_000, -60_000, 0, 60_000, 240_000, 299_000, 299_900] + \
+          [int.from_bytes(os.urandom(4), "big") % (23 * 3600_000 + 299_900) - 23 * 3600_000 for _ in range(32)]
+for off in offsets:
+    rid_t = uuid7(now_ms + off)
+    if claim_err(rid_t) is None:
+        ran.append(rid_t)
+beyond = claim_err(uuid7(int(time.time() * 1000) + 300_000 + 2_000))
+rec_row, rec_code = record(mgr, note="validator time rule")
 with engine.connect() as c:
-    fingerprint_before = tuple(c.execute(text("select * from command_ledger_fingerprint()")).one())
-kept_h, lost_h = next_id(), None
-gen_claim_err(kept_h, gen=g6, marker=g6)
-backup_in_place()
-lost_h = next_id()
-claim_lost = gen_claim_err(lost_h, gen=g6, marker=g6)
-inv4, _ = invalidate(g6, reason="restore")                       # 1. invalidate
-marker = None                                                     # 2. every deployment's marker moved off g6
-restore_in_place()                                                # 3. in-place restore: g6's certification returns
-with engine.connect() as c:
-    fingerprint_after = tuple(c.execute(text("select * from command_ledger_fingerprint()")).one())
-h4 = {"fingerprint_unchanged": fingerprint_before == fingerprint_after, "restored_trust": trust()[0],
-      "close_lost": g_close(lost_h, gen=g6, marker=marker), "claim_lost": gen_claim_err(lost_h, gen=g6, marker=marker),
-      "lookup_lost": g_lookup(lost_h, gen=g6, marker=marker)[0], "certify_now": certify("restore", g6)[1]}
-inv4b, _ = invalidate(g6, reason="restore")                       # 4. invalidate again after the restore
-g7c, _ = certify("restore", inv4b[0] if inv4b else None, note="validator in-place restore")   # 5. new generation
-g7 = g7c[0] if g7c else None
-marker = g7                                                       # 6. every deployment set to g7
-h4.update({"stale_marker": g_close(lost_h, gen=g6, marker=g6), "close_lost_after": g_close(lost_h, gen=g6, marker=marker),
-           "claim_lost_after": gen_claim_err(lost_h, gen=g6, marker=marker),
-           "lookup_lost_after": g_lookup(lost_h, gen=g6, marker=marker)[0],
-           "replay_kept": gen_claim_err(kept_h, gen=g6, marker=marker),
-           "report_lost": g_report(lost_h, gen=g6, marker=marker)[0],
-           "reconcile_lost": g_reconcile(lost_h, "executed", evidence="provider SID", marker=marker)[0],
-           "after": g_close(lost_h, gen=g6, marker=marker)[0]})
-check("H4 in-place restore (privileged, same tables, fingerprint unchanged) inside the supported procedure:"
-      " refused while the markers are moved (P4E08), certification refused until re-invalidated (P4E13); after"
-      " the new generation the lost request is never closed or re-executed (P4E07), the kept one replays, and"
-      " only an operator resolves the lost one",
-      claim_lost == "claimed" and inv4 is not None and g7 is not None
-      and h4 == {"fingerprint_unchanged": True, "restored_trust": "trusted", "close_lost": "P4E08",
-                 "claim_lost": "P4E08", "lookup_lost": "unverifiable", "certify_now": "P4E13",
-                 "stale_marker": "P4E08", "close_lost_after": "P4E07", "claim_lost_after": "P4E07",
-                 "lookup_lost_after": "unverifiable", "replay_kept": "replay", "report_lost": "reported",
-                 "reconcile_lost": "reconciled", "after": "reconciled"}, json.dumps(h4, default=str))
+    classified = [c.execute(text("select command_request_before_boundary(:r)"), {"r": r}).scalar_one() for r in ran]
+    after_ok = c.execute(text("select command_request_before_boundary(:r)"),
+                         {"r": uuid7(int((rec_row[2].timestamp()) * 1000) + 1)}).scalar_one()
+check("B9 SD7 time rule: every id admitted before a boundary (40 ids, issue skew from -23 h to +4 min 59.9 s,"
+      " 32 random) is classified before it; an id issued more than 5 minutes ahead is refused at admission"
+      " (P4E02); an id issued at boundary + 5 min is after it",
+      len(ran) == len(offsets) and all(classified) and beyond == "P4E02" and rec_code is None and after_ok is False,
+      f"admitted={len(ran)}/{len(offsets)}, before={sum(classified)}, beyond={beyond}, after_ok={after_ok}")
 
-# H5 explicit generations: missing fails closed with zero writes; unknown and stale find no absence conclusive
-fresh_h, kept5 = next_id(), next_id()
-gen_claim_err(kept5, gen=g7, marker=g7)
-before = ledger_rows()
-h5 = {"claim_missing": gen_claim_err(fresh_h, gen=None, marker=g7),
-      "close_missing": g_close(fresh_h, gen=None, marker=g7), "rows_unchanged": None,
-      "claim_unknown": gen_claim_err(fresh_h, gen=uuid.uuid4(), marker=g7),
-      "close_stale": g_close(fresh_h, gen=g6, marker=g7),
-      "lookup_missing_no_row": g_lookup(fresh_h, gen=None, marker=g7)[0],
-      "lookup_missing_with_row": g_lookup(kept5, gen=None, marker=g7)[0],
-      "lookup_missing_no_marker": g_lookup(kept5, gen=None, marker=None)[0]}
-h5["rows_unchanged"] = ledger_rows() == before
-h5.update({"legacy_report": g_report(fresh_h, gen=None, marker=g7)[0],
-           "legacy_reconcile": g_reconcile(fresh_h, "not_executed", evidence="nothing sent", marker=g7)[0],
-           "claim_current_new": gen_claim_err(next_id(), gen=g7, marker=g7)})
-check("H5 missing generation: claim and close refused (P4E12) with zero writes; unknown or stale generation"
-      " P4E07; lookup without a generation is read-only legacy recovery (a surviving outcome, otherwise"
-      " 'unverifiable', never inferred from the issue time); legacy ids reach operator reconciliation; the"
-      " current generation executes",
-      h5 == {"claim_missing": "P4E12", "close_missing": "P4E12", "rows_unchanged": True, "claim_unknown": "P4E07",
-             "close_stale": "P4E07", "lookup_missing_no_row": "unverifiable", "lookup_missing_with_row": "committed",
-             "lookup_missing_no_marker": "committed", "legacy_report": "reported", "legacy_reconcile": "reconciled",
-             "claim_current_new": "claimed"}, json.dumps(h5, default=str))
-print("NOTE the limit of the guarantee (measured in probe_m01_r7.py, R7-1): an in-place restore performed"
-      " without invalidating and moving the deployment markers first is not detected")
+# B10 indefinite retention still holds with the new tables in place
+check("B10 retention: ledger rows, boundaries and resolutions cannot be deleted or truncated (23000)",
+      [statement_err("delete from command_requests"), statement_err("truncate command_requests cascade"),
+       statement_err("delete from command_ledger_boundaries"),
+       statement_err("delete from command_request_resolutions")] == ["23000"] * 4)
+check("B11 the stated limit is measured, not claimed: an ungoverned in-place restore with no boundary is not"
+      " detected (close answered 'closed' for a request that ran)", limit_check, limit_close)
 
 print(f"{len(failures)} failure(s)")
 sys.exit(1 if failures else 0)

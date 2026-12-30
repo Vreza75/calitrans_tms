@@ -1,7 +1,7 @@
 """LC-01B.3 M-01 R7 probes (design evidence only; disposable cluster, synthetic data).
 
 Runs the SQL embedded in two revisions of the record on a disposable PostgreSQL:
-the reviewed head 6a7b0ce (revision 6) and the working tree (revision 7).
+the reviewed head 6a7b0ce (revision 6) and cc6f98f (revision 7, superseded by revision 8).
 
 R7-1 (P2-01, in-place restoration): certify, commit A, take a data backup,
 commit B (its SMS is sent), then restore the backup in place with a privileged
@@ -36,6 +36,7 @@ from tests.integration.operations_inbox.harness import reset_scratch_data, reset
 
 URL = os.environ["INBOX_CERTIFICATION_DATABASE_URL"]
 REVIEWED = "6a7b0cec38955fdc575606ee52f9780ee4f7b639"
+R7_HEAD = "cc6f98f968c34e347148b9d3a50abbbc954e3751"   # revision 7 as delivered (the working tree is revision 8)
 RECORD_PATH = "docs/architecture/LC_01B3_M01_REQUEST_LEDGER.md"
 CMD = "dispatch.log_communication"
 H = bytes(32)
@@ -69,7 +70,7 @@ class Ledger:
     """One disposable ledger built from one revision's forward SQL."""
 
     def __init__(self, ref):
-        self.r7 = ref is None
+        self.r7 = ref != REVIEWED
         reset_scratch_schema(URL)
         reset_scratch_data(URL)
         self.engine = create_engine(URL)
@@ -183,7 +184,7 @@ report("R7-2 6a7b0ce: a claim with no request generation must be refused",
 old.dispose()
 
 # R7-1 revision 7, the procedure skipped (the stated limit)
-new = Ledger(None)
+new = Ledger(R7_HEAD)
 g1, a, b, _ = lost_history(new, lambda g: g)
 new.restore_in_place()
 state = {"trust": new.trust(), "close_b": new.close(b, g1, g1)}
@@ -192,7 +193,7 @@ report("R7-1 revision 7, in-place restore WITHOUT the supported procedure (outsi
 new.dispose()
 
 # R7-1 revision 7, the supported procedure
-new = Ledger(None)
+new = Ledger(R7_HEAD)
 g1, a, b, _ = lost_history(new, lambda g: g)
 steps = {}
 inv = new.invalidate(g1)                                        # 1. invalidate: every deployment stops at once
@@ -227,7 +228,7 @@ report("R7-1 revision 7, in-place restore inside the supported procedure: no fal
 new.dispose()
 
 # R7-2 revision 7
-new = Ledger(None)
+new = Ledger(R7_HEAD)
 g1 = new.certify(None)[0]
 boundary = int(new.call("select accepting_from from command_ledger_trust()")[0].timestamp() * 1000) + 1
 fresh, kept = uuid7(boundary + 1), uuid7(boundary + 2)
