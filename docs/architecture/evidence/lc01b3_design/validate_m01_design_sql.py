@@ -10,7 +10,8 @@ Revision 8 (simplified MVP): the revision-5 checks (F, L, E, K, Y, I, S, RT,
 R) run unchanged against the revision-8 SQL; B1 to B11 cover the recovery
 boundary, the supported restoration procedure, maintenance isolation,
 authorized resolution and the time rule; C1 to C9 (revision 8.1) cover the
-ordering of claim and close against boundary recording. Revision 6/7 checks (G, H) belong to
+ordering of claim and close against boundary recording; D1 to D8 (revision
+8.2) cover bounded waits through the whole identity arbitration. Revision 6/7 checks (G, H) belong to
 superseded designs and are kept only in their result files.
 
 Prints one line per check and exits 1 on any failure. Design evidence only:
@@ -1244,6 +1245,199 @@ check("C9 lookup takes no lock: during an open boundary it answers at once ('no_
       " boundary commits it answers outcome_unknown; it writes nothing",
       during == "no_record" and during_s < 1.0 and after_commit == "outcome_unknown" and rows_for(c9_id) == 0,
       f"during={during} in {during_s:.3f}s, after={after_commit}")
+
+
+# ---------------------------------------------------------------------------------------------- revision 8.2
+# D1-D8: the bounded wait covers the whole identity arbitration (table lock and INSERT ... ON CONFLICT waiting for an
+# uncommitted original with the same id). History starts an hour ago, so ids issued now are after the boundary.
+set_boundary("now() - interval '1 hour'")
+with engine.begin() as c:
+    for t_ in ("m01_business", "m01_audit", "m01_outbox"):
+        c.execute(text(f"create table if not exists {t_} (id serial primary key, request_id uuid not null)"))
+
+
+def scratch_counts(rid):
+    with engine.connect() as c:
+        return tuple(c.execute(text(f"select count(*) from {t_} where request_id = :r"), {"r": rid}).scalar_one()
+                     for t_ in ("m01_business", "m01_audit", "m01_outbox"))
+
+
+def open_original(rid):
+    """An original claim admitted and left uncommitted (it holds the unique key)."""
+    conn = engine.connect(); tx = conn.begin()
+    conn.execute(text("select * from command_request_claim(:a, :r, 'dispatch.log_communication', 1::smallint, :h,"
+                      " 'load', :l)"), {"a": acct, "r": rid, "h": h, "l": LOAD_ID})
+    return conn, tx
+
+
+def finish_original(conn, tx, rid, commit, after=None):
+    def go():
+        if after:
+            time.sleep(after)
+        if commit:
+            conn.execute(text("update command_requests set result = '{\"n\": 8}'::jsonb, completed_at = clock_timestamp()"
+                              " where request_id = :r"), {"r": rid})
+            tx.commit()
+        else:
+            tx.rollback()
+        conn.close()
+    if after is None:
+        go()
+        return None
+    t_ = threading.Thread(target=go); t_.start()
+    return t_
+
+
+def timed(action, caller_timeout=None):
+    """Run `action(conn)` in a fresh transaction; returns (state or SQLSTATE, seconds)."""
+    with engine.connect() as c:
+        tx = c.begin()
+        if caller_timeout:
+            c.execute(text(f"set local lock_timeout = '{caller_timeout}'"))
+        started = time.time()
+        try:
+            state = action(c)
+            tx.commit()
+        except Exception as exc:  # noqa: BLE001
+            tx.rollback()
+            state = sqlstate(exc)
+        return state, time.time() - started
+
+
+# D1 (A) duplicate claim against an uncommitted original, caller lock_timeout 0
+d1 = uuid7()
+oc, ot = open_original(d1)
+state, secs = timed(claim_in(d1))
+finish_original(oc, ot, d1, commit=True)
+retry, _ = timed(claim_in(d1))
+check("D1 duplicate claim against an uncommitted original (caller lock_timeout 0): ends with 55P03 by the 5 s default"
+      " instead of waiting indefinitely; nothing written by it; after the original commits, the retry replays",
+      state == "55P03" and 4.5 <= secs <= 7.5 and rows_for(d1) == 1 and retry[0] == "replay" and retry[2] == {"n": 8},
+      f"{state} in {secs:.2f}s, retry={retry}")
+
+# D2 (B) close against an uncommitted original, caller lock_timeout 0
+d2 = uuid7()
+oc, ot = open_original(d2)
+state, secs = timed(close_in(d2))
+finish_original(oc, ot, d2, commit=True)
+after_close, _ = timed(close_in(d2))
+check("D2 close against an uncommitted original (caller lock_timeout 0): 55P03 by the 5 s default, no tombstone; after"
+      " the original commits, close returns its committed outcome",
+      state == "55P03" and 4.5 <= secs <= 7.5 and persisted(d2) == ("command", {"n": 8})
+      and after_close == ("committed", {"n": 8}), f"{state} in {secs:.2f}s, after={after_close}")
+
+# D3 (C) both with the caller's own 125 ms lock_timeout
+d3 = uuid7()
+oc, ot = open_original(d3)
+claim_state, claim_s = timed(claim_in(d3), caller_timeout="125ms")
+close_state, close_s = timed(close_in(d3), caller_timeout="125ms")
+finish_original(oc, ot, d3, commit=False)
+check("D3 caller lock_timeout 125ms governs both: duplicate claim and close end with 55P03 after about 125 ms",
+      claim_state == "55P03" and close_state == "55P03" and claim_s < 0.6 and close_s < 0.6,
+      f"claim {claim_state} in {claim_s:.3f}s, close {close_state} in {close_s:.3f}s")
+
+# D4 (D) the original commits before the timeout: the duplicate claim replays
+d4 = uuid7()
+oc, ot = open_original(d4)
+waiter = finish_original(oc, ot, d4, commit=True, after=0.3)
+state, secs = timed(claim_in(d4))
+waiter.join(10)
+check("D4 original commits before the timeout: the waiting duplicate claim returns replay with the recorded outcome",
+      state[0] == "replay" and state[2] == {"n": 8} and 0.2 <= secs < 4.5 and rows_for(d4) == 1, f"{state} in {secs:.2f}s")
+
+# D5 (E) the original commits before the timeout: close returns the recorded outcome
+d5 = uuid7()
+oc, ot = open_original(d5)
+waiter = finish_original(oc, ot, d5, commit=True, after=0.3)
+state, secs = timed(close_in(d5))
+waiter.join(10)
+check("D5 original commits before the timeout: the waiting close returns 'committed' with the recorded outcome",
+      state == ("committed", {"n": 8}) and 0.2 <= secs < 4.5 and persisted(d5) == ("command", {"n": 8}),
+      f"{state} in {secs:.2f}s")
+
+# D6 (F) the original rolls back: the waiting claim executes once; the waiting close closes definitively
+d6a, d6b = uuid7(), uuid7()
+oc, ot = open_original(d6a)
+waiter = finish_original(oc, ot, d6a, commit=False, after=0.3)
+claim_state, _ = timed(claim_in(d6a))
+waiter.join(10)
+oc, ot = open_original(d6b)
+waiter = finish_original(oc, ot, d6b, commit=False, after=0.3)
+close_state, _ = timed(close_in(d6b))
+waiter.join(10)
+check("D6 original rolls back: the waiting duplicate claim is admitted and executes once; the waiting close answers"
+      " 'closed' (an id after the boundary) and persists it",
+      claim_state[0] == "claimed" and persisted(d6a) == ("command", {"n": 3}) and rows_for(d6a) == 1
+      and close_state == ("closed", {"closed": True}) and persisted(d6b) == ("closed", {"closed": True}),
+      f"claim={claim_state}, close={close_state}")
+
+# D7 (G) the caller's configuration is restored on success, refusal and timeout
+g = {}
+for caller in (None, "125ms"):
+    with engine.connect() as c:
+        tx = c.begin()
+        if caller:
+            c.execute(text(f"set local lock_timeout = '{caller}'"))
+        claim_in(uuid7())(c)
+        g[f"claim success, caller {caller or '0'}"] = c.execute(text("show lock_timeout")).scalar_one()
+        close_in(uuid7())(c)
+        g[f"close success, caller {caller or '0'}"] = c.execute(text("show lock_timeout")).scalar_one()
+        tx.rollback()
+committed_d7 = uuid7()
+claim_fn(committed_d7)
+with engine.connect() as c:
+    tx = c.begin()
+    c.execute(text("savepoint s"))
+    try:
+        c.execute(text("select * from command_request_claim(:a, :r, 'documents.attach', 1::smallint, :h, 'load', :l)"),
+                  {"a": acct, "r": committed_d7, "h": h, "l": LOAD_ID})
+        g["refusal code"] = None
+    except Exception as exc:  # noqa: BLE001
+        g["refusal code"] = sqlstate(exc)
+        c.execute(text("rollback to savepoint s"))
+    g["after refusal"] = c.execute(text("show lock_timeout")).scalar_one()
+    tx.rollback()
+d7 = uuid7()
+oc, ot = open_original(d7)
+with engine.connect() as c:
+    tx = c.begin()
+    c.execute(text("savepoint s"))
+    try:
+        close_in(d7)(c)
+        g["timeout code"] = None
+    except Exception as exc:  # noqa: BLE001
+        g["timeout code"] = sqlstate(exc)
+        c.execute(text("rollback to savepoint s"))
+    g["after timeout"] = c.execute(text("show lock_timeout")).scalar_one()
+    tx.rollback()
+finish_original(oc, ot, d7, commit=False)
+with engine.connect() as c:
+    g["next transaction"] = c.execute(text("show lock_timeout")).scalar_one()
+check("D7 the caller's lock_timeout is restored on success (0 stays 0, 125ms stays 125ms, for claim and close), after"
+      " a refusal (P4E05) and after a timeout (55P03), and is unchanged for the next transaction",
+      g == {"claim success, caller 0": "0", "close success, caller 0": "0", "claim success, caller 125ms": "125ms",
+            "close success, caller 125ms": "125ms", "refusal code": "P4E05", "after refusal": "0",
+            "timeout code": "55P03", "after timeout": "0", "next transaction": "0"}, json.dumps(g))
+
+# D8 (H) a timeout leaves no partial ledger, business, audit or outbox change
+d8 = uuid7()
+oc, ot = open_original(d8)
+with engine.connect() as c:
+    tx = c.begin()
+    for t_ in ("m01_business", "m01_audit", "m01_outbox"):
+        c.execute(text(f"insert into {t_} (request_id) values (:r)"), {"r": d8})
+    try:
+        claim_in(d8)(c)
+        h_state = None
+    except Exception as exc:  # noqa: BLE001
+        h_state = sqlstate(exc)
+    tx.rollback()
+finish_original(oc, ot, d8, commit=False)
+check("D8 a timed-out command transaction rolls back whole: no ledger row of its own and no business, audit or outbox"
+      " row survive (the original, rolled back too, leaves none either)",
+      h_state == "55P03" and rows_for(d8) == 0 and scratch_counts(d8) == (0, 0, 0), f"{h_state}, {scratch_counts(d8)}")
+with engine.begin() as c:
+    c.execute(text("drop table if exists m01_business, m01_audit, m01_outbox"))
 
 print(f"{len(failures)} failure(s)")
 sys.exit(1 if failures else 0)

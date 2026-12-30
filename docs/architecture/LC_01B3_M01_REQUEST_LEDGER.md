@@ -2,6 +2,12 @@
 
 Canonical design record for **LC-01B.3** (command-specific retry protection) and migration **M-01**. **Design only.** The owner recorded decisions D1 to D10 on 2026-12-29 (section 8). D1 is subject to independent design review, which this revision is prepared for. Nothing here is implemented: no migration file is in `database/` or in `scripts/run_migrations.py`'s `MIGRATION_ORDER`, and no application code changes.
 
+**Revision 8.2 (LC-01B.3-M01-R8.2-IDENTITY-TIMEOUT-CLOSURE)** closes one P2 held against revision 8.1 (`5449829`; section 15). The architecture is unchanged.
+- **The defect.** `command_request_enter_ledger()` restored the caller's `lock_timeout` right after taking the table lock. The `INSERT ... ON CONFLICT` that followed in claim and close could then wait indefinitely on an uncommitted original with the same `(account_id, request_id)`.
+- **The fix.** The 5-second default, applied only when the caller has none, now stays in force through the whole identity arbitration: the table lock, the `INSERT ... ON CONFLICT` and the re-read. `command_request_leave_ledger()` restores the caller's setting on every normal return. On any error, PostgreSQL reverts the transaction-local setting with the aborted transaction or savepoint.
+- **Unchanged:** a caller's own `lock_timeout` is never altered, and no lock or lock order is added. READ COMMITTED enforcement, boundary ordering, and the claim, replay, close and identity contracts all stand.
+- **Per lock, not per call.** `lock_timeout` bounds each lock wait, not the call. The worst case is about twice the timeout: one wait for the table lock and one for the original. An overall deadline is the caller's `statement_timeout` (or `transaction_timeout` on PostgreSQL 17).
+
 **Revision 8.1 (LC-01B.3-M01-R8-BOUNDARY-RACE-CLOSURE)** corrects one transaction-ordering defect in revision 8 (`7889040`, independent HOLD, one P2; section 14). The architecture is unchanged.
 - **The defect.** `command_request_close` read the recovery boundary before taking the ledger's write lock. A boundary committing while close waited then produced a definitive "closed" for an ID that was by then before the boundary.
 - **Isolation variants.** Reviewing claim and lookup found the same defect under REPEATABLE READ or SERIALIZABLE: a snapshot taken before the boundary committed let close answer "closed", and let claim execute.
@@ -61,10 +67,10 @@ Revision 2 (LC-01B.3-DESIGN-REVIEW) applied the owner decisions and added:
 
 - **Base:** `dcad062e4afb29c3913c4101368565f5bd9a1368` (master, PR #41 squash).
 - **References:** [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md) (sections 1, 3.2–3.4, 4, 5), [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), PR #40 (current-account authorization) and PR #41 (exact identifiers, mandatory row revisions, migration locking).
-- **Evidence:** revision 8.1's SQL is read directly from sections 3.2 to 3.4 and run on disposable clusters ([evidence/lc01b3_design/](evidence/lc01b3_design/), sections 13 and 14):
-  - **Validator:** all 67 checks on PostgreSQL 16.15 and all 66 on 17.12 (the `pg_dump`/`pg_restore` restore needs a matching `pg_dump`, installed only for 16.15). That is revision 5's 45 checks, B1 to B11 (revision 8) and C1 to C9 (the ordering regressions).
-  - **Race probe:** the defect and its isolation variants reproduced at `7889040` and met by revision 8.1, with identical results on both versions.
-  - **Contract model:** 54 scenarios, carried forward unchanged; the race is below the model's level.
+- **Evidence:** revision 8.2's SQL is read directly from sections 3.2 to 3.4 and run on disposable clusters ([evidence/lc01b3_design/](evidence/lc01b3_design/), sections 13 to 15):
+  - **Validator:** all 75 checks on PostgreSQL 16.15 and all 74 on 17.12 (the `pg_dump`/`pg_restore` restore needs a matching `pg_dump`, installed only for 16.15). That is revision 5's 45 checks, B1 to B11, C1 to C9 (ordering) and D1 to D8 (bounded identity arbitration).
+  - **Timeout probe:** the defect reproduced at `5449829` (cancelled by an 8 s watchdog) and met at revision 8.2 (55P03 at 5.0 s) on both versions.
+  - **Contract model:** 54 scenarios, carried forward unchanged.
 
   Earlier revisions' evidence is kept for the trail.
 
@@ -236,8 +242,10 @@ Integrity, enforced by the database and checked by the evidence script:
 --   (ROW EXCLUSIVE, which conflicts with the boundary's SHARE lock) before
 --   anything reads the boundary, and only under READ COMMITTED (P4E16), so
 --   the boundary they judge by is the one committed when they hold the lock;
---   no boundary can commit until they finish. The wait is bounded by the
---   caller's lock_timeout, or 5 s when it has none (55P03).
+--   no boundary can commit until they finish. Every lock wait inside claim
+--   and close - the table lock and the wait for an uncommitted original with
+--   the same id (revision 8.2) - is bounded by the caller's lock_timeout, or
+--   5 s when it has none (55P03).
 -- * An outcome_unknown id is resolved only by an active manager or
 --   administrator, with evidence, written once (section 8); a repeat is a
 --   new request. Revision 6/7 machinery (fingerprint, certification,
@@ -505,9 +513,21 @@ create constraint trigger trg_command_requests_completed
 -- committed - and is visible to every later statement under READ COMMITTED -
 -- or cannot start until this transaction ends (it is refused with 55P03,
 -- NOWAIT). A REPEATABLE READ or SERIALIZABLE snapshot could predate the
--- boundary, so those levels are refused. The wait is bounded: the caller's
--- lock_timeout, or 5 s when it has none, restored afterwards.
-create or replace function command_request_enter_ledger() returns void
+-- boundary, so those levels are refused.
+-- Revision 8.2: the bounded wait now covers the whole identity arbitration,
+-- not only the table lock. When the caller has no lock_timeout (0), it is
+-- set to 5 s for the transaction-local scope here and stays in force through
+-- the INSERT ... ON CONFLICT, whose wait for an uncommitted original with the
+-- same (account_id, request_id) is a lock wait on that transaction. The
+-- caller's own non-zero lock_timeout is never changed. The value to restore
+-- is returned; command_request_leave_ledger restores it on every normal
+-- return. On any error the transaction (or the caller's savepoint) aborts,
+-- and PostgreSQL reverts the transaction-local setting with it.
+-- lock_timeout bounds each lock wait, not the call: a claim or close can wait
+-- once for the table lock and once for the original, so its worst case is
+-- about twice the timeout. An overall deadline is the caller's
+-- statement_timeout (or transaction_timeout on PostgreSQL 17).
+create or replace function command_request_enter_ledger() returns text
 language plpgsql as $$
 declare
     prior text := current_setting('lock_timeout');
@@ -519,8 +539,15 @@ begin
         perform set_config('lock_timeout', '5s', true);
     end if;
     lock table command_requests in row exclusive mode;
-    if prior = '0' then
-        perform set_config('lock_timeout', prior, true);
+    return prior;
+end
+$$;
+
+create or replace function command_request_leave_ledger(p_prior text) returns void
+language plpgsql as $$
+begin
+    if p_prior = '0' then
+        perform set_config('lock_timeout', p_prior, true);
     end if;
 end
 $$;
@@ -537,14 +564,16 @@ returns table (request_state text, claim_id bigint, recorded_result jsonb)
 language plpgsql as $$
 declare
     existing command_requests;
+    prior_lock_timeout text;
 begin
-    perform command_request_enter_ledger();
+    prior_lock_timeout := command_request_enter_ledger();
     insert into command_requests (account_id, request_id, command, hash_version, request_hash,
                                   aggregate_type, aggregate_id)
     values (p_account_id, p_request_id, p_command, p_hash_version, p_request_hash, p_aggregate_type, p_aggregate_id)
     on conflict (account_id, request_id) do nothing
     returning id into claim_id;
     if claim_id is not null then
+        perform command_request_leave_ledger(prior_lock_timeout);
         request_state := 'claimed';
         return next;
         return;
@@ -563,6 +592,7 @@ begin
        or existing.request_hash is distinct from p_request_hash then
         raise exception using errcode = 'P4E05', message = 'request_id_reused';
     end if;
+    perform command_request_leave_ledger(prior_lock_timeout);
     request_state := 'replay';
     claim_id := existing.id;
     recorded_result := existing.result;
@@ -582,9 +612,10 @@ declare
     inserted_id bigint;
     existing command_requests;
     tombstone jsonb;
+    prior_lock_timeout text;
 begin
     -- Revision 8.1: lock first, then judge by the boundary committed now.
-    perform command_request_enter_ledger();
+    prior_lock_timeout := command_request_enter_ledger();
     tombstone := case when command_request_before_boundary(p_request_id)
                       then jsonb_build_object('closed', true, 'outcome', 'unknown')
                       else jsonb_build_object('closed', true) end;
@@ -595,6 +626,7 @@ begin
     on conflict (account_id, request_id) do nothing
     returning id into inserted_id;
     if inserted_id is not null then
+        perform command_request_leave_ledger(prior_lock_timeout);
         request_state := case when tombstone->>'outcome' is not null then 'outcome_unknown' else 'closed' end;
         recorded_result := tombstone;
         return next;
@@ -607,6 +639,7 @@ begin
        or existing.aggregate_id is distinct from p_aggregate_id then
         raise exception using errcode = 'P4E05', message = 'request_id_reused';
     end if;
+    perform command_request_leave_ledger(prior_lock_timeout);
     select * into request_state, recorded_result from command_request_row_state(existing, 'already_closed');
     return next;
 end
@@ -886,6 +919,7 @@ drop function if exists command_ledger_append_only();
 drop function if exists command_ledger_boundaries_stamp();
 drop function if exists command_request_before_boundary(uuid);
 drop function if exists command_request_enter_ledger();
+drop function if exists command_request_leave_ledger(text);
 drop function if exists command_requests_guard();
 drop function if exists command_requests_completed();
 drop function if exists command_requests_stamp();
@@ -1381,7 +1415,15 @@ Every revision-5 validator check and contract scenario runs unchanged against th
 - **The boundary judged is the one committed now.** Once the lock is granted, any boundary recording that held `SHARE` has committed or rolled back. Under READ COMMITTED each later statement takes a fresh snapshot, so close's tombstone and the claim's trigger judge by the boundary committed at that moment (C1, C3, C5, C8).
 - **No boundary can overtake.** While the lock is held, no boundary can start: it is refused at once with 55P03 (C2, C4).
 - **Other isolation levels are refused.** A REPEATABLE READ or SERIALIZABLE snapshot could predate the boundary. Claim and close refuse such transactions (`P4E16`), and the stamp trigger refuses them for command rows (C6). The application already runs command transactions at PostgreSQL's default, READ COMMITTED; nothing in the repository sets another level.
-- **Bounded wait.** The caller's `lock_timeout`, or 5 s when it is 0, ends the wait with 55P03; the caller's setting is restored (C7).
+- **Bounded waits through the whole arbitration (revision 8.2).** The caller's `lock_timeout`, or 5 s when it is 0, bounds every lock wait inside claim and close (C7, D1 to D3):
+  - the table lock;
+  - the `INSERT ... ON CONFLICT` wait for an uncommitted original with the same ID.
+
+  The rules around that bound:
+  - **When the original finishes first:** if it commits before the timeout, the waiter replays its outcome or returns it to close; if it rolls back, the waiter proceeds (D4 to D6).
+  - **Restoring the caller's setting:** it is restored on every normal return; after a refusal or a timeout, it reverts with the aborted transaction or savepoint (D7).
+  - **Timeouts roll back whole:** a timed-out command transaction leaves no ledger, business, audit or outbox change (D8).
+  - **Per lock, not per call:** this bounds each lock wait, not the call. The worst case is about twice the timeout; an overall deadline is the caller's `statement_timeout` or `transaction_timeout`.
 - **Lookup is advisory.** It takes no lock and never waits. During a boundary recording it may still answer `no_record`, which is never proof; close remains the only definitive answer (C9).
 
 **The supported restoration procedure.** This covers a restore, a destructive rollback, or any repair that rewrites ledger rows (SD3, additional requirement 2):
@@ -1461,7 +1503,7 @@ PR #41's lessons, applied:
    - `command_request_resolve` behind a manager- or administrator-only API operation and Streamlit control, authorized at the `application/` boundary, listing open `outcome_unknown` blocks for the resolver;
    - `command_ledger_record_boundary` as a maintainer script (`scripts/`), never an application page;
    - the runbook (section 4.12) in the operations documentation;
-   - mappings `P4E07` → 409 `request_outcome_unknown`, `P4E09` → 409 `ledger_clock_regression`, `P4E14` → 403, `P4E15` → 409 `resolution_not_applicable`, and 55P03 from the boundary script → "maintenance isolation incomplete". Revision 8.1: 55P03 from claim or close → 503 `ledger_busy` (retry later); `P4E16` → 500 (a programming error: governed command transactions must stay READ COMMITTED). Tests: C1 to C9 as integration tests.
+   - mappings `P4E07` → 409 `request_outcome_unknown`, `P4E09` → 409 `ledger_clock_regression`, `P4E14` → 403, `P4E15` → 409 `resolution_not_applicable`, and 55P03 from the boundary script → "maintenance isolation incomplete". Revision 8.1: 55P03 from claim or close → 503 `ledger_busy` (retry later); `P4E16` → 500 (a programming error: governed command transactions must stay READ COMMITTED). Tests: C1 to C9 and D1 to D8 as integration tests. Governed command transactions should also set a `statement_timeout` if an overall deadline is wanted (revision 8.2).
    - *(Revision 6 and 7 operations, superseded: certify, invalidate, ledger-status, reconciliation queue, deployment marker.)*
 
    Tests: an in-flight original that commits or rolls back; identity mismatch on every path, including after waiting; a repeated close; a late original after close (`P4E06`); close at any age; authorization before close and lookup.
@@ -1553,7 +1595,8 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 | M16 | Boundary equality and clock behaviour: issue time exactly at boundary + 5 min is *after*, 1 ms earlier is *before*; a boundary on a clock behind the latest boundary or admission is refused (`P4E09`); `recorded_at` is the server clock | V B2, B3, B4; C U1, U9 |
 | M18 | Ordering (revision 8.1): claim and close take the ledger's write lock before reading the boundary. A boundary that commits while either waits governs the answer: close `outcome_unknown`, claim `P4E07`. One that rolls back does not. A boundary never starts while a claim or close holds the lock (55P03). Exact equality holds across the race, and persisted and returned outcomes agree | V C1 to C5, C8 |
 | M19 | Snapshot visibility: claim and close refuse REPEATABLE READ and SERIALIZABLE (`P4E16`) with nothing written; lookup takes no lock and is never definitive | V C6, C9 |
-| M20 | Bounded waits: a claim or close behind a boundary recording gives up after the caller's `lock_timeout` or 5 s (55P03), and the caller's setting is restored; boundary recording never waits (NOWAIT). No new lock order | V C2, C4, C7 |
+| M20 | Bounded waits (amended in revision 8.2): every lock wait inside claim and close is bounded by the caller's non-zero `lock_timeout`, or by 5 s only when the caller has none (55P03). This covers the table lock and the `INSERT ... ON CONFLICT` wait for an uncommitted original. Boundary recording never waits (NOWAIT). No new lock or lock order. The bound is per lock wait, not an overall deadline | V C2, C4, C7, D1 to D3 |
+| M21 | Arbitration outcomes and restoration (revision 8.2). An original committing before the timeout gives the waiting claim a replay and the waiting close the recorded outcome; one rolling back lets the waiter proceed. The caller's `lock_timeout` is restored on success, refusal and timeout, and a timed-out transaction leaves no ledger, business, audit or outbox change | V D4 to D8 |
 | M17 | The time rule: every ID admitted before a boundary is classified *before* it, whatever its allowed skew; an ID issued beyond the skew is never admitted. **Independent validation required (SD7)** | V B9; C U10 |
 
 ## 8. Owner decision record (2026-12-29)
@@ -1744,5 +1787,40 @@ Persisted and returned outcomes are compared in C1 to C5.
 - storage at 422 bytes per row;
 - SD1 to SD7;
 - the unsupported scenarios and the deployment gate (section 4.13).
+
+## 15. Revision 8.2 closure: bounded identity arbitration (review of `5449829`)
+
+**The finding.** `command_request_enter_ledger()` restored `lock_timeout` right after the table lock, so the `INSERT ... ON CONFLICT` in claim and close could wait indefinitely on an uncommitted original.
+
+**Before and after** (`probe_m01_r82_timeout.py`, `r82_timeout_probes.txt`; PostgreSQL 17.12 and 16.15 agree). The original claim was left uncommitted, and an 8 s watchdog cancels any wait still running:
+
+| Scenario | `5449829` (revision 8.1) | Revision 8.2 |
+| --- | --- | --- |
+| TO-1: duplicate claim, caller `lock_timeout` 0 | **Still waiting at 8 s; cancelled (57014)** | 55P03 at 5.0 s |
+| TO-2: close, caller `lock_timeout` 0 | **Still waiting at 8 s; cancelled (57014)** | 55P03 at 5.0 s |
+| TO-3: duplicate claim, caller `lock_timeout` 125ms (control) | 55P03 at 0.13 s | 55P03 at 0.13 s |
+
+**P2 closure matrix** (validator; 17.12 and 16.15 both pass):
+
+| Required test | Result | Check |
+| --- | --- | --- |
+| A. Duplicate claim against an uncommitted original, default timeout | 55P03 at 5.00 s; nothing written; after the original commits, the retry replays | D1 |
+| B. Close against an uncommitted original, default timeout | 55P03 at 5.00 s; no tombstone; after commit, close returns the committed outcome | D2 |
+| C. Both, with the caller's 125 ms timeout | Claim and close each end with 55P03 at 0.126 s | D3 |
+| D. Original commits before the timeout: duplicate claim | Replay with the recorded outcome at 0.30 s | D4 |
+| E. Original commits before the timeout: close | `committed` with the recorded outcome at 0.30 s | D5 |
+| F. Original rolls back | The waiting claim is admitted and executes once; the waiting close answers `closed` and persists it | D6 |
+| G. Caller settings restored | 0 stays 0 and 125ms stays 125ms for claim and close; restored after a refusal (`P4E05`) and after a timeout (55P03); the next transaction is unaffected | D7 |
+| H. No partial changes after a timeout | No ledger, business, audit or outbox row survives | D8 |
+| I. Boundary-race and snapshot regressions | C1 to C9 still pass | C1 to C9 |
+
+Requirements 9 and 10 are met: no lock or lock order is added, and the bound is per lock wait (section 4.12).
+
+**Carried forward unchanged:**
+- revision 5's 45 checks and B1 to B11;
+- the contract model's 54 scenarios;
+- storage at 422 bytes per row;
+- SD1 to SD7;
+- the unsupported scenarios and the deployment gate.
 
 Separately tracked, unchanged by this design: LC-08-SCHEMA-01, AUTH-READ-01, the remaining static coverage guard P3, backup restoration, and the legacy Streamlit inbox bypass.
