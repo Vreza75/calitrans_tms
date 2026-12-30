@@ -9,7 +9,8 @@ sets INBOX_CERTIFICATION_DATABASE_URL):
 Revision 8 (simplified MVP): the revision-5 checks (F, L, E, K, Y, I, S, RT,
 R) run unchanged against the revision-8 SQL; B1 to B11 cover the recovery
 boundary, the supported restoration procedure, maintenance isolation,
-authorized resolution and the time rule. Revision 6/7 checks (G, H) belong to
+authorized resolution and the time rule; C1 to C9 (revision 8.1) cover the
+ordering of claim and close against boundary recording. Revision 6/7 checks (G, H) belong to
 superseded designs and are kept only in their result files.
 
 Prints one line per check and exits 1 on any failure. Design evidence only:
@@ -1020,6 +1021,229 @@ check("B10 retention: ledger rows, boundaries and resolutions cannot be deleted 
        statement_err("delete from command_request_resolutions")] == ["23000"] * 4)
 check("B11 the stated limit is measured, not claimed: an ungoverned in-place restore with no boundary is not"
       " detected (close answered 'closed' for a request that ran)", limit_check, limit_close)
+
+
+# ---------------------------------------------------------------------------------------------- revision 8.1
+# C1-C9: claim and close enter the ledger (ROW EXCLUSIVE) before judging by the boundary, under READ COMMITTED,
+# with a bounded wait. Each scenario starts history an hour ago, so an id issued now is after the current boundary.
+def persisted(rid):
+    with engine.connect() as c:
+        row = c.execute(text("select kind, result from command_requests where request_id = :r"), {"r": rid}).first()
+    return (row[0], row[1]) if row else None
+
+
+def boundary_count():
+    with engine.connect() as c:
+        return c.execute(text("select count(*) from command_ledger_boundaries")).scalar_one()
+
+
+def run_waiting(label, action):
+    """Start `action(conn)` in its own session and wait until it is blocked on a lock."""
+    out = {}
+
+    def run():
+        with engine.connect() as c:
+            c.execute(text(f"set application_name = '{label}'")); c.commit()
+            started = time.time()
+            try:
+                with c.begin():
+                    out["state"] = action(c)
+            except Exception as exc:  # noqa: BLE001
+                out["state"] = sqlstate(exc)
+            out["seconds"] = time.time() - started
+            c.execute(text("reset all")); c.commit()
+
+    t = threading.Thread(target=run); t.start()
+    for _ in range(500):
+        with engine.connect() as c:
+            if c.execute(text("select count(*) from pg_stat_activity where application_name = :n"
+                              " and wait_event_type = 'Lock'"), {"n": label}).scalar_one():
+                out["waited"] = True
+                break
+        time.sleep(0.01)
+    return t, out
+
+
+def close_in(rid):
+    return lambda c: tuple(c.execute(text("select * from command_request_close(:a, :r, 'dispatch.log_communication',"
+                                          " 'load', :l)"), {"a": acct, "r": rid, "l": LOAD_ID}).one())
+
+
+def claim_in(rid, complete=True):
+    def act(c):
+        row = tuple(c.execute(text("select * from command_request_claim(:a, :r, 'dispatch.log_communication',"
+                                   " 1::smallint, :h, 'load', :l)"), {"a": acct, "r": rid, "h": h, "l": LOAD_ID}).one())
+        if complete and row[0] == "claimed":
+            c.execute(text("update command_requests set result = '{\"n\": 3}'::jsonb, completed_at = clock_timestamp()"
+                           " where id = :i"), {"i": row[1]})
+        return row
+    return act
+
+
+def open_boundary():
+    conn = engine.connect(); tx = conn.begin()
+    row = tuple(conn.execute(text("select * from command_ledger_record_boundary(:o, 'restore', 'validator race')"),
+                             {"o": mgr}).one())
+    return conn, tx, row
+
+
+# C1 the reported race: the boundary commits while close waits for the ledger lock
+set_boundary("now() - interval '1 hour'")
+c1_id = uuid7()
+bconn, btx, _ = open_boundary()
+t, out = run_waiting("m01_c1", close_in(c1_id))
+btx.commit(); bconn.close(); t.join(30)
+check("C1 boundary commits while close waits: close is judged by the committed boundary and answers"
+      " outcome_unknown; the persisted block says outcome unknown; the id never executes (P4E06)",
+      out.get("waited") and out.get("state", (None,))[0] == "outcome_unknown"
+      and persisted(c1_id) == ("closed", {"closed": True, "outcome": "unknown"}) and claim_err(c1_id) == "P4E06",
+      f"{out}, persisted={persisted(c1_id)}")
+
+# C2 close completes before the boundary; a boundary never starts while a close holds the ledger
+set_boundary("now() - interval '1 hour'")
+c2_id = uuid7()
+held = engine.connect(); hx = held.begin()
+first_state = close_in(c2_id)(held)
+started = time.time()
+refused = record(mgr, note="while a close is open")[1]
+refused_in = time.time() - started
+hx.commit(); held.close()
+after = record(mgr, note="after the close committed")[1]
+check("C2 close before the boundary: it answers 'closed' and persists it; a boundary attempted while the close is"
+      " open is refused at once (55P03, no wait); after the close commits the boundary records, and the closed"
+      " id stays closed", first_state[0] == "closed" and refused == "55P03" and refused_in < 1.0 and after is None
+      and persisted(c2_id) == ("closed", {"closed": True}) and lookup_fn(c2_id)[0][0] == "closed",
+      f"{first_state}, refused={refused} in {refused_in:.3f}s, after={after}")
+
+# C3 the boundary rolls back: close then answers by the unchanged boundary
+set_boundary("now() - interval '1 hour'")
+before_count = boundary_count()
+c3_id = uuid7()
+bconn, btx, _ = open_boundary()
+t, out = run_waiting("m01_c3", close_in(c3_id))
+btx.rollback(); bconn.close(); t.join(30)
+check("C3 boundary recording rolls back: the waiting close answers 'closed' by the unchanged boundary, persists it,"
+      " and no boundary was added", out.get("waited") and out.get("state", (None,))[0] == "closed"
+      and persisted(c3_id) == ("closed", {"closed": True}) and boundary_count() == before_count, str(out))
+
+# C4 concurrent original, close and boundary
+set_boundary("now() - interval '1 hour'")
+c4a = uuid7()
+orig = engine.connect(); otx = orig.begin()
+claim_in(c4a, complete=False)(orig)                      # original in flight (holds the ledger)
+blocked = record(mgr, note="original in flight")[1]
+t, out = run_waiting("m01_c4a", close_in(c4a))           # close waits on the unique key
+orig.execute(text("update command_requests set result = '{\"n\": 4}'::jsonb, completed_at = clock_timestamp()"
+                  " where request_id = :r"), {"r": c4a})
+otx.commit(); orig.close(); t.join(30)
+c4a_ok = blocked == "55P03" and out.get("waited") and out.get("state") == ("committed", {"n": 4})
+set_boundary("now() - interval '1 hour'")
+c4b = uuid7()
+bconn, btx, _ = open_boundary()
+t1, out1 = run_waiting("m01_c4b_claim", claim_in(c4b))
+t2, out2 = run_waiting("m01_c4b_close", close_in(c4b))
+btx.commit(); bconn.close(); t1.join(30); t2.join(30)
+with engine.connect() as c:
+    executed = c.execute(text("select count(*) from command_requests where request_id = :r and kind = 'command'"),
+                         {"r": c4b}).scalar_one()
+c4b_ok = (out1.get("waited") and out2.get("waited") and out1.get("state") in ("P4E07", "P4E06")
+          and out2.get("state", (None,))[0] == "outcome_unknown" and executed == 0
+          and persisted(c4b) == ("closed", {"closed": True, "outcome": "unknown"}))
+check("C4 original, close and boundary together: (a) with the original in flight the boundary is refused (55P03) and"
+      " the waiting close returns the original's committed outcome; (b) with the boundary first, the waiting"
+      " original is refused, the waiting close answers outcome_unknown, nothing executes",
+      c4a_ok and c4b_ok, f"a: boundary={blocked}, close={out}; b: claim={out1}, close={out2}, executed={executed}")
+
+# C5 exact boundary equality across the race: judged by the boundary that committed
+set_boundary("now() - interval '1 hour'")
+bconn, btx, brow = open_boundary()
+edge_ms = int(brow[2].timestamp() * 1000)
+if edge_ms / 1000 < brow[2].timestamp():
+    edge_ms += 1
+at_edge, before_edge = uuid7(edge_ms), uuid7(edge_ms - 1)
+ta, outa = run_waiting("m01_c5a", close_in(at_edge))
+tb, outb = run_waiting("m01_c5b", close_in(before_edge))
+btx.commit(); bconn.close(); ta.join(30); tb.join(30)
+check("C5 exact equality under the race: an id issued at the committed boundary + 5 min (first millisecond) is"
+      " closed definitively; 1 ms earlier answers outcome_unknown; each persisted accordingly",
+      outa.get("state", (None,))[0] == "closed" and outb.get("state", (None,))[0] == "outcome_unknown"
+      and persisted(at_edge) == ("closed", {"closed": True})
+      and persisted(before_edge) == ("closed", {"closed": True, "outcome": "unknown"}), f"{outa}, {outb}")
+
+# C6 snapshot visibility: only READ COMMITTED may claim or close
+set_boundary("now() - interval '1 hour'")
+c6 = {}
+for level in ("repeatable read", "serializable"):
+    for name, act in (("close", close_in), ("claim", claim_in)):
+        rid6 = uuid7()
+        with engine.connect() as c:
+            tx = c.begin()
+            c.execute(text(f"set transaction isolation level {level}"))
+            c.execute(text("select 1 from app_users limit 1"))      # the snapshot is taken here
+            with engine.begin() as b:
+                b.execute(text("select * from command_ledger_record_boundary(:o, 'restore', 'snapshot')"), {"o": mgr})
+            try:
+                act(rid6)(c)
+                c6[f"{level} {name}"] = "ok"
+            except Exception as exc:  # noqa: BLE001
+                c6[f"{level} {name}"] = sqlstate(exc)
+            tx.rollback()
+        c6[f"{level} {name} rows"] = rows_for(rid6)
+        time.sleep(0.01)
+check("C6 a REPEATABLE READ or SERIALIZABLE snapshot could predate the boundary: claim and close refuse it (P4E16)"
+      " with nothing written", all(v in ("P4E16", 0) for v in c6.values())
+      and list(c6.values()).count("P4E16") == 4, json.dumps(c6))
+
+# C7 the wait is bounded and the caller's lock_timeout is respected and restored
+set_boundary("now() - interval '1 hour'")
+bconn, btx, _ = open_boundary()
+t, out = run_waiting("m01_c7", close_in(uuid7()))
+t.join(30)
+with engine.connect() as c:
+    tx = c.begin()
+    c.execute(text("set local lock_timeout = '1s'"))
+    started = time.time()
+    try:
+        close_in(uuid7())(c)
+        strict = None
+    except Exception as exc:  # noqa: BLE001
+        strict = sqlstate(exc)
+    strict_s = time.time() - started
+    tx.rollback()
+btx.rollback(); bconn.close()
+with engine.connect() as c:
+    tx = c.begin()
+    close_in(uuid7())(c)
+    restored = c.execute(text("show lock_timeout")).scalar_one()
+    tx.rollback()
+check("C7 bounded wait: behind an open boundary transaction a close gives up after the 5 s default (55P03) and a"
+      " caller's stricter lock_timeout (1 s) is honoured; the caller's setting is restored afterwards",
+      out.get("state") == "55P03" and 4.5 <= out.get("seconds", 0) <= 7.5 and strict == "55P03" and strict_s < 2.5
+      and restored == "0", f"default: {out}, strict: {strict} in {strict_s:.2f}s, restored={restored!r}")
+
+# C8 claim under the same race (review of claim): refused by the committed boundary, nothing written
+set_boundary("now() - interval '1 hour'")
+c8_id = uuid7()
+bconn, btx, _ = open_boundary()
+t, out = run_waiting("m01_c8", claim_in(c8_id))
+btx.commit(); bconn.close(); t.join(30)
+check("C8 claim waiting on a boundary that commits is refused (P4E07) with no row; an exact retry later is refused"
+      " too", out.get("waited") and out.get("state") == "P4E07" and rows_for(c8_id) == 0 and claim_err(c8_id) == "P4E07",
+      str(out))
+
+# C9 lookup (review of lookup): never waits, never definitive
+set_boundary("now() - interval '1 hour'")
+c9_id = uuid7()
+bconn, btx, _ = open_boundary()
+started = time.time()
+during = lookup_fn(c9_id)[0][0]
+during_s = time.time() - started
+btx.commit(); bconn.close()
+after_commit = lookup_fn(c9_id)[0][0]
+check("C9 lookup takes no lock: during an open boundary it answers at once ('no_record', never proof); after the"
+      " boundary commits it answers outcome_unknown; it writes nothing",
+      during == "no_record" and during_s < 1.0 and after_commit == "outcome_unknown" and rows_for(c9_id) == 0,
+      f"during={during} in {during_s:.3f}s, after={after_commit}")
 
 print(f"{len(failures)} failure(s)")
 sys.exit(1 if failures else 0)

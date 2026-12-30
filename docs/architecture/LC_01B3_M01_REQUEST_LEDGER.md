@@ -2,6 +2,16 @@
 
 Canonical design record for **LC-01B.3** (command-specific retry protection) and migration **M-01**. **Design only.** The owner recorded decisions D1 to D10 on 2026-12-29 (section 8). D1 is subject to independent design review, which this revision is prepared for. Nothing here is implemented: no migration file is in `database/` or in `scripts/run_migrations.py`'s `MIGRATION_ORDER`, and no application code changes.
 
+**Revision 8.1 (LC-01B.3-M01-R8-BOUNDARY-RACE-CLOSURE)** corrects one transaction-ordering defect in revision 8 (`7889040`, independent HOLD, one P2; section 14). The architecture is unchanged.
+- **The defect.** `command_request_close` read the recovery boundary before taking the ledger's write lock. A boundary committing while close waited then produced a definitive "closed" for an ID that was by then before the boundary.
+- **Isolation variants.** Reviewing claim and lookup found the same defect under REPEATABLE READ or SERIALIZABLE: a snapshot taken before the boundary committed let close answer "closed", and let claim execute.
+- **The fix:**
+  - claim and close first call `command_request_enter_ledger()`. It takes `ROW EXCLUSIVE` on the ledger, the lock their INSERT takes anyway, so there is no new lock order;
+  - it runs only under READ COMMITTED (`P4E16` otherwise), so every later statement sees the boundary committed when the lock was granted, and no boundary can commit before the transaction ends;
+  - the wait is bounded by the caller's `lock_timeout`, or 5 s by default (55P03), and the caller's setting is restored;
+  - lookup takes no lock and never waits; its `no_record` is still not proof.
+- **No new** tables, services, dependencies or recovery architecture. SD1 to SD7 and every R5 contract are preserved.
+
 **Revision 8 (LC-01B.3-M01-R8-SIMPLIFIED-DESIGN)** is the MVP design the owner approved on 2026-12-29 (SD1 to SD7, section 8). It keeps revision 5's command idempotency and replaces the recovery machinery of revisions 6 and 7 with one recovery boundary and a supported procedure (section 4.12):
 - **Close always blocks; it proves only after the boundary.** Close always blocks the request ID for good, but answers "not executed" only for an ID issued after the latest recovery boundary. For an earlier ID with no row, it answers `outcome_unknown`, the ID is refused for execution (`P4E07`), and an active manager or administrator resolves it with evidence (`command_request_resolve`). A repeat is a new request.
 - **Boundaries.** The migration records the first boundary. A manager or administrator records one after every supported restore, rollback or ledger repair, with the deployments, workers and scheduled jobs stopped. Recording one is refused while a governed transaction is in flight (55P03) or on a regressed clock (`P4E09`).
@@ -51,9 +61,10 @@ Revision 2 (LC-01B.3-DESIGN-REVIEW) applied the owner decisions and added:
 
 - **Base:** `dcad062e4afb29c3913c4101368565f5bd9a1368` (master, PR #41 squash).
 - **References:** [LC_01A_COMMAND_BOUNDARY.md](LC_01A_COMMAND_BOUNDARY.md) (sections 1, 3.2–3.4, 4, 5), [M02_ROW_REVISIONS.md](M02_ROW_REVISIONS.md), PR #40 (current-account authorization) and PR #41 (exact identifiers, mandatory row revisions, migration locking).
-- **Evidence:** revision 8's SQL is read directly from sections 3.2 to 3.4 and run on disposable clusters ([evidence/lc01b3_design/](evidence/lc01b3_design/), section 13):
-  - **Validator:** all 58 checks on PostgreSQL 16.15 and all 57 on 17.12 (the `pg_dump`/`pg_restore` restore needs a matching `pg_dump`, installed only for 16.15). That is revision 5's 45 checks plus B1 to B11 (boundary, procedure, isolation, resolution, time rule, measured limit).
-  - **Contract model:** 54 scenarios: revision 5's S0 to S14 and R1 to R9, plus U1 to U11, with U10 run 20 times with random inputs.
+- **Evidence:** revision 8.1's SQL is read directly from sections 3.2 to 3.4 and run on disposable clusters ([evidence/lc01b3_design/](evidence/lc01b3_design/), sections 13 and 14):
+  - **Validator:** all 67 checks on PostgreSQL 16.15 and all 66 on 17.12 (the `pg_dump`/`pg_restore` restore needs a matching `pg_dump`, installed only for 16.15). That is revision 5's 45 checks, B1 to B11 (revision 8) and C1 to C9 (the ordering regressions).
+  - **Race probe:** the defect and its isolation variants reproduced at `7889040` and met by revision 8.1, with identical results on both versions.
+  - **Contract model:** 54 scenarios, carried forward unchanged; the race is below the model's level.
 
   Earlier revisions' evidence is kept for the trail.
 
@@ -221,6 +232,12 @@ Integrity, enforced by the database and checked by the evidence script:
 -- * The 5 minutes is the admission skew bound: an id that ran before a
 --   boundary was admitted at most 5 minutes before its issue time, and
 --   before the boundary, so it was issued before boundary + 5 minutes.
+-- * Ordering (revision 8.1): claim and close take the ledger's write lock
+--   (ROW EXCLUSIVE, which conflicts with the boundary's SHARE lock) before
+--   anything reads the boundary, and only under READ COMMITTED (P4E16), so
+--   the boundary they judge by is the one committed when they hold the lock;
+--   no boundary can commit until they finish. The wait is bounded by the
+--   caller's lock_timeout, or 5 s when it has none (55P03).
 -- * An outcome_unknown id is resolved only by an active manager or
 --   administrator, with evidence, written once (section 8); a repeat is a
 --   new request. Revision 6/7 machinery (fingerprint, certification,
@@ -392,6 +409,9 @@ begin
     -- unless its committed row survived (then the insert conflicts and the
     -- claim replays). Committed rows are visible here; an id with no
     -- committed row is refused rather than waited for.
+    if new.kind = 'command' and current_setting('transaction_isolation') <> 'read committed' then
+        raise exception using errcode = 'P4E16', message = 'read_committed_required';
+    end if;
     if new.kind = 'command' and command_request_before_boundary(new.request_id)
        and not exists (select 1 from command_requests cr
                         where cr.account_id = new.account_id and cr.request_id = new.request_id) then
@@ -479,6 +499,32 @@ create constraint trigger trg_command_requests_completed
     deferrable initially deferred
     for each row execute function command_requests_completed();
 
+-- Revision 8.1: enter the ledger before judging anything by its boundary.
+-- ROW EXCLUSIVE is the lock the INSERT takes anyway, so no new lock order
+-- arises; taking it first means a boundary being recorded (SHARE) has either
+-- committed - and is visible to every later statement under READ COMMITTED -
+-- or cannot start until this transaction ends (it is refused with 55P03,
+-- NOWAIT). A REPEATABLE READ or SERIALIZABLE snapshot could predate the
+-- boundary, so those levels are refused. The wait is bounded: the caller's
+-- lock_timeout, or 5 s when it has none, restored afterwards.
+create or replace function command_request_enter_ledger() returns void
+language plpgsql as $$
+declare
+    prior text := current_setting('lock_timeout');
+begin
+    if current_setting('transaction_isolation') <> 'read committed' then
+        raise exception using errcode = 'P4E16', message = 'read_committed_required';
+    end if;
+    if prior = '0' then
+        perform set_config('lock_timeout', '5s', true);
+    end if;
+    lock table command_requests in row exclusive mode;
+    if prior = '0' then
+        perform set_config('lock_timeout', prior, true);
+    end if;
+end
+$$;
+
 -- 6. One identity on every path that returns or acknowledges an outcome --------------
 -- The command's own transaction calls command_request_claim after
 -- authorize_current and before any operational lock. A conflicting insert
@@ -492,6 +538,7 @@ language plpgsql as $$
 declare
     existing command_requests;
 begin
+    perform command_request_enter_ledger();
     insert into command_requests (account_id, request_id, command, hash_version, request_hash,
                                   aggregate_type, aggregate_id)
     values (p_account_id, p_request_id, p_command, p_hash_version, p_request_hash, p_aggregate_type, p_aggregate_id)
@@ -536,6 +583,8 @@ declare
     existing command_requests;
     tombstone jsonb;
 begin
+    -- Revision 8.1: lock first, then judge by the boundary committed now.
+    perform command_request_enter_ledger();
     tombstone := case when command_request_before_boundary(p_request_id)
                       then jsonb_build_object('closed', true, 'outcome', 'unknown')
                       else jsonb_build_object('closed', true) end;
@@ -563,9 +612,10 @@ begin
 end
 $$;
 
--- Lookup: read-only. 'no_record' (an id from after the latest boundary) is
--- not proof of non-execution - an original may still be in flight - and
--- only close gives a definitive answer. 'outcome_unknown': no row, from
+-- Lookup: read-only, takes no lock and never waits. 'no_record' (an id from
+-- after the latest boundary) is not proof of non-execution - an original may
+-- still be in flight, or a boundary may be committing - and only close gives
+-- a definitive answer. 'outcome_unknown': no row, from
 -- before the boundary, or an unresolved outcome_unknown block.
 create or replace function command_request_lookup(
     p_account_id integer, p_request_id uuid, p_command text, p_aggregate_type text, p_aggregate_id bigint)
@@ -835,6 +885,7 @@ drop function if exists command_ledger_require_resolver(integer);
 drop function if exists command_ledger_append_only();
 drop function if exists command_ledger_boundaries_stamp();
 drop function if exists command_request_before_boundary(uuid);
+drop function if exists command_request_enter_ledger();
 drop function if exists command_requests_guard();
 drop function if exists command_requests_completed();
 drop function if exists command_requests_stamp();
@@ -890,7 +941,7 @@ A read-only lookup cannot see an original that is still executing: its claim is 
   - A different command or load gets `P4E05` (422 `request_id_reused`), with nothing returned or written; this holds after waiting for a concurrent original too.
   - A repeated close with the same identity returns `already_closed`.
   - A command claim on a closed ID with the same identity gets `P4E06` (409 `request_closed`).
-- **Blocking versus proof (revision 8).** Close always blocks the ID permanently. Without a row it answers `closed` (no execution) only for an ID issued at or after the latest recovery boundary plus 5 minutes. For an earlier ID it still blocks, but answers `outcome_unknown` (200, state `outcome_unknown`). A claim for such an ID is refused (`P4E07`, 409 `request_outcome_unknown`), and lookup answers `outcome_unknown`. A surviving row from before the boundary is answered exactly as above. Only an active manager or administrator resolves an `outcome_unknown` block (section 4.12), after which close and lookup answer `resolved` with the resolution.
+- **Blocking versus proof (revision 8).** Close always blocks the ID permanently. Without a row it answers `closed` (no execution) only for an ID issued at or after the latest recovery boundary plus 5 minutes. For an earlier ID it still blocks, but answers `outcome_unknown` (200, state `outcome_unknown`). A claim for such an ID is refused (`P4E07`, 409 `request_outcome_unknown`), and lookup answers `outcome_unknown`. *Revision 8.1: claim and close judge by the boundary only after taking the ledger's write lock, under READ COMMITTED (section 4.12, "Ordering").* A surviving row from before the boundary is answered exactly as above. Only an active manager or administrator resolves an `outcome_unknown` block (section 4.12), after which close and lookup answer `resolved` with the resolution.
 
 **Lifecycle states (revision 4)** add **closed (not executed)** to revision 3's states.
 - **From outcome unknown,** the client tries the lookup first. Then, while the ID is still valid, either an exact retry (inputs re-entered and the fingerprint matches) or, at the operator's choice, **close**.
@@ -1325,6 +1376,14 @@ Every revision-5 validator check and contract scenario runs unchanged against th
   The client offers that repeat only after the resolution: `needs_resolution` blocks a new action (U4). The application layer authorizes the resolver as well (`application/` boundary).
 - **SMS (additional requirement 5).** A `pending` or `processing` event created before the latest boundary becomes `uncertain` and is never sent automatically (U6). Every rule in section 4.6 is unchanged, including request-specific provider evidence, at most one automatic call, and a resend being a new request. Manual SMS resolutions now also need a manager or administrator (SD4; contract R8).
 
+**Ordering against boundary recording (revision 8.1).** A boundary is recorded under a `SHARE` lock on the ledger (`NOWAIT`). Claim and close call `command_request_enter_ledger()` before anything reads the boundary:
+- **The lock comes first.** It takes `ROW EXCLUSIVE`, the lock their INSERT needs anyway, so no new lock order or deadlock path is introduced.
+- **The boundary judged is the one committed now.** Once the lock is granted, any boundary recording that held `SHARE` has committed or rolled back. Under READ COMMITTED each later statement takes a fresh snapshot, so close's tombstone and the claim's trigger judge by the boundary committed at that moment (C1, C3, C5, C8).
+- **No boundary can overtake.** While the lock is held, no boundary can start: it is refused at once with 55P03 (C2, C4).
+- **Other isolation levels are refused.** A REPEATABLE READ or SERIALIZABLE snapshot could predate the boundary. Claim and close refuse such transactions (`P4E16`), and the stamp trigger refuses them for command rows (C6). The application already runs command transactions at PostgreSQL's default, READ COMMITTED; nothing in the repository sets another level.
+- **Bounded wait.** The caller's `lock_timeout`, or 5 s when it is 0, ends the wait with 55P03; the caller's setting is restored (C7).
+- **Lookup is advisory.** It takes no lock and never waits. During a boundary recording it may still answer `no_record`, which is never proof; close remains the only definitive answer (C9).
+
 **The supported restoration procedure.** This covers a restore, a destructive rollback, or any repair that rewrites ledger rows (SD3, additional requirement 2):
 
 | Step | Action | Enforced by |
@@ -1402,7 +1461,7 @@ PR #41's lessons, applied:
    - `command_request_resolve` behind a manager- or administrator-only API operation and Streamlit control, authorized at the `application/` boundary, listing open `outcome_unknown` blocks for the resolver;
    - `command_ledger_record_boundary` as a maintainer script (`scripts/`), never an application page;
    - the runbook (section 4.12) in the operations documentation;
-   - mappings `P4E07` → 409 `request_outcome_unknown`, `P4E09` → 409 `ledger_clock_regression`, `P4E14` → 403, `P4E15` → 409 `resolution_not_applicable`, and 55P03 from the boundary script → "maintenance isolation incomplete".
+   - mappings `P4E07` → 409 `request_outcome_unknown`, `P4E09` → 409 `ledger_clock_regression`, `P4E14` → 403, `P4E15` → 409 `resolution_not_applicable`, and 55P03 from the boundary script → "maintenance isolation incomplete". Revision 8.1: 55P03 from claim or close → 503 `ledger_busy` (retry later); `P4E16` → 500 (a programming error: governed command transactions must stay READ COMMITTED). Tests: C1 to C9 as integration tests.
    - *(Revision 6 and 7 operations, superseded: certify, invalidate, ledger-status, reconciliation queue, deployment marker.)*
 
    Tests: an in-flight original that commits or rolls back; identity mismatch on every path, including after waiting; a repeated close; a late original after close (`P4E06`); close at any age; authorization before close and lookup.
@@ -1492,6 +1551,9 @@ Measured on disposable PostgreSQL 16 and 17.12 with synthetic data. "Covered" me
 | M14 | The limit is documented and measured: a restore without a boundary is not detected | V B11; C U8 |
 | M15 | Maintenance isolation: a boundary is never recorded while a governed transaction is in flight (55P03). The procedure stops the API, Streamlit, workers and `process-jobs.yml`, and ends active sessions. A claim racing a boundary is judged against it | V B5; C U5 |
 | M16 | Boundary equality and clock behaviour: issue time exactly at boundary + 5 min is *after*, 1 ms earlier is *before*; a boundary on a clock behind the latest boundary or admission is refused (`P4E09`); `recorded_at` is the server clock | V B2, B3, B4; C U1, U9 |
+| M18 | Ordering (revision 8.1): claim and close take the ledger's write lock before reading the boundary. A boundary that commits while either waits governs the answer: close `outcome_unknown`, claim `P4E07`. One that rolls back does not. A boundary never starts while a claim or close holds the lock (55P03). Exact equality holds across the race, and persisted and returned outcomes agree | V C1 to C5, C8 |
+| M19 | Snapshot visibility: claim and close refuse REPEATABLE READ and SERIALIZABLE (`P4E16`) with nothing written; lookup takes no lock and is never definitive | V C6, C9 |
+| M20 | Bounded waits: a claim or close behind a boundary recording gives up after the caller's `lock_timeout` or 5 s (55P03), and the caller's setting is restored; boundary recording never waits (NOWAIT). No new lock order | V C2, C4, C7 |
 | M17 | The time rule: every ID admitted before a boundary is classified *before* it, whatever its allowed skew; an ID issued beyond the skew is never admitted. **Independent validation required (SD7)** | V B9; C U10 |
 
 ## 8. Owner decision record (2026-12-29)
@@ -1650,5 +1712,37 @@ Measured on disposable PostgreSQL 17.12 and 16.15 with synthetic data:
 | Additional requirement 7: deployment gate | G-1 to G-7 recorded as a gate before deployment | Section 4.13 |
 
 The revision 6 and 7 machinery is removed from the MVP SQL, which measures 429 non-comment lines, 16 functions and 3 tables, against revision 7's 674 lines and revision 5's 261, 19 functions and 3 tables. Their evidence files stay in the evidence directory as history.
+
+## 14. Revision 8.1 closure: boundary race (review of `7889040`)
+
+**The finding:** `command_request_close` evaluated the recovery boundary before acquiring the ledger write lock.
+
+**Before and after** (`probe_m01_r81_race.py`, `r81_race_probes.txt`; identical on PostgreSQL 17.12 and 16.15):
+
+| Scenario | `7889040` (revision 8) | Revision 8.1 |
+| --- | --- | --- |
+| RACE-1: the boundary commits while close waits for the ledger lock (the reported defect) | **`closed`**, persisted `{"closed": true}`: a false definitive non-execution | `outcome_unknown`, persisted `{"closed": true, "outcome": "unknown"}` |
+| RACE-2: the same race for a claim, READ COMMITTED | `P4E07` (the trigger already ran after the lock) | `P4E07` |
+| RACE-3: REPEATABLE READ close with a snapshot from before the boundary | **`closed`** (same defect through the snapshot) | `P4E16`, nothing written |
+| RACE-4: REPEATABLE READ claim with a snapshot from before the boundary | **`claimed`, executed** | `P4E16`, nothing written |
+
+**Deterministic regressions** (validator C1 to C9, all passing on both versions):
+- **C1:** the boundary commits before close acquires its lock.
+- **C2:** close completes before the boundary is recorded; a boundary attempted while close is open is refused in 1 ms (55P03).
+- **C3:** the boundary recording rolls back.
+- **C4:** an original request, a close and a boundary recording run concurrently, in both orders.
+- **C5:** exact boundary equality across the race.
+- **C6:** REPEATABLE READ and SERIALIZABLE are refused.
+- **C7:** waits are bounded: 5.0 s by default, 1.0 s under a caller's 1 s `lock_timeout`, with the caller's setting restored.
+- **C8:** a claim under the same race.
+- **C9:** lookup does not block.
+
+Persisted and returned outcomes are compared in C1 to C5.
+
+**Carried forward unchanged:**
+- the revision 5 checks, B1 to B11 and the contract model's 54 scenarios, all passing;
+- storage at 422 bytes per row;
+- SD1 to SD7;
+- the unsupported scenarios and the deployment gate (section 4.13).
 
 Separately tracked, unchanged by this design: LC-08-SCHEMA-01, AUTH-READ-01, the remaining static coverage guard P3, backup restoration, and the legacy Streamlit inbox bypass.
