@@ -63,7 +63,13 @@ with tempfile.TemporaryDirectory() as tmp:
         fh.write(subprocess.run(["git", "show", f"{REVIEWED}:docs/architecture/evidence/lc01b3_design/contract_scenarios.py"],
                                 check=True, capture_output=True, text=True).stdout)
     old = load("model_b52fb62", old_path)
-    new = load("model_r6", os.path.join(HERE, "contract_scenarios.py"))
+    # The revision-6 model as reviewed (6a7b0ce); the working tree carries later revisions.
+    r6_path = os.path.join(tmp, "model_r6.py")
+    with open(r6_path, "w", encoding="utf-8") as fh:
+        fh.write(subprocess.run(["git", "show", "6a7b0cec38955fdc575606ee52f9780ee4f7b639:"
+                                 "docs/architecture/evidence/lc01b3_design/contract_scenarios.py"],
+                                check=True, capture_output=True, text=True).stdout)
+    new = load("model_r6", r6_path)
     for how in ("drop_and_recreate", "restore"):
         state, new_action, retry, executions = lost_history(old, how=how)
         report(f"R6-1 b52fb62 model, {how}: recovery after lost history must not read absence as non-execution",

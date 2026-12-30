@@ -8,7 +8,9 @@ after issue, and every path that returns or acknowledges an outcome compares
 the stored command identity (command, aggregate type, aggregate id). Revision 6
 adds continuity segments (section 4.10): after any restart, restore or ledger
 re-creation a missing row is never proof, and unverifiable requests go to an
-operator. It is not runtime code
+operator. Revision 7 adds the deployment marker, the supported maintenance
+procedure, and explicit generations (section 4.11; T12 to T16). It is not
+runtime code
 and proves nothing about an implementation; it makes the required behaviour
 precise and executable, and the implementation's tests (section 6, step 3)
 must reproduce these scenarios against the real client, API and database.
@@ -47,6 +49,10 @@ class Epoch:
     certified_at: float
     instance: int             # the running server instance (start time, timeline, system identifier, database)
     ledger: int               # the ledger tables' incarnation (relation OIDs)
+    kind: str = "certification"   # "certification" | "invalidation" (revision 7)
+
+
+DEPLOYED = object()   # "the marker this application deployment is configured with" (revision 7)
 
 
 @dataclass
@@ -68,36 +74,65 @@ class Server:
     instance: int = 1
     ledger: int = 1
     _generations: int = 0
+    # Revision 7: the deployment setting COMMAND_LEDGER_GENERATION, held outside the database. No restore
+    # touches it; only the operator changes it, as a step of the supported maintenance procedure.
+    app_marker: str | None = None
 
     # ---- continuity segments
     def trust(self):
         if not self.epochs:
             return "uncertified_missing", None, None
         latest = self.epochs[-1]
+        if latest.kind == "invalidation":
+            return "invalidated", latest.generation, None
         if (latest.instance, latest.ledger) != (self.instance, self.ledger):
             return "uncertified_boundary", latest.generation, None
         return "trusted", latest.generation, latest.certified_at + SKEW
 
     def generation(self):
+        """What the ledger-status endpoint gives this deployment to stamp on new request ids: the current
+        generation only when the ledger is trusted and the deployment's marker is current (revision 7)."""
         state, generation, _ = self.trust()
-        return generation if state == "trusted" else None
+        return generation if state == "trusted" and self.app_marker == generation else None
+
+    def _boundary_row(self, operator, expected_generation, kind):
+        latest = self.epochs[-1].generation if self.epochs else None
+        if latest != expected_generation:
+            return None, {"status": 409, "error": "ledger_certification_conflict"}    # P4E10
+        if operator not in self.operators:
+            return None, {"status": 403}
+        self._generations += 1
+        epoch = Epoch(f"{kind[0]}{self._generations}-i{self.instance}-l{self.ledger}", self.now, self.instance,
+                      self.ledger, kind)
+        self.epochs.append(epoch)
+        return epoch, None
+
+    def invalidate(self, operator, expected_generation):
+        """Revision 7: the mandatory first step of destructive maintenance; closes the segment at once."""
+        epoch, refused = self._boundary_row(operator, expected_generation, "invalidation")
+        return refused or {"status": 200, "generation": epoch.generation}
 
     def certify(self, operator, expected_generation):
         latest = self.epochs[-1].generation if self.epochs else None
-        if latest != expected_generation:
-            return {"status": 409, "error": "ledger_certification_conflict"}          # P4E10
-        if operator not in self.operators:
-            return {"status": 403}
-        self._generations += 1
-        epoch = Epoch(f"g{self._generations}-i{self.instance}-l{self.ledger}", self.now, self.instance, self.ledger)
-        self.epochs.append(epoch)
-        return {"status": 200, "generation": epoch.generation, "accepting_from": epoch.certified_at + SKEW}
+        if latest == expected_generation and self.trust()[0] == "trusted":
+            return {"status": 409, "error": "ledger_invalidation_required"}          # P4E13 (revision 7)
+        epoch, refused = self._boundary_row(operator, expected_generation, "certification")
+        return refused or {"status": 200, "generation": epoch.generation,
+                           "accepting_from": epoch.certified_at + SKEW}
 
-    def _continuity(self, rid, generation):
+    def _continuity(self, rid, generation, marker=DEPLOYED):
         state, current, accepting_from = self.trust()
         if state != "trusted":
             return state
-        if (generation is not None and generation != current) or self._issued(rid) < accepting_from:
+        marker = self.app_marker if marker is DEPLOYED else marker
+        if marker is None:
+            return "marker_missing"
+        if marker != current:
+            return "marker_mismatch"
+        if generation is None:
+            return "generation_missing"
+        # The generation decides; the issue time can only refuse, never admit (revision 7).
+        if generation != current or self._issued(rid) < accepting_from:
             return "unverifiable"
         return "in_segment"
 
@@ -116,10 +151,14 @@ class Server:
 
     def restore(self, snapshot):
         """Restore to an earlier backup: everything in the database returns to the snapshot, on a new instance.
-        Effects outside the database (executions, provider calls) stay."""
+        Effects outside the database (executions, provider calls) and the deployment marker stay."""
+        self.restore_in_place(snapshot)
+        self.instance += 1
+
+    def restore_in_place(self, snapshot):
+        """Revision 7: a privileged in-place data restore - same instance, same tables, fingerprint unchanged."""
         snap = deepcopy(snapshot)
         self.rows, self.epochs, self.reconciliations = snap["rows"], snap["epochs"], snap["reconciliations"]
-        self.instance += 1
         self.in_flight.clear()
 
     def drop_ledger(self):
@@ -146,18 +185,20 @@ class Server:
             return {"status": 422, "error": "request_clock_skew"}
         return None
 
-    def _governed(self, rid, generation):
-        continuity = self._continuity(rid, generation)
+    def _governed(self, rid, generation, marker=DEPLOYED):
+        continuity = self._continuity(rid, generation, marker)
+        if continuity == "generation_missing":
+            return continuity, {"status": 422, "error": "request_generation_missing"}    # P4E12 (revision 7)
         if continuity not in ("in_segment", "unverifiable"):
             return continuity, {"status": 503, "error": "ledger_uncertified"}            # P4E08
         return continuity, None
 
-    def begin_command(self, account, rid, identity, request_hash, effect, generation=None):
+    def begin_command(self, account, rid, identity, request_hash, effect, generation=None, marker=DEPLOYED):
         """Claim admitted now; the effect commits later (commit_command)."""
         refused = self._authorize(account, identity[0])
         if refused:
             return refused
-        continuity, refused = self._governed(rid, generation)
+        continuity, refused = self._governed(rid, generation, marker)
         refused = refused or self._window(rid, WINDOW)
         if refused:
             return refused
@@ -184,8 +225,8 @@ class Server:
     def rollback_command(self, account, rid):
         self.in_flight.pop((account, rid))
 
-    def command(self, account, rid, identity, request_hash, effect, generation=None):
-        started = self.begin_command(account, rid, identity, request_hash, effect, generation)
+    def command(self, account, rid, identity, request_hash, effect, generation=None, marker=DEPLOYED):
+        started = self.begin_command(account, rid, identity, request_hash, effect, generation, marker)
         return self.commit_command(account, rid) if started["status"] == "admitted" else started
 
     @staticmethod
@@ -204,11 +245,11 @@ class Server:
             return "reconciled"
         return closed_word if row.kind == "closed" else "committed"
 
-    def close(self, account, rid, identity, generation=None):
+    def close(self, account, rid, identity, generation=None, marker=DEPLOYED):
         refused = self._authorize(account, identity[0])
         continuity = None
         if not refused:
-            continuity, refused = self._governed(rid, generation)
+            continuity, refused = self._governed(rid, generation, marker)
         if not refused and self.now < self._issued(rid) - SKEW:
             refused = {"status": 422, "error": "request_clock_skew"}       # no upper bound on a close
         if refused:
@@ -226,13 +267,14 @@ class Server:
         self.rows[key] = Row("closed", identity, None, {"closed": True}, self.now, self.generation())
         return {"status": 200, "state": "closed"}
 
-    def lookup(self, account, rid, identity, generation=None):
+    def lookup(self, account, rid, identity, generation=None, marker=DEPLOYED):
+        """Read-only. A legacy record with no generation gets a surviving outcome or 'unverifiable'."""
         refused = self._authorize(account, identity[0])
         if refused:
             return refused
         row = self.rows.get((account, rid))  # never another account's row: the key includes the account
         if row is None:
-            if self._continuity(rid, generation) == "in_segment":
+            if self._continuity(rid, generation, marker) == "in_segment":
                 return {"status": 404, "state": "no_record"}             # not proof: an original may be in flight
             return {"status": 404, "state": "unverifiable"}              # no row can be proof for this id
         if row.identity != identity:
@@ -240,13 +282,13 @@ class Server:
         return {"status": 200, "state": self._row_state(row, "closed"), "result": row.result}
 
     # ---- operator reconciliation
-    def report(self, account, rid, identity, generation=None):
+    def report(self, account, rid, identity, generation=None, marker=DEPLOYED):
         refused = self._authorize(account, identity[0])
         if refused:
             return refused
-        if self.trust()[0] != "trusted":
+        if self._continuity(rid, generation, marker) not in ("in_segment", "unverifiable", "generation_missing"):
             return {"status": 503, "error": "ledger_uncertified"}
-        found = self.lookup(account, rid, identity, generation)
+        found = self.lookup(account, rid, identity, generation, marker)
         if found.get("state") != "unverifiable":
             return found
         report = self.reconciliations.setdefault((account, rid), {"identity": identity, "resolution": None})
@@ -254,10 +296,10 @@ class Server:
             return {"status": 422, "error": "request_id_reused"}
         return {"status": 202, "state": "reported", "resolution": report["resolution"]}
 
-    def reconcile(self, operator, account, rid, identity, resolution, evidence):
+    def reconcile(self, operator, account, rid, identity, resolution, evidence, marker=DEPLOYED):
         if operator not in self.operators:
             return {"status": 403}
-        if self.trust()[0] != "trusted":
+        if self._continuity(rid, None, marker) != "generation_missing":       # trusted, with a current marker
             return {"status": 503, "error": "ledger_uncertified"}
         report = self.reconciliations.get((account, rid))
         if report is None:
@@ -422,7 +464,7 @@ def server_at(now=1_000_000.0):
     """An intact ledger: certified on this instance 60 days before `now`."""
     server = Server(now=now - 60 * 24 * HOUR, permissions={ACCOUNT: {CMD, "documents.attach"}, OTHER: {CMD}},
                     operators={OPERATOR})
-    server.certify(OPERATOR, None)
+    server.app_marker = server.certify(OPERATOR, None)["generation"]
     server.now = now
     return server
 
@@ -438,8 +480,8 @@ def test_s0_model_sanity_exact_retry_replays_without_a_second_execution():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    first = server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
-    again = server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2")
+    first = server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation())
+    again = server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2", generation=server.generation())
     assert first["status"] == again["status"] == 200 and again["replayed"]
     assert server.executions == [(ACCOUNT, "row-1")]
 
@@ -447,7 +489,7 @@ def test_s0_model_sanity_exact_retry_replays_without_a_second_execution():
 def test_s1_commit_then_lost_response_dialog_close_refresh_remount_recover_the_same_id():
     server, storage = server_at(), Storage()
     rid = submit(server, PendingRegister(storage, ACCOUNT))
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")  # committed; response lost
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation())  # committed; response lost
     remounted = PendingRegister(storage, ACCOUNT)                      # dialog closed, page refreshed, remounted
     assert [r["request_id"] for r in remounted.records()] == [rid]
     assert recover(server, remounted, rid) == "committed"
@@ -457,19 +499,19 @@ def test_s1_commit_then_lost_response_dialog_close_refresh_remount_recover_the_s
 def test_s2_another_account_on_the_same_device_neither_sees_nor_resolves_it():
     server, storage = server_at(), Storage()
     rid = submit(server, PendingRegister(storage, ACCOUNT))
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation())
     other = PendingRegister(storage, OTHER)
     assert other.records() == []
-    assert server.lookup(OTHER, rid, IDENT)["status"] == 404               # the key includes the account
-    assert server.close(OTHER, rid, IDENT)["state"] == "closed"            # closes OTHER's own key only
-    assert server.lookup(ACCOUNT, rid, IDENT)["state"] == "committed"      # the first account's outcome is intact
+    assert server.lookup(OTHER, rid, IDENT, generation=server.generation())["status"] == 404               # the key includes the account
+    assert server.close(OTHER, rid, IDENT, generation=server.generation())["state"] == "closed"            # closes OTHER's own key only
+    assert server.lookup(ACCOUNT, rid, IDENT, generation=server.generation())["state"] == "committed"      # the first account's outcome is intact
     assert PendingRegister(storage, ACCOUNT).records()                   # still recoverable by its owner
 
 
 def test_s3_same_account_sign_in_recovery_and_lost_permission():
     server, storage = server_at(), Storage()
     rid = submit(server, PendingRegister(storage, ACCOUNT))
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation())
     signed_in_again = PendingRegister(storage, ACCOUNT)                  # token expired; same account signs in
     assert recover(server, signed_in_again, rid) == "committed"
     server.permissions[ACCOUNT] = set()                                  # role lost the permission
@@ -498,7 +540,7 @@ def test_s5_exact_retry_only_with_the_original_inputs():
     entry = reg.get(rid)
     assert not exact_retry_allowed(entry, {**PAYLOAD, "message_body": "Gate 4, PIN 5512"})
     assert exact_retry_allowed(entry, dict(PAYLOAD))
-    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")["status"] == 200
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation())["status"] == 200
 
 
 def test_s6_a_new_action_is_separate_and_only_after_a_definitive_state():
@@ -511,15 +553,15 @@ def test_s6_a_new_action_is_separate_and_only_after_a_definitive_state():
     assert can_start_new_action(reg.get(rid))
     fresh = submit(server, reg, nonce="b")
     assert fresh != rid                                                  # a fresh id, labelled as a new action
-    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "late")["error"] == "request_closed"
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "late", generation=server.generation())["error"] == "request_closed"
 
 
 def test_s7_close_while_the_original_is_in_flight_yields_one_execution():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    assert server.begin_command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")["status"] == "admitted"
-    assert server.lookup(ACCOUNT, rid, IDENT)["state"] == "no_record"            # revision 3's blind spot
+    assert server.begin_command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation())["status"] == "admitted"
+    assert server.lookup(ACCOUNT, rid, IDENT, generation=server.generation())["state"] == "no_record"            # revision 3's blind spot
     assert recover(server, reg, rid, close_if_unknown=True) == "waiting"       # the close waits on the key
     server.now += 1
     server.commit_command(ACCOUNT, rid)
@@ -534,7 +576,7 @@ def test_s8_original_arriving_after_close_never_executes():
     reg.set_state(rid, "outcome_unknown")
     assert recover(server, reg, rid, close_if_unknown=True) == "closed_not_executed"
     server.now += 60
-    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1") == {"status": 409, "error": "request_closed"}
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation()) == {"status": 409, "error": "request_closed"}
     assert server.executions == []
 
 
@@ -542,9 +584,9 @@ def test_s9_expired_with_retained_outcome_is_viewable_never_re_executed():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation())
     server.now += WINDOW + 1
-    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2")["error"] == "request_expired"
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2", generation=server.generation())["error"] == "request_expired"
     assert recover(server, reg, rid) == "expired_with_outcome"
     assert server.executions == [(ACCOUNT, "row-1")]
 
@@ -563,7 +605,7 @@ def test_s11_an_original_in_flight_for_any_time_still_resolves_to_one_execution(
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    server.begin_command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.begin_command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation())
     server.now += 30 * HOUR                                               # far past any assumed transaction lifetime
     assert recover(server, reg, rid, close_if_unknown=True) == "waiting"  # close admitted, waits on the key
     assert server.commit_command(ACCOUNT, rid)["status"] == 200           # no deadline: it may commit
@@ -574,31 +616,31 @@ def test_s11_an_original_in_flight_for_any_time_still_resolves_to_one_execution(
 def test_s12_close_never_returns_another_commands_or_another_loads_outcome():
     server, storage = server_at(), Storage()
     rid = submit(server, PendingRegister(storage, ACCOUNT))
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", generation=server.generation())
     for other in (("documents.attach", "load", "9007199254740993"), (CMD, "load", "9007199254740995")):
-        assert server.close(ACCOUNT, rid, other) == {"status": 422, "error": "request_id_reused"}
-        assert server.lookup(ACCOUNT, rid, other) == {"status": 422, "error": "request_id_reused"}
-        assert server.command(ACCOUNT, rid, other, fingerprint(PAYLOAD), "x")["error"] == "request_id_reused"
-    assert server.close(ACCOUNT, rid, IDENT)["state"] == "committed"
+        assert server.close(ACCOUNT, rid, other, generation=server.generation()) == {"status": 422, "error": "request_id_reused"}
+        assert server.lookup(ACCOUNT, rid, other, generation=server.generation()) == {"status": 422, "error": "request_id_reused"}
+        assert server.command(ACCOUNT, rid, other, fingerprint(PAYLOAD), "x", generation=server.generation())["error"] == "request_id_reused"
+    assert server.close(ACCOUNT, rid, IDENT, generation=server.generation())["state"] == "committed"
 
 
 def test_s13_a_repeated_close_is_acknowledged_only_for_the_same_identity():
     server = server_at()
     rid = ("c", server.now)
-    assert server.close(ACCOUNT, rid, IDENT)["state"] == "closed"
-    assert server.close(ACCOUNT, rid, IDENT)["state"] == "already_closed"
-    assert server.close(ACCOUNT, rid, ("documents.attach", "load", "9007199254740993"))["error"] == "request_id_reused"
-    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "late")["error"] == "request_closed"
+    assert server.close(ACCOUNT, rid, IDENT, generation=server.generation())["state"] == "closed"
+    assert server.close(ACCOUNT, rid, IDENT, generation=server.generation())["state"] == "already_closed"
+    assert server.close(ACCOUNT, rid, ("documents.attach", "load", "9007199254740993"), generation=server.generation())["error"] == "request_id_reused"
+    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "late", generation=server.generation())["error"] == "request_closed"
 
 
 def test_s14_close_waiting_for_a_concurrent_original_of_another_command_is_refused():
     server = server_at()
     rid = ("x", server.now)
     attach = ("documents.attach", "load", "9007199254740993")
-    server.begin_command(ACCOUNT, rid, attach, "h-doc", "doc-1")
-    assert server.close(ACCOUNT, rid, IDENT)["status"] == "waiting"
+    server.begin_command(ACCOUNT, rid, attach, "h-doc", "doc-1", generation=server.generation())
+    assert server.close(ACCOUNT, rid, IDENT, generation=server.generation())["status"] == "waiting"
     server.commit_command(ACCOUNT, rid)
-    assert server.close(ACCOUNT, rid, IDENT) == {"status": 422, "error": "request_id_reused"}
+    assert server.close(ACCOUNT, rid, IDENT, generation=server.generation()) == {"status": 422, "error": "request_id_reused"}
     assert server.executions == [(ACCOUNT, "doc-1")]
 
 
@@ -779,13 +821,35 @@ class Dispatcher:
             event.state = "delivered"
 
 
-def recertify(server, reason_gap=SKEW + 1):
-    """An operator certifies the running instance; new ids are issued once the boundary has passed."""
+def recertify(server, gap=SKEW + 1):
+    """After a detected boundary (restart, restore to a new instance, re-created ledger): an operator certifies
+    the running instance and every deployment's marker is set to the new generation (revision 7)."""
     state, generation, _ = server.trust()
+    assert state != "trusted", state
     done = server.certify(OPERATOR, generation)
     assert done["status"] == 200, done
-    server.now += reason_gap
+    server.app_marker = done["generation"]
+    server.now += gap
     return done["generation"]
+
+
+def supported_maintenance(server, work, gap=SKEW + 1):
+    """Revision 7, the supported procedure for destructive maintenance on the running instance:
+    1 invalidate, 2 move every deployment's marker off the old generation, 3 the work (an in-place restore,
+    a data repair), 4 invalidate again if the work brought a certification back, 5 certify a new generation,
+    6 set every deployment's marker to it."""
+    assert server.invalidate(OPERATOR, server.trust()[1])["status"] == 200
+    server.app_marker = None
+    work()
+    if server.trust()[0] == "trusted":                       # the work restored a certification
+        assert server.certify(OPERATOR, server.trust()[1])["error"] == "ledger_invalidation_required"
+        assert server.invalidate(OPERATOR, server.trust()[1])["status"] == 200
+    return recertify(server, gap)
+
+
+def send(server, reg, rid, effect, **kw):
+    """The client sends the request with the generation it stored when the id was minted."""
+    return server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), effect, reg.get(rid)["generation"], **kw)
 
 
 def test_t0_lost_history_is_never_read_as_proof_of_non_execution():
@@ -795,13 +859,13 @@ def test_t0_lost_history_is_never_read_as_proof_of_non_execution():
     reg = PendingRegister(storage, ACCOUNT)
     snapshot = server.backup()
     rid = submit(server, reg)
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1 (SMS sent)", reg.get(rid)["generation"])
+    send(server, reg, rid, "row-1 (SMS sent)")
     server.restore(snapshot)                                          # the row is lost; the SMS is not
     recertify(server)
     assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
     assert not can_start_new_action(reg.get(rid))
-    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2")["error"] == "ledger_continuity_unverifiable"
-    assert server.close(ACCOUNT, rid, IDENT)["error"] == "ledger_continuity_unverifiable"
+    assert send(server, reg, rid, "row-2")["error"] == "ledger_continuity_unverifiable"
+    assert server.close(ACCOUNT, rid, IDENT, reg.get(rid)["generation"])["error"] == "ledger_continuity_unverifiable"
     assert server.executions == [(ACCOUNT, "row-1 (SMS sent)")]
 
 
@@ -809,7 +873,7 @@ def test_t1_intact_ledger_keeps_revision_5_behaviour():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     done, unknown = submit(server, reg, nonce="d"), submit(server, reg, nonce="u")
-    server.command(ACCOUNT, done, IDENT, fingerprint(PAYLOAD), "row-1")
+    send(server, reg, done, "row-1")
     server.now += 30 * 24 * HOUR                                      # same segment, a month later
     assert recover(server, reg, done) == "expired_with_outcome"
     assert recover(server, reg, unknown, close_if_unknown=True) == "closed_not_executed"   # still definitive
@@ -820,16 +884,15 @@ def test_t2_ledger_drop_and_recreation():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    send(server, reg, rid, "row-1")
     server.drop_ledger()                                              # destructive rollback, then re-application
     assert server.trust()[0] == "uncertified_missing"
-    assert server.command(ACCOUNT, submit(server, reg, nonce="n"), IDENT, fingerprint(PAYLOAD), "x")["status"] == 503
-    assert server.close(ACCOUNT, rid, IDENT)["status"] == 503
+    assert send(server, reg, submit(server, reg, nonce="n"), "x")["status"] == 503   # uncertified: refused first
+    assert server.close(ACCOUNT, rid, IDENT, reg.get(rid)["generation"])["status"] == 503
     assert recover(server, reg, rid, close_if_unknown=True) == "awaiting_ledger_certification"
-    server.certify(OPERATOR, None)
-    server.now += SKEW + 1
+    recertify(server)
     assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
-    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-2")["error"] == "ledger_continuity_unverifiable"
+    assert send(server, reg, rid, "row-2")["error"] == "ledger_continuity_unverifiable"
     assert server.executions == [(ACCOUNT, "row-1")]
 
 
@@ -837,21 +900,21 @@ def test_t3_restoration_to_an_earlier_backup():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     kept = submit(server, reg, nonce="k")
-    server.command(ACCOUNT, kept, IDENT, fingerprint(PAYLOAD), "row-kept")
+    send(server, reg, kept, "row-kept")
     snapshot = server.backup()
     server.now += HOUR
     lost = submit(server, reg, nonce="l")
-    server.command(ACCOUNT, lost, IDENT, fingerprint(PAYLOAD), "row-lost")
+    send(server, reg, lost, "row-lost")
     server.now += HOUR
     server.restore(snapshot)
     assert server.trust()[0] == "uncertified_boundary"               # the restored certification does not match
-    assert server.lookup(ACCOUNT, kept, IDENT)["state"] == "committed"  # reads still work
+    assert server.lookup(ACCOUNT, kept, IDENT, reg.get(kept)["generation"])["state"] == "committed"   # reads work
     recertify(server)
     assert recover(server, reg, kept) == "committed"
     assert recover(server, reg, lost, close_if_unknown=True) == "needs_reconciliation"
     assert server.reconcile(OPERATOR, ACCOUNT, lost, IDENT, "executed", "load history shows it")["state"] == "reconciled"
     assert recover(server, reg, lost) == "reconciled_executed"
-    assert server.command(ACCOUNT, lost, IDENT, fingerprint(PAYLOAD), "row-again")["error"] == "request_closed"
+    assert send(server, reg, lost, "row-again")["error"] == "request_closed"
     assert server.executions == [(ACCOUNT, "row-kept"), (ACCOUNT, "row-lost")]
 
 
@@ -860,20 +923,19 @@ def test_t4_offline_client_returning_after_restoration_keeps_its_identity():
     reg = PendingRegister(storage, ACCOUNT)
     snapshot = server.backup()
     rid = submit(server, reg)
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")   # response lost; the client goes offline
+    send(server, reg, rid, "row-1")                                   # response lost; the client goes offline
     server.now += 3 * 24 * HOUR
     server.restore(snapshot)
     recertify(server)
     other_client = PendingRegister(Storage(), ACCOUNT)
-    server.command(ACCOUNT, submit(server, other_client, nonce="z"), IDENT, fingerprint(PAYLOAD), "row-z")
+    send(server, other_client, submit(server, other_client, nonce="z"), "row-z")
     server.now += 4 * 24 * HOUR                                       # the client returns a week later
     returned = PendingRegister(storage, ACCOUNT)
     entry = returned.get(rid)
-    assert (entry["account_id"], identity_of(entry), entry["generation"]) == (ACCOUNT, IDENT, "g1-i1-l1")
+    assert (entry["account_id"], identity_of(entry), entry["generation"]) == (ACCOUNT, IDENT, "c1-i1-l1")
     assert recover(server, returned, rid, close_if_unknown=True) == "needs_reconciliation"
     assert not can_start_new_action(returned.get(rid))
-    report = server.reconciliations[(ACCOUNT, rid)]
-    assert report["identity"] == IDENT                                # the operator sees the same identity
+    assert server.reconciliations[(ACCOUNT, rid)]["identity"] == IDENT   # the operator sees the same identity
     server.reconcile(OPERATOR, ACCOUNT, rid, IDENT, "not_executed", "driver and log confirm nothing sent")
     assert recover(server, returned, rid) == "reconciled_not_executed"
     assert can_start_new_action(returned.get(rid))
@@ -883,30 +945,23 @@ def test_t5_missing_or_unknown_recovery_generation():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     server.drop_ledger()                                              # server side: no certification at all
-    assert server.command(ACCOUNT, submit(server, reg, nonce="m"), IDENT, fingerprint(PAYLOAD), "x")["status"] == 503
+    assert server.trust()[0] == "uncertified_missing" and server.generation() is None
     assert server.lookup(ACCOUNT, ("q", server.now), IDENT)["state"] == "unverifiable"
-    generation = server.certify(OPERATOR, None)["generation"]
-    server.now += SKEW + 1
+    generation = recertify(server)
     in_segment = ("s", server.now)
     unknown = server.command(ACCOUNT, in_segment, IDENT, fingerprint(PAYLOAD), "x", generation="g-unknown")
     assert unknown["error"] == "ledger_continuity_unverifiable"       # client side: unknown generation
-    legacy_new = ("n", server.now)                                    # client side: generation missing
-    assert server.command(ACCOUNT, legacy_new, IDENT, fingerprint(PAYLOAD), "row-n")["status"] == 200
-    legacy_old = ("o", server.now - 2 * HOUR)
-    assert server.close(ACCOUNT, legacy_old, IDENT)["error"] == "ledger_continuity_unverifiable"
     assert server.command(ACCOUNT, in_segment, IDENT, fingerprint(PAYLOAD), "row-s", generation)["status"] == 200
 
 
 def test_t6_previously_committed_external_effect_is_not_repeated():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
-    outbox = []
     snapshot = server.backup()
     rid = submit(server, reg)
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    send(server, reg, rid, "row-1")
     event = OutboxEvent("e1", server.generation())
-    outbox.append(event)
-    Dispatcher(server).run(outbox)                                    # the SMS reached the provider
+    Dispatcher(server).run([event])                                   # the SMS reached the provider
     assert event.provider_calls == 1
     restored_event = OutboxEvent("e1", event.generation)              # the restore brings it back as pending
     restored_event.provider_calls = event.provider_calls
@@ -928,8 +983,8 @@ def test_t7_application_restart_without_ledger_loss_is_not_a_boundary():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     done, aborted = submit(server, reg, nonce="d"), submit(server, reg, nonce="a")
-    server.command(ACCOUNT, done, IDENT, fingerprint(PAYLOAD), "row-1")
-    server.begin_command(ACCOUNT, aborted, IDENT, fingerprint(PAYLOAD), "row-2")
+    send(server, reg, done, "row-1")
+    server.begin_command(ACCOUNT, aborted, IDENT, fingerprint(PAYLOAD), "row-2", reg.get(aborted)["generation"])
     generation = server.generation()
     server.app_restart()                                              # the in-flight transaction rolls back
     assert server.trust()[0] == "trusted" and server.generation() == generation
@@ -943,6 +998,7 @@ def test_t8_maintenance_interrupted_before_certification_stays_closed():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
+    gen = reg.get(rid)["generation"]
     snapshot = server.backup()
     server.restore(snapshot)                                          # restored; certification not yet done
     restored_generation = server.trust()[1]
@@ -950,8 +1006,8 @@ def test_t8_maintenance_interrupted_before_certification_stays_closed():
     attempt.certify(OPERATOR, restored_generation)                    # interrupted: the transaction never commits
     server.now += 2 * HOUR
     assert server.trust()[0] == "uncertified_boundary"
-    assert server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "x")["status"] == 503
-    assert server.close(ACCOUNT, rid, IDENT)["status"] == 503
+    assert send(server, reg, rid, "x")["status"] == 503
+    assert server.close(ACCOUNT, rid, IDENT, gen)["status"] == 503
     assert recover(server, reg, rid, close_if_unknown=True) == "awaiting_ledger_certification"
     assert server.certify(OPERATOR, "g-stale")["error"] == "ledger_certification_conflict"
     recertify(server)
@@ -963,7 +1019,7 @@ def test_t9_a_lossless_database_restart_is_still_a_boundary():
     server, storage = server_at(), Storage()
     reg = PendingRegister(storage, ACCOUNT)
     done, unknown = submit(server, reg, nonce="d"), submit(server, reg, nonce="u")
-    server.command(ACCOUNT, done, IDENT, fingerprint(PAYLOAD), "row-1")
+    send(server, reg, done, "row-1")
     server.restart()                                                  # indistinguishable from a snapshot restore
     assert server.trust()[0] == "uncertified_boundary"
     recertify(server)
@@ -976,7 +1032,7 @@ def test_t10_reconciliation_waits_for_an_original_still_in_flight():
     reg = PendingRegister(storage, ACCOUNT)
     rid = submit(server, reg)
     server.begin_command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1", reg.get(rid)["generation"])
-    recertify(server)                                                 # a maintenance certification while it runs
+    supported_maintenance(server, lambda: None)                       # a maintenance boundary while it runs
     assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
     assert server.reconcile(OPERATOR, ACCOUNT, rid, IDENT, "not_executed", "no SMS")["status"] == "waiting"
     server.commit_command(ACCOUNT, rid)
@@ -990,15 +1046,126 @@ def test_t11_reconciliation_preserves_account_command_and_aggregate_authorizatio
     reg = PendingRegister(storage, ACCOUNT)
     snapshot = server.backup()
     rid = submit(server, reg)
-    server.command(ACCOUNT, rid, IDENT, fingerprint(PAYLOAD), "row-1")
+    gen = reg.get(rid)["generation"]
+    send(server, reg, rid, "row-1")
     server.restore(snapshot)
     recertify(server)
-    assert server.report(OTHER, rid, IDENT)["state"] == "reported"     # OTHER's own key: discloses nothing of ACCOUNT's
+    assert server.report(OTHER, rid, IDENT, gen)["state"] == "reported"   # OTHER's own key: discloses nothing of ACCOUNT's
     assert PendingRegister(storage, OTHER).records() == []
     assert recover(server, reg, rid) == "needs_reconciliation"
     attach = ("documents.attach", "load", "9007199254740993")
-    assert server.report(ACCOUNT, rid, attach)["error"] == "request_id_reused"
+    assert server.report(ACCOUNT, rid, attach, gen)["error"] == "request_id_reused"
     assert server.reconcile(OPERATOR, ACCOUNT, rid, attach, "executed", "x")["error"] == "request_id_reused"
     assert server.reconcile(ACCOUNT, ACCOUNT, rid, IDENT, "executed", "self-approval")["status"] == 403
     server.permissions[ACCOUNT] = set()
     assert recover(server, reg, rid) == "forbidden"                    # authorization before any state
+
+
+# --------------------------------------------------------------------------- R7 maintenance boundary (section 4.11)
+def test_t12_limit_in_place_restore_outside_the_supported_procedure_is_not_detected():
+    """The stated limit (section 4.11): a privileged in-place restore that skips the procedure keeps the
+    fingerprint and the deployment marker, so the restored certification looks current. This test pins
+    the limit down; it is not a guarantee."""
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    snapshot = server.backup()
+    rid = submit(server, reg)
+    send(server, reg, rid, "row-1")
+    server.restore_in_place(snapshot)
+    assert server.trust()[0] == "trusted"
+    assert recover(server, reg, rid, close_if_unknown=True) == "closed_not_executed"   # wrong: row-1 ran
+
+
+def test_t13_in_place_restore_inside_the_supported_procedure_never_concludes_non_execution():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    kept = submit(server, reg, nonce="k")
+    send(server, reg, kept, "row-kept")
+    snapshot = server.backup()
+    lost = submit(server, reg, nonce="l")
+    send(server, reg, lost, "row-lost")
+    observed = {}
+
+    def restore():
+        server.restore_in_place(snapshot)
+        observed["trust"] = server.trust()[0]                         # the old certification is back ...
+        observed["close"] = server.close(ACCOUNT, lost, IDENT, reg.get(lost)["generation"])   # ... but no marker
+        observed["recover"] = recover(server, reg, lost, close_if_unknown=True)
+
+    supported_maintenance(server, restore)
+    assert observed == {"trust": "trusted", "close": {"status": 503, "error": "ledger_uncertified"},
+                        "recover": "awaiting_ledger_certification"}
+    assert recover(server, reg, kept) == "committed"
+    assert recover(server, reg, lost, close_if_unknown=True) == "needs_reconciliation"
+    assert send(server, reg, lost, "row-again")["error"] == "ledger_continuity_unverifiable"
+    server.reconcile(OPERATOR, ACCOUNT, lost, IDENT, "executed", "provider SID found")
+    assert recover(server, reg, lost) == "reconciled_executed"
+    assert server.executions == [(ACCOUNT, "row-kept"), (ACCOUNT, "row-lost")]
+
+
+def test_t14_every_interruption_of_the_procedure_fails_closed():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    rid = submit(server, reg)
+    gen = reg.get(rid)["generation"]
+    snapshot = server.backup()
+    assert server.invalidate(OPERATOR, gen)["status"] == 200         # step 1 only
+    assert send(server, reg, rid, "x")["status"] == 503               # every deployment, marker still current
+    server.app_marker = None                                          # step 2
+    server.restore_in_place(snapshot)                                 # step 3; then the operator is interrupted
+    server.now += 24 * HOUR
+    assert server.trust()[0] == "trusted"                             # the restored certification ...
+    assert send(server, reg, rid, "x")["status"] == 503               # ... is unusable without a marker
+    assert recover(server, reg, rid, close_if_unknown=True) == "awaiting_ledger_certification"
+    assert server.certify(OPERATOR, gen)["error"] == "ledger_invalidation_required"   # step 4 cannot be skipped
+    server.invalidate(OPERATOR, gen)
+    attempt = deepcopy(server)
+    attempt.certify(OPERATOR, server.trust()[1])                      # step 5 interrupted: never commits
+    assert server.trust()[0] == "invalidated"
+    new = server.certify(OPERATOR, server.trust()[1])["generation"]   # step 5
+    assert send(server, reg, rid, "x")["status"] == 503               # step 6 not done: no deployment has `new`
+    server.app_marker = "a-mistyped-generation"
+    assert send(server, reg, rid, "x")["status"] == 503
+    server.app_marker = new
+    server.now += SKEW + 1
+    assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
+    assert server.executions == []
+
+
+def test_t15_a_deployment_left_on_the_old_marker_is_refused():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    snapshot = server.backup()
+    rid = submit(server, reg)
+    old = reg.get(rid)["generation"]
+    send(server, reg, rid, "row-1")
+    assert server.invalidate(OPERATOR, old)["status"] == 200
+    stale = {"marker": old}                                           # a second deployment not yet updated
+    assert server.close(ACCOUNT, rid, IDENT, old, **stale)["status"] == 503   # refused by the invalidation
+    server.app_marker = None
+    server.restore_in_place(snapshot)
+    server.invalidate(OPERATOR, server.trust()[1])
+    recertify(server)
+    assert server.close(ACCOUNT, rid, IDENT, old, **stale)["status"] == 503   # stale marker after the procedure
+    assert recover(server, reg, rid, close_if_unknown=True) == "needs_reconciliation"
+
+
+def test_t16_missing_generation_fails_closed_and_legacy_recovery_is_read_only():
+    server, storage = server_at(), Storage()
+    reg = PendingRegister(storage, ACCOUNT)
+    fresh = ("f", server.now)                                         # in the segment by issue time
+    assert server.command(ACCOUNT, fresh, IDENT, fingerprint(PAYLOAD), "x")["error"] == "request_generation_missing"
+    assert server.close(ACCOUNT, fresh, IDENT)["error"] == "request_generation_missing"
+    assert server.executions == [] and (ACCOUNT, fresh) not in server.rows
+    assert server.lookup(ACCOUNT, fresh, IDENT)["state"] == "unverifiable"   # never inferred from issue time
+    kept = submit(server, reg, nonce="k")
+    send(server, reg, kept, "row-k")
+    assert server.lookup(ACCOUNT, kept, IDENT)["state"] == "committed"        # legacy read-only recovery
+    legacy = PendingRegister(Storage(), ACCOUNT)
+    legacy.record(fresh, CMD, PAYLOAD, {"type": "load", "id": PAYLOAD["load_id"]})   # written before revision 7
+    assert recover(server, legacy, fresh, close_if_unknown=True) == "needs_reconciliation"   # never closed
+    server.reconcile(OPERATOR, ACCOUNT, fresh, IDENT, "not_executed", "nothing sent")
+    assert recover(server, legacy, fresh) == "reconciled_not_executed"
+    stale = server.command(ACCOUNT, ("s", server.now), IDENT, fingerprint(PAYLOAD), "x", "c0-stale")
+    assert stale["error"] == "ledger_continuity_unverifiable"
+    assert server.executions == [(ACCOUNT, "row-k")]

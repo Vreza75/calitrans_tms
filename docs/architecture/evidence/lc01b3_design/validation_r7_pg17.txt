@@ -1,0 +1,68 @@
+# M-01 design SQL validation, revision 7, PostgreSQL 17 (disposable cluster, synthetic data)
+# command: python docs/architecture/evidence/lc01b3_design/validate_m01_design_sql.py  (inside the disposable-cluster wrapper)
+server 17.12
+PASS F1 forward: on app_users only SHARE ROW EXCLUSIVE (and ACCESS SHARE); no other existing table  [{"app_users": ["AccessShareLock", "ShareRowExclusiveLock"], "command_ledger_epochs": ["AccessExclusiveLock", "AccessShareLock", "ShareLock", "ShareRowExclusiveLock"], "command_request_reconciliations": ["AccessExclusiveLock", "AccessShareLock", "ShareLock", "ShareRowExclusiveLock"], "command_requests": ["AccessExclusiveLock", "AccessShareLock", "ShareLock", "ShareRowExclusiveLock"]}]
+PASS F2 re-running the forward script changes nothing
+PASS F3 command account checks (FOR SHARE) proceed while the migration holds its lock
+PASS F4 blocked forward refuses with 55P03 within budget and creates nothing  [0.303s]
+PASS M1 M-02 row-revision triggers present and unchanged after M-01  [[('loads', 'trg_loads_row_revision'), ('order_intake', 'trg_order_intake_row_revision'), ('order_intake_drafts', 'trg_order_intake_drafts_row_revision')]]
+PASS L1 claim and outcome commit together; BIGINT exact
+PASS L2 a claim without an outcome is refused at commit  [23000]
+PASS L3 account cannot be changed after commit  [23000]
+PASS L3 hash cannot be changed after commit  [23000]
+PASS L3 outcome cannot be changed after commit  [23000]
+PASS L4 a request id is scoped to its account
+PASS L5 a concurrent duplicate waits, then replays the committed outcome (one logical outcome)
+PASS L6 a failed first claim leaves no row; the duplicate then executes
+PASS L7 deleting an account with ledger rows is refused (23503)  [23503]
+PASS E1 a UUIDv4 request id cannot be claimed
+PASS E2 an id issued more than 24 h ago cannot be claimed (expired)
+PASS E3 an id issued more than 5 min in the future cannot be claimed (clock skew)
+PASS E4 an id issued 23 h ago or 4 min ahead is claimable
+PASS E5 created_at comes from the server clock and issued_at from the id, whatever the client sends
+PASS E6 account authorized before expiry but claim afterward is refused  [P4E01]
+PASS E7 admitted before expiry may complete afterward
+PASS E8 expired existing request is refused before conflict replay lookup  [P4E01]
+PASS E9 inclusive window boundaries and adjacent milliseconds are exact  [('valid', 'request_clock_skew', 'valid', 'request_expired')]
+PASS K1 no ledger row can be deleted, young or 8 days old  [['23000', '23000']]
+PASS K2 TRUNCATE is refused  [23000]
+PASS RT retaining rollback keeps the ledger rows; re-application changes nothing  [10 -> 10]
+PASS Y1 firing the deferred check early on a claim without its outcome fails at once (data check, not time)  [23000]
+PASS Y2 no commit deadline exists to bypass; a completed claim commits whenever its transaction ends
+PASS I1 claim, then an exact retry replays the recorded outcome  [('replay', 21, {'n': 1})]
+PASS I2 the same id under another command, another load or another hash is refused (P4E05)
+PASS I3 lookup returns the outcome only for the same identity
+PASS I4 close returns a committed outcome only for the same identity (command and load)
+PASS I5 close of an unknown id records 'closed'; a repeated close acknowledges only the same identity
+PASS I6 an original arriving after close: same identity P4E06 (request_closed), other identity P4E05
+PASS I7 lookup: unknown id 'no_record'; closed id 'closed' for its identity only
+PASS I8 close is admitted 30 h and 30 days after issue; a future-dated id is refused (P4E02)  [(('closed', {'closed': True}), None), (('closed', {'closed': True}), None), (None, 'P4E02')]
+PASS I9 close waiting for an in-flight original of the same identity returns its outcome once it commits  [waited=True, got=('committed', {'n': 7})]
+PASS I10 close waiting for an in-flight original of another command is refused once it commits (P4E05)  [waited=True, got=P4E05]
+PASS I11 close waiting for an in-flight original that rolls back closes the id  [waited=True, got=('closed', {'closed': True})]
+PASS I12 a closed row carries no hash; a command row must; every row carries its aggregate identity  [['23514', '23514', '23502']]
+PASS I13 kind, command and aggregate are immutable  [['23000', '23000', '23000']]
+MEASURED ledger 434 bytes/row (table + 4 indexes, 20,000 representative rows); tombstone 95 bytes/row (table + primary key)
+PASS S1 storage measured for the ledger and for a compact tombstone
+PASS R0 drop rollback with a command's account check in flight refuses 55P03, changing nothing  [55P03]
+PASS R1 drop rollback takes ACCESS EXCLUSIVE on app_users up front (no upgrade) and removes the ledger  [{"app_users": ["AccessExclusiveLock"], "schema_migrations": ["RowExclusiveLock"]}]
+PASS R2 re-application after the drop rollback succeeds
+PASS G1 no certification (ledger re-created): claim, close, report, reconcile and raw inserts refused (P4E08); lookup answers 'unverifiable', even for an id that had a row before the drop  [{"trust": "uncertified_missing", "claim": "P4E08", "close": "P4E08", "report": "P4E08", "reconcile": "P4E08", "raw": "P4E08", "lookup_old": ["unverifiable", null], "lookup_new": ["unverifiable", null]}]
+PASS G2 an interrupted certification leaves the ledger uncertified; a stale expected generation is refused (P4E10); a certification is stamped with the server's own clock and fingerprint  [uncertified_missing, (None, 'P4E10'), True]
+PASS G3 boundary exact to the millisecond; an id issued before certification is never executed or closed (P4E07) and leaves no row; an id issued at the boundary executes  [('unverifiable', 'in_segment')]
+PASS G4 the old id after drop and re-creation: never re-executed or closed, only reportable
+PASS G5 client generation: unknown or other generation -> P4E07 / 'unverifiable'; none -> P4E12 (revision 7); the current one executes
+PASS G6 certifications cannot be updated, deleted or truncated (23000); certifying or invalidating on a clock behind the ledger is refused (P4E09)  [['23000', '23000', '23000'], P4E09]
+PASS G7 server restart: uncertified until certified (P4E08), committed rows readable; after certification the committed id replays, the unresolved id is P4E07 for claim and close, is reported, and an operator's 'not_executed' closes it for good (P4E06, 'reconciled')  [{"restart": 0, "trust": "uncertified_boundary", "claim_new": "P4E08", "lookup_a": "committed", "lookup_b": ["unverifiable", null], "replay_a": "replay", "claim_b": "P4E07", "close_b": "P4E07", "report_b": "reported", "reconcile_b": "reconciled", "after_claim_b": "P4E06", "after_close_b": ["reconciled", {"closed": true, "reconciled": "not_executed", "reconciliation_id": "2"}], "after_lookup_b": ["reconciled", {"closed": true, "reconciled": "not_executed", "reconciliation_id": "2"}]}]
+NOTE G8 logical restore not run: no pg_dump 17 installed (copy restore covers G8)
+PASS G8 copy restore to an earlier backup: the restored certification no longer matches (uncertified), the lost request is never re-executed or closed, the surviving one replays, and an operator's 'executed' is returned to the client without a second execution  [{"restore": 0, "trust": "uncertified_boundary", "lookup_c": "committed", "lookup_d": ["unverifiable", null], "claim_d": "P4E08", "certified": true, "replay_c": "replay", "retry_d": "P4E07", "close_d": "P4E07", "report_d": "reported", "reconcile_d": "reconciled", "after_d": "P4E06", "lookup_after_d": ["reconciled", {"closed": true, "reconciled": "executed", "reconciliation_id": "3"}]}]
+PASS G9 reports and resolutions are identity-checked (P4E05); unreported ids cannot be resolved (P4E11); evidence is required (22023); a resolution is written once (already_reconciled, 23000) and never deleted; an id of the current segment is not reportable  [{"report": "reported", "report_other": "P4E05", "reconcile_other": "P4E05", "not_reported": "P4E11", "no_evidence": "22023", "first": "reconciled", "second": "already_reconciled", "rewrite": "23000", "delete": "23000", "in_segment": "no_record"}]
+PASS G10 maintenance boundary (invalidate, certify) with an original in flight: the id is unverifiable, and the operator's 'not_executed' waits on the key, then reports the real outcome ('record_found') instead  [('unverifiable', None), reported, waited=True, {'row': ('record_found', {'n': 9})}]
+PASS H1 certification is refused while the ledger looks trusted (P4E13)
+PASS H2 an interrupted invalidation changes nothing (the procedure waits for 'invalidated'); a committed invalidation refuses claim, close, report, reconcile and direct inserts for every deployment (P4E08); surviving rows still read  [{"interrupted_invalidation_leaves": "trusted", "trust": "invalidated", "claim": "P4E08", "close": "P4E08", "report": "P4E08", "reconcile": "P4E08", "raw": "P4E08", "lookup_committed": "committed"}]
+PASS H3 interrupted maintenance fails closed: invalidated until certified, also after a rolled-back certification; certification makes a new generation, and a deployment with a missing, stale or mistyped marker stays refused (P4E08)  [{"after_wait": "invalidated", "after_rolled_back_certification": "invalidated", "claim_no_marker": "P4E08", "new_generation": true, "stale_marker": "P4E08", "wrong_marker": "P4E08", "missing_marker": "P4E08"}]
+PASS H4 in-place restore (privileged, same tables, fingerprint unchanged) inside the supported procedure: refused while the markers are moved (P4E08), certification refused until re-invalidated (P4E13); after the new generation the lost request is never closed or re-executed (P4E07), the kept one replays, and only an operator resolves the lost one  [{"fingerprint_unchanged": true, "restored_trust": "trusted", "close_lost": "P4E08", "claim_lost": "P4E08", "lookup_lost": "unverifiable", "certify_now": "P4E13", "stale_marker": "P4E08", "close_lost_after": "P4E07", "claim_lost_after": "P4E07", "lookup_lost_after": "unverifiable", "replay_kept": "replay", "report_lost": "reported", "reconcile_lost": "reconciled", "after": "reconciled"}]
+PASS H5 missing generation: claim and close refused (P4E12) with zero writes; unknown or stale generation P4E07; lookup without a generation is read-only legacy recovery (a surviving outcome, otherwise 'unverifiable', never inferred from the issue time); legacy ids reach operator reconciliation; the current generation executes  [{"claim_missing": "P4E12", "close_missing": "P4E12", "rows_unchanged": true, "claim_unknown": "P4E07", "close_stale": "P4E07", "lookup_missing_no_row": "unverifiable", "lookup_missing_with_row": "committed", "lookup_missing_no_marker": "committed", "legacy_report": "reported", "legacy_reconcile": "reconciled", "claim_current_new": "claimed"}]
+NOTE the limit of the guarantee (measured in probe_m01_r7.py, R7-1): an in-place restore performed without invalidating and moving the deployment markers first is not detected
+0 failure(s)
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
