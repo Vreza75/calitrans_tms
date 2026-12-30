@@ -128,9 +128,16 @@ def _live_indexes(engine) -> set[str]:
 
 
 def _live_triggers(engine) -> set[str]:
+    # pg_trigger, not information_schema.triggers: the latter omits triggers that
+    # fire only on TRUNCATE (M-01's statement-level retention guards, LC-01B.3A).
     with engine.connect() as conn:
         rows = conn.execute(
-            text("select trigger_name from information_schema.triggers where trigger_schema = 'public'")
+            text(
+                "select t.tgname from pg_trigger t"
+                " join pg_class c on c.oid = t.tgrelid"
+                " join pg_namespace n on n.oid = c.relnamespace"
+                " where n.nspname = 'public' and not t.tgisinternal"
+            )
         ).fetchall()
     return {row[0].lower() for row in rows}
 
