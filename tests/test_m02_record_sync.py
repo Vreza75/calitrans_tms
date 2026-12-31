@@ -56,3 +56,15 @@ def test_both_directions_enforce_one_budget_before_and_after_every_attempt():
                                            block.index("if acquired then"))
         assert first < attempt < second < success
         assert "errcode = 'lock_not_available'" in block
+
+
+def test_registration_is_in_the_same_attempt_and_later_waits_have_a_local_default():
+    for direction, deregister in ((_forward(), False), (_rollback(), True)):
+        attempt = direction.split("acquired := false;", 1)[1].split("acquired := true;", 1)[0]
+        assert "lock table schema_migrations in share row exclusive mode nowait;" in attempt
+        if deregister:
+            assert ("perform 1 from schema_migrations where filename = 'row_revision_migration.sql' "
+                    "for update nowait;") in " ".join(attempt.split())
+        success = direction.split("if acquired then", 1)[1].split("return;", 1)[0]
+        assert "if current_setting('lock_timeout') = '0' then" in success
+        assert "perform set_config('lock_timeout', '30s', true);" in success

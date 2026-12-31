@@ -1,0 +1,81 @@
+MIG-SAFETY-01 | focused run extracts (credentials and database names omitted)
+MEASURE state = (M-02 registrations, floor, revision column count, booking number)
+sample = (wait class, event, executing tracking INSERT, granted operational ACCESS EXCLUSIVE locks)
+state 1 = runner exit code after cancellation or refusal. Update probes used 150 ms lock_timeout.
+
+17.12 before
+MEASURE before (0, 2, 0, 'MIG01')
+MEASURE seconds 31.142 still active True state 1 samples 84 ('Lock', 'relation', True, ['loads', 'order_intake', 'order_intake_drafts']) ('Lock', 'relation', True, ['loads', 'order_intake', 'order_intake_drafts']) held 84 blocked 84 max write ms 167.59
+MEASURE after refusal/cancel (0, 2, 0, 'MIG01')
+MEASURE retry (1, 2, 3, 'MIG01')
+
+17.12 after
+MEASURE before (0, 2, 0, 'MIG01')
+MEASURE seconds 30.027 still active False state 1 samples 141 ('Timeout', 'PgSleep', False, []) ('Timeout', 'PgSleep', False, []) held 0 blocked 0 max write ms 4.61
+MEASURE after refusal/cancel (0, 2, 0, 'MIG01')
+MEASURE retry (1, 2, 3, 'MIG01')
+
+17.12 final registration tests (wall time includes worker startup and connection)
+forward table default refused in 30.116s
+forward table 500ms refused in 0.611s
+forward insert 500ms refused in 0.612s
+forward sequence 500ms refused in 0.659s
+rollback table 500ms refused in 0.762s
+rollback update 500ms refused in 0.625s
+rollback row 500ms refused in 0.637s
+rollback row default refused in 30.103s
+13 passed in 72.06s (0:01:12)
+Cleanup verified: 1 partition database(s) removed
+data absent True
+
+17.12 other focused partitions
+PASS  tests/integration/operations_inbox/test_m02_lock_budget.py  (11 executed, 0 skipped; 30.0s)
+PASS  tests/integration/operations_inbox/test_m02_lock_order.py  (9 executed, 0 skipped; 29.3s)
+PASS  tests/integration/operations_inbox/test_m02_row_revision_migration.py  (9 executed, 0 skipped; 15.9s)
+PASS  tests/test_migration_runner.py  (11 executed, 0 skipped; 4.1s)
+
+16.15 before
+MEASURE before (0, 2, 0, 'MIG01')
+MEASURE seconds 31.192 still active True state 1 samples 84 ('Lock', 'relation', True, ['loads', 'order_intake', 'order_intake_drafts']) ('Lock', 'relation', True, ['loads', 'order_intake', 'order_intake_drafts']) held 84 blocked 84 max write ms 171.67
+MEASURE after refusal/cancel (0, 2, 0, 'MIG01')
+MEASURE retry (1, 2, 3, 'MIG01')
+
+16.15 after
+MEASURE before (0, 2, 0, 'MIG01')
+MEASURE seconds 30.031 still active False state 1 samples 140 ('Timeout', 'PgSleep', False, []) ('Timeout', 'PgSleep', False, []) held 0 blocked 0 max write ms 8.55
+MEASURE after refusal/cancel (0, 2, 0, 'MIG01')
+MEASURE retry (1, 2, 3, 'MIG01')
+
+16.15 final registration tests (wall time includes worker startup and connection)
+forward table default refused in 30.128s
+forward table 500ms refused in 0.609s
+forward insert 500ms refused in 0.628s
+forward sequence 500ms refused in 0.669s
+rollback table 500ms refused in 0.690s
+rollback update 500ms refused in 0.612s
+rollback row 500ms refused in 0.619s
+rollback row default refused in 30.091s
+13 passed in 72.12s (0:01:12)
+Cleanup verified: 1 partition database(s) removed
+data absent True
+
+16.15 other focused partitions
+PASS  tests/integration/operations_inbox/test_m02_lock_budget.py  (11 executed, 0 skipped; 30.2s)
+PASS  tests/integration/operations_inbox/test_m02_lock_order.py  (9 executed, 0 skipped; 29.4s)
+PASS  tests/integration/operations_inbox/test_m02_row_revision_migration.py  (9 executed, 0 skipped; 15.4s)
+PASS  tests/test_migration_runner.py  (11 executed, 0 skipped; 4.2s)
+
+17.12 negative control on fddb7f1 with only test_m02_registration.py copied in
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_registration_refusal_and_retry[forward-table-None]
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_registration_refusal_and_retry[forward-table-500ms]
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_registration_refusal_and_retry[forward-insert-500ms]
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_registration_refusal_and_retry[rollback-table-500ms]
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_registration_refusal_and_retry[rollback-update-500ms]
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_registration_refusal_and_retry[rollback-row-500ms]
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_registration_refusal_and_retry[rollback-row-None]
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_runner_retries_when_registration_becomes_available
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_transaction_local_timeout[0-30s-forward]
+FAILED tests/integration/operations_inbox/test_m02_registration.py::test_transaction_local_timeout[0-30s-rollback]
+10 failed, 3 passed in 8.99s
+Cleanup verified: 1 partition database(s) removed
+data absent True

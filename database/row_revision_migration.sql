@@ -29,11 +29,16 @@
 -- order_intake; reads and joins in planner order), so blocking on one table
 -- while holding another can close a wait cycle whatever order is listed.
 -- Instead each attempt is NOWAIT inside a subtransaction: a failed attempt
--- releases what it took, and the script sleeps holding none of the three
--- before retrying. It never waits while holding them, so it cannot be part
--- of a deadlock, and it never queues ahead of business traffic. Once it
--- holds all three it waits for nothing else that business transactions
--- hold. Ordinary reads and writes are unaffected once it commits.
+-- releases what it took, and the script sleeps holding none of the locks
+-- before retrying. It never queues ahead of business traffic for these tables.
+--
+-- MIG-SAFETY-01: include schema_migrations in that attempt. SHARE ROW
+-- EXCLUSIVE admits readers and excludes writers, including uncommitted
+-- registrations. Rollback also locks the row it will delete, since a
+-- SELECT FOR UPDATE can coexist with the table lock. As in M-01, bound
+-- each later lock wait (including the runner's registration sequence)
+-- through transaction end by the caller's lock_timeout or a local 30 s
+-- default. This does not limit overall statement execution or commit time.
 --
 -- Budget (LC-01B.2-R4-TIMEOUT-CLOSURE): one elapsed-time budget covers every
 -- attempt - lock_timeout, or 30 s when unset - counted from the start of
@@ -46,7 +51,7 @@
 -- 55P03 and its transaction - the runner's, one per file - rolls back,
 -- releasing any lock it took and changing nothing.
 
--- 0. All three tables, all or nothing, before anything else ------------------
+-- 0. Operational tables and registration, all or nothing --------------------
 do $$
 declare
     budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
@@ -65,6 +70,10 @@ begin
         acquired := false;
         begin
             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
+            -- A standalone installation may have no runner tracking table.
+            if to_regclass('schema_migrations') is not null then
+                lock table schema_migrations in share row exclusive mode nowait;
+            end if;
             acquired := true;
         exception when lock_not_available then
             null;  -- the subtransaction released whatever this attempt took
@@ -77,15 +86,18 @@ begin
         mark := tick;
         exit when elapsed >= budget;
         if acquired then
+            if current_setting('lock_timeout') = '0' then
+                perform set_config('lock_timeout', '30s', true);
+            end if;
             return;
         end if;
 
-        -- Back off holding none of the three, never past the budget.
+        -- Back off holding none of the attempted locks, never past the budget.
         perform pg_sleep(least(0.05, extract(epoch from budget - elapsed)));
     end loop;
     raise exception using
         errcode = 'lock_not_available',
-        message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+        message = 'M-02: operational tables and schema_migrations were not all acquired within '
             || budget::text || '; nothing was changed - retry when they are idle',
         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end
@@ -154,8 +166,8 @@ end
 $$ language plpgsql;
 
 -- Rollback (run only after the application code that reads row_revision has
--- been rolled back; one transaction). It first takes the three tables -
--- all or none, exactly as above (R3) - so no writer is in flight or can
+-- been rolled back; one transaction). It first takes the three tables
+-- and the registration together, so no writer is in flight or can
 -- commit while it runs: the floor it then samples covers every revision
 -- ever issued (R2-P2-02). It records the floor before dropping anything
 -- and keeps row_revision_floor: that table is the rollback/reapply
@@ -184,6 +196,9 @@ $$ language plpgsql;
 --         acquired := false;
 --         begin
 --             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
+--             lock table schema_migrations in share row exclusive mode nowait;
+--             perform 1 from schema_migrations where filename = 'row_revision_migration.sql'
+--                 for update nowait;
 --             acquired := true;
 --         exception when lock_not_available then
 --             null;  -- the subtransaction released whatever this attempt took
@@ -196,15 +211,18 @@ $$ language plpgsql;
 --         mark := tick;
 --         exit when elapsed >= budget;
 --         if acquired then
+--             if current_setting('lock_timeout') = '0' then
+--                 perform set_config('lock_timeout', '30s', true);
+--             end if;
 --             return;
 --         end if;
 --
---         -- Back off holding none of the three, never past the budget.
+--         -- Back off holding none of the attempted locks, never past the budget.
 --         perform pg_sleep(least(0.05, extract(epoch from budget - elapsed)));
 --     end loop;
 --     raise exception using
 --         errcode = 'lock_not_available',
---         message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+--         message = 'M-02: operational tables and schema_migrations registration were not all acquired within '
 --             || budget::text || '; nothing was changed - retry when they are idle',
 --         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 -- end
