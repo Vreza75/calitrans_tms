@@ -58,7 +58,7 @@ class _Engine:
 
 
 def _cluster(**overrides):
-    return {"system_identifier": IDENTIFIER, "address": "127.0.0.1", "superuser": True, "major": 17,
+    return {"system_identifier": IDENTIFIER, "address": "127.0.0.1", "port": 5, "superuser": True, "major": 17,
             "databases": ["postgres", "template0", "template1"]} | overrides
 
 
@@ -151,6 +151,33 @@ def test_rejected_cluster_gets_no_database_operation(monkeypatch, tmp_path):
     assert cp.run("postgresql://u:p@127.0.0.1:5/postgres", [test_file], [],
                   expected_system_identifier=IDENTIFIER) == 1
     assert not [s for s in engine.statements if "create database" in s or "drop database" in s]
+
+
+# --- LC-01B.3A-R2 (P2-01): the verified server handed to the partitions ------------------
+
+def test_the_verified_server_allows_only_a_containers_port_translation():
+    def verified(**server):
+        return cp.verified_server(_Conn(_Engine(_cluster(**server))), 51269)
+    assert verified(port=51269) == f"{IDENTIFIER}@127.0.0.1:51269"
+    assert verified(address=BRIDGE, port=5432) == f"{IDENTIFIER}@{BRIDGE}:5432"
+    for undeclared in ({"port": 5432}, {"address": "::1", "port": 5432}, {"address": None, "port": None}):
+        with pytest.raises(cp.ClusterRejected, match="another port"):
+            verified(**undeclared)
+
+
+def test_partitions_get_the_verified_server_and_never_an_inherited_one(monkeypatch, tmp_path):
+    monkeypatch.setenv(cp.PARTITION_SERVER, "forged@127.0.0.1:1")
+    assert cp.PARTITION_SERVER not in cp._base_environment()
+    monkeypatch.setattr(cp, "create_engine", lambda *a, **k: _Engine(_cluster(address=BRIDGE, port=5432)))
+    module = tmp_path / "tests" / "integration" / "test_a.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("def test_x(): pass\n")
+    monkeypatch.setattr(cp, "REPO_ROOT", tmp_path)
+    seen = {}
+    monkeypatch.setattr(cp, "_pytest", lambda files, env, extra, junit: seen.update(env) or _junit(junit, 1, 0) and 0)
+    assert cp.run("postgresql://u:p@127.0.0.1:51269/postgres", [module], [], expected_system_identifier=IDENTIFIER,
+                  expected_server_address=BRIDGE) == 0
+    assert seen[cp.PARTITION_SERVER] == f"{IDENTIFIER}@{BRIDGE}:5432"
 
 
 # --- zero-test partitions -----------------------------------------------------------

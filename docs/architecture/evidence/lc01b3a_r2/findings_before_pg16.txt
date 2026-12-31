@@ -1,0 +1,20 @@
+# probe_r2_findings.py, before: PostgreSQL 16, cluster on its own port
+PROBE server 16.15
+PROBE P2-01 server port seen by PostgreSQL: 33207
+PROBE P2-01 owned_target(): accepted (published port 33207)
+PROBE P2-01 ownership settings committed: before 0, after 1
+PROBE P2-02 schema_migrations blocked, default lock_timeout: after 35.8 s the runner is STILL WAITING; account writes refused after waiting 2 s: 17; slowest account write 2.00 s
+PROBE P2-02 runner waits on: Lock/relation in: insert into schema_migrations (filename) values ('command_re
+PROBE P2-02 runner exit 0 after 35.8 s []
+PROBE P2-02 run after contention cleared: exit 0; registered 1; rows kept True; boundaries kept True; replay replay
+PROBE P3-01 restore of an unrelated m01_backup_ schema: ACCEPTED (restored)
+PROBE P3-01 unrelated schema and sentinel still exist: False
+PROBE P3-02 successful-retry test, this head SQL, dispatched 0.0 s late: PASSES
+PROBE P3-02 successful-retry test, this head SQL, dispatched 1.3 s late: PASSES
+PROBE P3-02 successful-retry test, earlier defective SQL, dispatched 0.0 s late: fails (OperationalError): (psycopg2.errors.LockNotAvailable) canceling statement due to lock timeout
+PROBE P3-02 successful-retry test, earlier defective SQL, dispatched 1.3 s late: PASSES
+# the same, behind scripts/certify_expanded_suite.sh's Docker port mapping
+PROBE server 16.15
+PROBE P2-01 server port seen by PostgreSQL: 5432
+PROBE P2-01 owned_target(): REFUSED: M-01 destructive tests refused the target: the server answered on another port than the authorized one; nothing was changed
+PROBE P2-01 ownership settings committed: before 0, after 1

@@ -1,0 +1,20 @@
+Verified initially empty PostgreSQL 17 (postgres (PostgreSQL) 17.12) bound to 127.0.0.1:42709
+HEAD a99424f64eeaf30d3e48d9dc7dc7d6d8e3e0ff6b
+Target database: postgresql://***@127.0.0.1:42709/calitrans_disposable_f6742646c950077ce1938d07ddda21ea?dbname=calitrans_disposable_f6742646c950077ce1938d07ddda21ea_b37acc9
+P2-01 guard accepted URL naming A with dbname=B: True; connection landed in B; M-01 installed in B=True, in A=False
+Target database: postgresql://***@127.0.0.1:42709/calitrans_disposable_f6742646c950077ce1938d07ddda21ea_ce3237c
+P2-03 [reader] after 3.0s the forward script is still running=True, waiting on Lock/relation; its locks: [('app_users', 'ShareRowExclusiveLock', True), ('command_requests', 'AccessShareLock', True), ('command_requests', 'ShareLock', True), ('command_requests', 'AccessExclusiveLock', False)]; holds app_users=True
+P2-03 [reader] cancelled by the probe after 3.0s: OperationalError: canceling statement due to user request
+P2-03 [writer] after 3.0s the forward script is still running=True, waiting on Lock/relation; its locks: [('app_users', 'ShareRowExclusiveLock', True), ('command_requests', 'ShareLock', False)]; holds app_users=True
+P2-03 [writer] cancelled by the probe after 3.0s: OperationalError: canceling statement due to user request
+Target database: postgresql://***@127.0.0.1:42709/calitrans_disposable_f6742646c950077ce1938d07ddda21ea
+P2-02 sentinels before the reviewed M-01 tests: {'sentinel_ledger_rows': 1, 'boundary_ids': [1, 2], 'm01_backup.sentinel': True, 'm01_outbox': True}
+  ran test_supported_in_place_restore_never_concludes_non_execution_or_re_executes: 1 passed in 0.28s
+  sentinels now: {'sentinel_ledger_rows': 1, 'boundary_ids': [5, 6], 'm01_backup.sentinel': False, 'm01_outbox': True}
+  ran test_claim_and_outcome_commit_together_with_exact_bigint: 1 passed in 0.26s
+  sentinels now: {'sentinel_ledger_rows': 1, 'boundary_ids': [8, 9], 'm01_backup.sentinel': False, 'm01_outbox': True}
+  ran test_the_destructive_rollback_removes_the_ledger_and_reapplication_blocks_old_ids: 1 passed in 0.35s
+  sentinels now: {'sentinel_ledger_rows': 0, 'boundary_ids': [1], 'm01_backup.sentinel': False, 'm01_outbox': True}
+  ran test_a_timed_out_command_transaction_leaves_no_partial_changes: did not finish within 90s (killed by the probe)
+  sentinels now: {'sentinel_ledger_rows': 0, 'boundary_ids': [2], 'm01_backup.sentinel': False, 'm01_outbox': False}
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

@@ -52,6 +52,9 @@ def test_dependent_migrations_come_after_what_they_depend_on():
     assert order["schema.sql"] < order["customer_master_lock_migration.sql"]
     # The hardening migration alters the trigger the lock migration creates.
     assert order["customer_master_lock_migration.sql"] < order["customer_master_guard_hardening_migration.sql"]
+    # M-01's ledger tables reference app_users; the certified design places M-01 right after M-02.
+    assert order["app_users_migration.sql"] < order["command_request_ledger_migration.sql"]
+    assert order["command_request_ledger_migration.sql"] == order["row_revision_migration.sql"] + 1
 
 
 def test_mask_redacts_credentials_but_keeps_host_and_db():

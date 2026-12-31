@@ -1,0 +1,18 @@
+# probe_r3_findings.py at reviewed head e2773ac, PostgreSQL 17
+PROBE server 17.12
+PROBE P2-03 [table lock, lock_timeout=default] after 35s still running=True (waiting Lock/relation); app_users ACCESS EXCLUSIVE held in 29/30 samples; account checks refused 29/30, slowest succeeded 0.00s
+PROBE P2-03 [table lock, lock_timeout=default] outcome after 35.1s: rolled back (ledger dropped)
+PROBE P2-03 [table lock, lock_timeout=default] afterwards: ledger present=False, M-01 registered=0
+PROBE P2-03 [row lock, lock_timeout=default] after 35s still running=True (waiting Lock/transactionid); app_users ACCESS EXCLUSIVE held in 29/30 samples; account checks refused 30/30, slowest succeeded -
+PROBE P2-03 [row lock, lock_timeout=default] outcome after 36.1s: rolled back (ledger dropped)
+PROBE P2-03 [row lock, lock_timeout=default] afterwards: ledger present=False, M-01 registered=0
+PROBE P2-03 [table lock, lock_timeout=500ms] after 5s still running=False; app_users ACCESS EXCLUSIVE held in 0/1 samples; account checks refused 0/1, slowest succeeded 0.50s
+PROBE P2-03 [table lock, lock_timeout=500ms] outcome after 0.5s: refused 55P03: canceling statement due to lock timeout
+PROBE P2-03 [table lock, lock_timeout=500ms] afterwards: ledger present=True, M-01 registered=1
+PROBE P2-03 [row lock, lock_timeout=500ms] after 5s still running=False; app_users ACCESS EXCLUSIVE held in 1/2 samples; account checks refused 0/2, slowest succeeded 0.31s
+PROBE P2-03 [row lock, lock_timeout=500ms] outcome after 0.5s: refused 55P03: canceling statement due to lock timeout
+PROBE P2-03 [row lock, lock_timeout=500ms] afterwards: ledger present=True, M-01 registered=1
+PROBE P3-01 [drop and re-create] restore was waiting on the reader=True; other session: replaced the backup in 0.00s; restore: restored
+PROBE P3-01 [drop and re-create] replacement data restored=True; genuine row present=True; schema named m01_backup_b6c3eddbc185 exists=False; its sentinel exists=False; renamed original exists=False; replacement still staged=False
+PROBE P3-01 [rename away and re-create] restore was waiting on the reader=True; other session: replaced the backup in 0.00s; restore: restored
+PROBE P3-01 [rename away and re-create] replacement data restored=True; genuine row present=True; schema named m01_backup_e68715fafc41 exists=False; its sentinel exists=False; renamed original exists=True; replacement still staged=False

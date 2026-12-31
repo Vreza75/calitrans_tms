@@ -1,0 +1,8 @@
+Verified disposable cluster: PostgreSQL 16 at 127.0.0.1:58101, fresh
+Cleanup verified: 4 partition database(s) removed
+  PASS  tests/integration/operations_inbox/test_m01_ledger_contracts.py  (28 executed, 0 skipped; 25.5s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_migration.py  (13 executed, 0 skipped; 35.7s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_recovery.py  (21 executed, 0 skipped; 11.0s)
+  PASS  tests/integration/operations_inbox/test_m01_target_safety.py  (21 executed, 0 skipped; 8.2s)
+4 of 4 partitions passed.
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

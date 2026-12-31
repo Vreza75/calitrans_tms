@@ -1,0 +1,18 @@
+# probe_r3_findings.py at the remediation (69a71bb), PostgreSQL 17
+PROBE server 17.12
+PROBE P2-03 [table lock, lock_timeout=default] after 35s still running=False; app_users ACCESS EXCLUSIVE held in 0/148 samples; account checks refused 0/148, slowest succeeded 0.00s
+PROBE P2-03 [table lock, lock_timeout=default] outcome after 30.0s: refused 55P03: M-01 rollback: app_users, the ledger tables and the schema_migrations registration were not all available with
+PROBE P2-03 [table lock, lock_timeout=default] afterwards: ledger present=True, M-01 registered=1
+PROBE P2-03 [row lock, lock_timeout=default] after 35s still running=False; app_users ACCESS EXCLUSIVE held in 0/148 samples; account checks refused 0/148, slowest succeeded 0.05s
+PROBE P2-03 [row lock, lock_timeout=default] outcome after 30.0s: refused 55P03: M-01 rollback: app_users, the ledger tables and the schema_migrations registration were not all available with
+PROBE P2-03 [row lock, lock_timeout=default] afterwards: ledger present=True, M-01 registered=1
+PROBE P2-03 [table lock, lock_timeout=500ms] after 5s still running=False; app_users ACCESS EXCLUSIVE held in 0/3 samples; account checks refused 0/3, slowest succeeded 0.00s
+PROBE P2-03 [table lock, lock_timeout=500ms] outcome after 0.5s: refused 55P03: M-01 rollback: app_users, the ledger tables and the schema_migrations registration were not all available with
+PROBE P2-03 [table lock, lock_timeout=500ms] afterwards: ledger present=True, M-01 registered=1
+PROBE P2-03 [row lock, lock_timeout=500ms] after 5s still running=False; app_users ACCESS EXCLUSIVE held in 0/3 samples; account checks refused 0/3, slowest succeeded 0.00s
+PROBE P2-03 [row lock, lock_timeout=500ms] outcome after 0.5s: refused 55P03: M-01 rollback: app_users, the ledger tables and the schema_migrations registration were not all available with
+PROBE P2-03 [row lock, lock_timeout=500ms] afterwards: ledger present=True, M-01 registered=1
+PROBE P3-01 [drop and re-create] restore was waiting on the reader=True; other session: refused 55P03 after 2.00s; restore: restored
+PROBE P3-01 [drop and re-create] replacement data restored=False; genuine row present=True; schema named m01_backup_026a2954dbd9 exists=False; its sentinel exists=False; renamed original exists=False; replacement still staged=True
+PROBE P3-01 [rename away and re-create] restore was waiting on the reader=True; other session: refused 55P03 after 2.00s; restore: restored
+PROBE P3-01 [rename away and re-create] replacement data restored=False; genuine row present=True; schema named m01_backup_a92f932cb9e5 exists=False; its sentinel exists=False; renamed original exists=False; replacement still staged=True

@@ -1,0 +1,52 @@
+Verified initially empty PostgreSQL 17 (postgres (PostgreSQL) 17.12) bound to 127.0.0.1:55093
+HEAD a99424f64eeaf30d3e48d9dc7dc7d6d8e3e0ff6b
+Target database: postgresql://***@127.0.0.1:55093/calitrans_disposable_b526ad836281636ee634df5be1f01f2c
+fresh install: relation locks held at the end of the forward script (public schema)
+  app_users                                     relkind=r  AccessShareLock          pre-existing
+  app_users                                     relkind=r  ShareRowExclusiveLock    pre-existing
+  app_users_pkey                                relkind=i  AccessShareLock          pre-existing
+  command_ledger_boundaries                     relkind=r  AccessExclusiveLock      created by the script
+  command_ledger_boundaries                     relkind=r  AccessShareLock          created by the script
+  command_ledger_boundaries                     relkind=r  RowExclusiveLock         created by the script
+  command_ledger_boundaries                     relkind=r  ShareLock                created by the script
+  command_ledger_boundaries                     relkind=r  ShareRowExclusiveLock    created by the script
+  command_ledger_boundaries_id_seq              relkind=S  AccessExclusiveLock      created by the script
+  command_ledger_boundaries_id_seq              relkind=S  RowExclusiveLock         created by the script
+  command_ledger_boundaries_id_seq              relkind=S  ShareRowExclusiveLock    created by the script
+  command_ledger_boundaries_pkey                relkind=i  AccessExclusiveLock      created by the script
+  command_ledger_boundaries_pkey                relkind=i  AccessShareLock          created by the script
+  command_request_resolutions                   relkind=r  AccessExclusiveLock      created by the script
+  command_request_resolutions                   relkind=r  AccessShareLock          created by the script
+  command_request_resolutions                   relkind=r  ShareLock                created by the script
+  command_request_resolutions                   relkind=r  ShareRowExclusiveLock    created by the script
+  command_request_resolutions_pkey              relkind=i  AccessExclusiveLock      created by the script
+  command_requests                              relkind=r  AccessExclusiveLock      created by the script
+  command_requests                              relkind=r  AccessShareLock          created by the script
+  command_requests                              relkind=r  ShareLock                created by the script
+  command_requests                              relkind=r  ShareRowExclusiveLock    created by the script
+  command_requests_account_request_key          relkind=i  AccessExclusiveLock      created by the script
+  command_requests_account_request_key          relkind=i  AccessShareLock          created by the script
+  command_requests_id_seq                       relkind=S  AccessExclusiveLock      created by the script
+  command_requests_id_seq                       relkind=S  RowExclusiveLock         created by the script
+  command_requests_id_seq                       relkind=S  ShareRowExclusiveLock    created by the script
+  command_requests_pkey                         relkind=i  AccessExclusiveLock      created by the script
+  command_requests_pkey                         relkind=i  AccessShareLock          created by the script
+  idx_command_requests_aggregate                relkind=i  AccessExclusiveLock      created by the script
+  idx_command_requests_aggregate                relkind=i  AccessShareLock          created by the script
+  idx_command_requests_created_at               relkind=i  AccessExclusiveLock      created by the script
+  idx_command_requests_created_at               relkind=i  AccessShareLock          created by the script
+retained-ledger reapplication: relation locks held at the end of the forward script (public schema)
+  app_users                                     relkind=r  ShareRowExclusiveLock    pre-existing
+  command_ledger_boundaries                     relkind=r  AccessExclusiveLock      pre-existing
+  command_ledger_boundaries                     relkind=r  AccessShareLock          pre-existing
+  command_ledger_boundaries                     relkind=r  RowExclusiveLock         pre-existing
+  command_ledger_boundaries                     relkind=r  ShareRowExclusiveLock    pre-existing
+  command_ledger_boundaries_pkey                relkind=i  AccessShareLock          pre-existing
+  command_request_resolutions                   relkind=r  AccessExclusiveLock      pre-existing
+  command_request_resolutions                   relkind=r  AccessShareLock          pre-existing
+  command_request_resolutions                   relkind=r  ShareRowExclusiveLock    pre-existing
+  command_requests                              relkind=r  AccessExclusiveLock      pre-existing
+  command_requests                              relkind=r  AccessShareLock          pre-existing
+  command_requests                              relkind=r  ShareLock                pre-existing
+  command_requests                              relkind=r  ShareRowExclusiveLock    pre-existing
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent

@@ -1,0 +1,10 @@
+E       AssertionError: {'lock_waits': 1, 'pid': 7126, 'state': '55P03', 'message': 'canceling statement due to lock timeout
+E       AssertionError: {'lock_waits': 1, 'pid': 7135, 'state': '55P03', 'message': 'canceling statement due to lock timeout
+E       psycopg2.errors.LockNotAvailable: canceling statement due to lock timeout
+E       psycopg2.errors.LockNotAvailable: canceling statement due to lock timeout
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_reapplication_refuses_within_its_budget_while_the_retained_ledger_is_in_use[reader]
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_reapplication_refuses_within_its_budget_while_the_retained_ledger_is_in_use[writer]
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_reapplication_under_the_default_caller_timeout_refuses_at_30_seconds
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_reapplication_under_the_default_caller_timeout_succeeds_once_contention_clears
+  FAIL  tests/integration/operations_inbox/test_m01_ledger_migration.py  (pytest exit 1; 5.5s)
+0 of 1 partitions passed.

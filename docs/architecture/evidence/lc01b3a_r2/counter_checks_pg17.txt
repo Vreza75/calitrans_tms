@@ -1,0 +1,37 @@
+# Each block: the R2 tests run against older or mutated forward SQL (PostgreSQL 17.12). They must fail.
+
+## reviewed head 0e4f353
+10 failed, 4 passed, 13 deselected in 52.51s
+FAILED test_m01_ledger_migration.py::test_a_fresh_installation_blocked_at_its_registration_creates_nothing
+FAILED test_m01_ledger_migration.py::test_any_other_wait_of_the_registration_is_bounded_and_rolls_everything_back[None-30.0]
+FAILED test_m01_ledger_migration.py::test_reapplication_over_a_retained_ledger_takes_every_lock_up_front
+FAILED test_m01_ledger_migration.py::test_the_callers_lock_timeout_is_kept[0-30s]
+FAILED test_m01_ledger_migration.py::test_the_callers_lock_timeout_is_kept[None-30s]
+FAILED test_m01_ledger_migration.py::test_the_forward_script_locks_only_app_users_and_the_registration_besides_its_own_tables
+FAILED test_m01_ledger_migration.py::test_the_runner_refuses_within_its_budget_while_its_registration_is_blocked[table lock-500ms-0.5]
+FAILED test_m01_ledger_migration.py::test_the_runner_refuses_within_its_budget_while_its_registration_is_blocked[table lock-None-30.0]
+FAILED test_m01_ledger_migration.py::test_the_runner_refuses_within_its_budget_while_its_registration_is_blocked[uncommitted registration-500ms-0.5]
+FAILED test_m01_ledger_migration.py::test_the_runner_succeeds_once_its_registration_is_free
+
+## defective earlier SQL a99424f, retained-ledger tests
+4 failed, 23 deselected in 4.23s
+FAILED test_m01_ledger_migration.py::test_reapplication_refuses_within_its_budget_while_the_retained_ledger_is_in_use[reader]
+FAILED test_m01_ledger_migration.py::test_reapplication_refuses_within_its_budget_while_the_retained_ledger_is_in_use[writer]
+FAILED test_m01_ledger_migration.py::test_reapplication_under_the_default_caller_timeout_succeeds_once_contention_clears
+FAILED test_m01_ledger_migration.py::test_sql_dispatched_late_is_not_mistaken_for_contention
+
+## R2 SQL without the 30 s backstop
+3 failed, 3 passed, 21 deselected in 37.36s
+FAILED test_m01_ledger_migration.py::test_any_other_wait_of_the_registration_is_bounded_and_rolls_everything_back[None-30.0]
+FAILED test_m01_ledger_migration.py::test_the_callers_lock_timeout_is_kept[0-30s]
+FAILED test_m01_ledger_migration.py::test_the_callers_lock_timeout_is_kept[None-30s]
+
+## R2 SQL without the up-front registration lock
+7 failed, 2 passed, 18 deselected in 45.41s
+FAILED test_m01_ledger_migration.py::test_a_fresh_installation_blocked_at_its_registration_creates_nothing
+FAILED test_m01_ledger_migration.py::test_reapplication_over_a_retained_ledger_takes_every_lock_up_front
+FAILED test_m01_ledger_migration.py::test_the_forward_script_locks_only_app_users_and_the_registration_besides_its_own_tables
+FAILED test_m01_ledger_migration.py::test_the_runner_refuses_within_its_budget_while_its_registration_is_blocked[table lock-500ms-0.5]
+FAILED test_m01_ledger_migration.py::test_the_runner_refuses_within_its_budget_while_its_registration_is_blocked[table lock-None-30.0]
+FAILED test_m01_ledger_migration.py::test_the_runner_refuses_within_its_budget_while_its_registration_is_blocked[uncommitted registration-500ms-0.5]
+FAILED test_m01_ledger_migration.py::test_the_runner_succeeds_once_its_registration_is_free

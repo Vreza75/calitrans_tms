@@ -61,6 +61,10 @@ DATABASE_DIR = REPO_ROOT / "database"
 #   row_revision_migration.sql               - ALTERs loads, order_intake, order_intake_drafts (M-02;
 #                                               needs schema.sql, order_intake_migration.sql,
 #                                               multi_container_migration.sql)
+#   command_request_ledger_migration.sql     - M-01 durable command-request ledger: FKs -> app_users
+#                                               (needs app_users_migration.sql); placed right after
+#                                               M-02 as the certified design specifies (LC-01B.3,
+#                                               docs/architecture/LC_01B3_M01_REQUEST_LEDGER.md)
 MIGRATION_ORDER = [
     "schema.sql",
     "portpro_style_migration.sql",
@@ -87,6 +91,7 @@ MIGRATION_ORDER = [
     "customer_master_lock_migration.sql",
     "customer_master_guard_hardening_migration.sql",
     "row_revision_migration.sql",
+    "command_request_ledger_migration.sql",
 ]
 
 
