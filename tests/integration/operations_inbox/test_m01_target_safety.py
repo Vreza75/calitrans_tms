@@ -21,6 +21,10 @@ Regressions for the R1 certification (LC-01B.3A-R2):
 - P2-01: a container's published port is accepted, because the runner verified
   that very server; any other effective server, or a missing one, is refused
   before anything is committed: no ownership setting, no object;
+- P3-01 (R3): the backup's identity is pinned for the whole restore, so a
+  session that drops, renames or replaces it while the restore waits is
+  refused, nothing unrelated is restored or deleted, and a failed restore
+  leaves the ledger and the backup as they were;
 - P3-01: a backup is restored, and removed, only by the ledger handle that made
   it. An unrelated schema with the same prefix, another handle's backup and a
   re-created schema of the same name are refused and survive.
@@ -32,6 +36,8 @@ import hashlib
 import io
 import os
 import secrets
+import threading
+import time
 from contextlib import redirect_stdout
 
 import pytest
@@ -51,6 +57,7 @@ from tests.integration.operations_inbox.m01_support import (
     ms_ago,
     open_ledger,
     owned_target,
+    sqlstate,
     uuid7,
 )
 
@@ -479,6 +486,121 @@ def test_a_recreated_schema_of_the_same_name_is_refused_and_survives(ledger):
     with pytest.raises(TargetRefused, match="no longer the backup"):
         ledger.restore_in_place(backup)
     assert schema_contents(ledger, backup) == {"sentinel": [("keep",)]} and ledger_contents(ledger) == contents
+
+
+# ------------------------------------------------------------------------------------- P3-01, R2 certification
+def hold_ledger_reader(ledger):
+    """An open transaction that read the ledger: the restore's TRUNCATE waits for it."""
+    conn = ledger.engine.connect()
+    tx = conn.begin()
+    conn.execute(text("select count(*) from command_requests"))
+    return conn, tx, conn.execute(text("select pg_backend_pid()")).scalar_one()
+
+
+def restore_in_background(ledger, backup, **kw):
+    out: dict = {}
+
+    def run():
+        try:
+            ledger.restore_in_place(backup, **kw)
+            out["result"] = "restored"
+        except Exception as exc:  # noqa: BLE001
+            out["result"], out["error"] = "refused", exc
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, out
+
+
+def waiting_on(ledger, blocker_pid, timeout=10.0) -> bool:
+    """Observed, in this database, a backend waiting on a lock held by `blocker_pid`."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if ledger.scalar("select count(*) from pg_stat_activity where datname = current_database()"
+                         " and wait_event_type = 'Lock' and :b = any(pg_blocking_pids(pid))", b=blocker_pid):
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def restoring_leftovers(ledger):
+    return ledger.scalar("select count(*) from pg_namespace where nspname like 'm01\\_restoring\\_%'")
+
+
+@pytest.mark.parametrize("attack", ["drop and re-create", "rename away and re-create"])
+def test_the_backup_cannot_be_replaced_while_the_restore_waits(ledger, attack):
+    kept, lost = uuid7(), uuid7()
+    ledger.claim(kept)
+    backup = ledger.backup_in_place()
+    ledger.claim(lost)                                   # absent from the genuine backup
+    unrelated = m01_support.unique_name("m01_backup")    # an unrelated schema and sentinel nearby
+    with ledger.engine.begin() as c:
+        c.execute(text(f"create schema {unrelated}; create table {unrelated}.sentinel (v text);"
+                       f" insert into {unrelated}.sentinel values ('keep')"))
+    stage = m01_support.unique_name("m01_stage")         # the replacement, prepared beforehand: today's ledger,
+    with ledger.engine.begin() as c:                     # in which `lost` survives, and a sentinel
+        c.execute(text(f"create schema {stage}"))
+        for table in Ledger.LEDGER_TABLES:
+            c.execute(text(f"create table {stage}.{table} as select * from {table}"))
+        c.execute(text(f"create table {stage}.sentinel (v text); insert into {stage}.sentinel values ('replacement')"))
+    genuine, replacement = schema_contents(ledger, backup), schema_contents(ledger, stage)
+    reader, rtx, reader_pid = hold_ledger_reader(ledger)
+    try:
+        thread, out = restore_in_background(ledger, backup)
+        assert waiting_on(ledger, reader_pid), "the restore never waited on the ledger reader"
+        with ledger.engine.connect() as a:               # touches only the two schemas, never the ledger
+            a.execute(text("set lock_timeout = '1s'"))
+            a.commit()
+            with pytest.raises(Exception) as attempt:
+                with a.begin():
+                    if attack == "drop and re-create":
+                        a.execute(text(f"drop schema {backup} cascade"))
+                    else:
+                        a.execute(text(f"alter schema {backup} rename to {backup}_moved"))
+                    a.execute(text(f"alter schema {stage} rename to {backup}"))
+        assert sqlstate(attempt.value) == "55P03"        # it waited on the pinned backup, then gave up
+        assert thread.is_alive()
+    finally:
+        rtx.rollback()
+        reader.close()
+    thread.join(30)
+    assert out["result"] == "restored", out
+    assert ledger.rows_for(kept) == 1 and ledger.rows_for(lost) == 0          # the genuine backup, not the replacement
+    assert ledger.scalar("select to_regnamespace(:s) is null", s=backup)
+    assert ledger.scalar("select to_regnamespace(:s) is null", s=f"{backup}_moved")
+    assert restoring_leftovers(ledger) == 0
+    assert schema_contents(ledger, unrelated) == {"sentinel": [("keep",)]}
+    assert schema_contents(ledger, stage) == replacement                       # the replacement, untouched
+    assert ledger_contents(ledger)["command_requests"] == genuine["command_requests"]
+
+
+def test_a_failed_restore_leaves_the_ledger_and_the_backup_as_they_were(ledger):
+    ledger.claim(uuid7())
+    backup = ledger.backup_in_place()
+    ledger.claim(uuid7())
+    contents, backup_contents = ledger_contents(ledger), schema_contents(ledger, backup)
+    oid = ledger.scalar("select oid::bigint from pg_namespace where nspname = :s", s=backup)
+    reader, rtx, reader_pid = hold_ledger_reader(ledger)
+    try:
+        thread, out = restore_in_background(ledger, backup, lock_timeout="300ms")
+        thread.join(10)
+    finally:
+        rtx.rollback()
+        reader.close()
+    assert out["result"] == "refused" and sqlstate(out["error"]) == "55P03", out
+    assert ledger_contents(ledger) == contents
+    assert schema_contents(ledger, backup) == backup_contents and restoring_leftovers(ledger) == 0
+    assert ledger.scalar("select oid::bigint from pg_namespace where nspname = :s", s=backup) == oid
+    ledger.restore_in_place(backup)                      # still usable once the reader is gone
+    assert ledger.scalar("select to_regnamespace(:s) is null", s=backup)
+    assert ledger_contents(ledger)["command_requests"] == backup_contents["command_requests"]
+
+
+def test_objects_another_session_added_to_the_backup_are_kept(ledger):
+    backup = ledger.backup_in_place()
+    with ledger.engine.begin() as c:
+        c.execute(text(f"create table {backup}.sentinel (v text); insert into {backup}.sentinel values ('keep')"))
+    ledger.restore_in_place(backup)
+    assert schema_contents(ledger, backup) == {"sentinel": [("keep",)]} and restoring_leftovers(ledger) == 0
 
 
 # ------------------------------------------------------------------------------------------------------ P3-01

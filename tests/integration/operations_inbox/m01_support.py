@@ -263,7 +263,7 @@ class Ledger:
                 "select min(id) from command_ledger_boundaries having count(*) = 1"
                 " and bool_and(reason = 'ledger_created' and recorded_by is null)")).scalar()
         self.accounts = [self.acct, self.other, self.mgr, self.admin, self.former]
-        self._backups: dict[str, int] = {}              # schemas this handle created and committed: name -> oid
+        self._backups: dict[str, tuple[int, dict[str, int]]] = {}   # name -> (schema oid, {table: oid})
 
     # ------------------------------------------------------------------ lifecycle
     def cleanup(self) -> None:
@@ -375,7 +375,8 @@ class Ledger:
     LEDGER_TABLES = ("command_ledger_boundaries", "command_requests", "command_request_resolutions")
 
     def backup_in_place(self) -> str:
-        """Copy the ledger into a new, uniquely named schema (plain CREATE: never replaces an existing one)."""
+        """Copy the ledger into a new, uniquely named schema (plain CREATE: never replaces an existing one).
+        The handle records the schema's oid and its three tables' oids: the backup's identity."""
         schema = unique_name("m01_backup")
         with self.engine.begin() as c:
             self.privileged(c)
@@ -383,25 +384,57 @@ class Ledger:
             for table in self.LEDGER_TABLES:
                 c.execute(text(f"create table {schema}.{table} as select * from {table}"))
             oid = c.execute(text("select oid::bigint from pg_namespace where nspname = :s"), {"s": schema}).scalar_one()
-        self._backups[schema] = oid
+            tables = dict(c.execute(text(
+                "select relname, oid::bigint from pg_class where relnamespace = :n and relkind = 'r'"), {"n": oid}).all())
+        self._backups[schema] = (oid, tables)
         return schema
 
-    def restore_in_place(self, schema: str) -> None:
+    def restore_in_place(self, schema: str, lock_timeout: str | None = None) -> None:
         """A privileged in-place data restore into the same tables (triggers off), as section 4.12 step 3,
-        from the backup this handle made; then that backup, and only it, is removed. The name proves nothing:
-        this very handle must have created the schema, and it must still be the same schema (its oid)."""
+        from the backup this handle made; then that backup, and only it, is removed.
+
+        The name proves nothing (LC-01B.3A-R2), and an oid checked once can be replaced before it is used
+        (LC-01B.3A-R3). So, before the ledger is touched, this transaction pins the exact backup: it renames the
+        schema found by its recorded oid to a fresh name, an uncommitted update of that catalog row that no other
+        session can rename, drop or replace until this transaction ends, and checks the oid behind the new name;
+        then it locks the three backup tables and checks their recorded oids. Every read and drop afterwards goes
+        through the pinned name. Any mismatch, or any failure, rolls the whole transaction back: the ledger and
+        the backup are left exactly as they were, and the backup stays restorable."""
         if schema not in self._backups:
             raise _refuse("restore_in_place restores only a backup this ledger handle made; nothing was changed")
+        oid, tables = self._backups[schema]
         with self.engine.begin() as c:
             self.privileged(c)
-            oid = c.execute(text("select oid::bigint from pg_namespace where nspname = :s"), {"s": schema}).scalar()
-            if oid != self._backups[schema]:
+            if lock_timeout:
+                c.execute(text(f"set local lock_timeout = '{lock_timeout}'"))
+            current = c.execute(text("select quote_ident(nspname) from pg_namespace where oid = :o"), {"o": oid}).scalar()
+            if current is None:
                 raise _refuse(f"{schema} is no longer the backup this ledger handle made; nothing was changed")
+            pinned = unique_name("m01_restoring")
+            c.execute(text(f"alter schema {current} rename to {pinned}"))
+            if c.execute(text("select oid::bigint from pg_namespace where nspname = :p"), {"p": pinned}).scalar() != oid:
+                raise _refuse(f"{schema} is no longer the backup this ledger handle made; nothing was changed")
+            for table in self.LEDGER_TABLES:
+                c.execute(text(f"lock table {pinned}.{table} in access exclusive mode"))
+            live = dict(c.execute(text(
+                "select relname, oid::bigint from pg_class where relnamespace = :n and relkind = 'r'"
+                " and relname = any(:t)"), {"n": oid, "t": list(self.LEDGER_TABLES)}).all())
+            if live != {t: tables[t] for t in self.LEDGER_TABLES}:
+                raise _refuse(f"{schema}'s tables are no longer the ones this ledger handle made; nothing was changed")
             c.execute(text("set local session_replication_role = replica"))
             c.execute(text("truncate command_request_resolutions, command_requests, command_ledger_boundaries"))
             for table in self.LEDGER_TABLES:
-                c.execute(text(f"insert into {table} overriding system value select * from {schema}.{table}"))
-            c.execute(text(f"drop schema {schema} cascade"))
+                c.execute(text(f"insert into {table} overriding system value select * from {pinned}.{table}"))
+            c.execute(text("drop table " + ", ".join(f"{pinned}.{t}" for t in self.LEDGER_TABLES)))
+            try:                                    # only an empty schema is removed; anything another session
+                with c.begin_nested():              # put in it is kept, under its original name when that is free
+                    c.execute(text(f"drop schema {pinned}"))
+            except Exception:  # noqa: BLE001 - dependent objects
+                try:
+                    with c.begin_nested():
+                        c.execute(text(f"alter schema {pinned} rename to {schema}"))
+                except Exception:  # noqa: BLE001 - the original name was taken meanwhile: keep the pinned name
+                    pass
         del self._backups[schema]
 
     def latest_boundary(self):
