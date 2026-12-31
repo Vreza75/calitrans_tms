@@ -1,7 +1,8 @@
 """LC-01B.3A: the executable M-01 migration is the certified canonical SQL.
 
 The canonical record (docs/architecture/LC_01B3_M01_REQUEST_LEDGER.md,
-revision 8.2, certified in PR #42 at 9d01267) carries the forward SQL and both
+revision 8.2, certified in PR #42 at 9d01267, with the LC-01B.3A-R1 lock
+change to section 0) carries the forward SQL and both
 rollback scripts in marked blocks. The committed migration file must carry
 the forward SQL byte for byte as its only executable content, followed by the
 two rollbacks as comments that uncomment to the canonical blocks exactly.
@@ -92,5 +93,7 @@ def test_the_certified_contract_markers_are_present():
         "perform set_config('lock_timeout', '5s', true);",
         "lock table command_requests, command_request_resolutions in share mode nowait;",
         "raise exception using errcode = 'P4E16', message = 'read_committed_required';",
+        # LC-01B.3A-R1 (P2-03): reapplication over a retained ledger takes its locks up front, all-or-nothing.
+        "execute 'lock table ' || retained || ' in access exclusive mode nowait';",
     ):
         assert sql.count(marker) >= 1, marker

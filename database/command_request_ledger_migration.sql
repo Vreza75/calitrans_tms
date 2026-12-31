@@ -69,20 +69,28 @@
 -- (checked at commit by trg_command_requests_completed), and a failed or
 -- refused request leaves no row at all.
 --
--- Locking (PR #41 lessons, R3/R4): the only existing table this touches is
--- app_users - the foreign key needs SHARE ROW EXCLUSIVE on it, which every
--- command's FOR SHARE account check (ROW SHARE) does not conflict with, but
--- account writes (ROW EXCLUSIVE) do. It is taken NOWAIT inside a
--- subtransaction, retried holding nothing, within one budget: lock_timeout
--- (30 s when unset) counted from the start of this transaction, checked
--- before and after every attempt, sleeps capped at what remains. Past it:
--- SQLSTATE 55P03, and the runner's per-file transaction rolls back,
--- changing nothing. The file contains no percent sign (the runner passes it
+-- Locking (PR #41 lessons, R3/R4; LC-01B.3A-R1): section 0 takes every lock
+-- this script needs on an existing table before anything else, measured on
+-- a fresh install and on reapplication over a retained ledger:
+-- * app_users - the foreign keys need SHARE ROW EXCLUSIVE on it, which every
+--   command's FOR SHARE account check (ROW SHARE) does not conflict with, but
+--   account writes (ROW EXCLUSIVE) do;
+-- * on reapplication after the default (retaining) rollback, the ledger
+--   tables that already exist - re-creating their triggers needs ACCESS
+--   EXCLUSIVE, which conflicts with every ledger reader and writer.
+-- All of them are taken NOWAIT inside one subtransaction, so a refusal of
+-- any one releases the others and the script retries holding nothing,
+-- within one budget: lock_timeout (30 s when unset) counted from the start
+-- of this transaction, checked before and after every attempt, sleeps
+-- capped at what remains. Past it: SQLSTATE 55P03, and the runner's
+-- per-file transaction rolls back, changing nothing. No later statement
+-- waits on a lock: the tables it creates are new, and it needs nothing
+-- stronger on the others. The file contains no percent sign (the runner passes it
 -- through psycopg's pyformat).
 --
 -- Idempotent: re-running it changes nothing.
 
--- 0. app_users, bounded, never queued -----------------------------------------
+-- 0. Every lock on an existing table, bounded, all-or-nothing, never queued ---
 do $$
 declare
     budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
@@ -90,6 +98,7 @@ declare
     mark timestamptz := now();
     tick timestamptz;
     acquired boolean;
+    retained text;
 begin
     loop
         tick := clock_timestamp();
@@ -100,9 +109,18 @@ begin
         acquired := false;
         begin
             lock table app_users in share row exclusive mode nowait;
+            -- The ledger tables a retaining rollback left behind, in the
+            -- destructive rollback's order.
+            select string_agg(quote_ident(t), ', ' order by o) into retained
+            from unnest(array['command_requests', 'command_request_resolutions', 'command_ledger_boundaries'])
+                with ordinality as u(t, o)
+            where to_regclass(t) is not null;
+            if retained is not null then
+                execute 'lock table ' || retained || ' in access exclusive mode nowait';
+            end if;
             acquired := true;
         exception when lock_not_available then
-            null;
+            null;            -- the subtransaction's rollback releases whatever it had taken
         end;
 
         tick := clock_timestamp();
@@ -117,8 +135,8 @@ begin
     end loop;
     raise exception using
         errcode = 'lock_not_available',
-        message = 'M-01: app_users was not available within ' || budget::text
-            || '; nothing was changed - retry when it is idle',
+        message = 'M-01: app_users or the retained ledger tables were not available within ' || budget::text
+            || '; nothing was changed - retry when they are idle',
         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end
 $$;

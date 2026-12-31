@@ -14,7 +14,13 @@ the certified canonical record:
 - the destructive rollback refuses while a command's account check is in
   flight, otherwise takes ACCESS EXCLUSIVE up front and removes the ledger;
   re-application records a new first boundary, so an id that ran before the
-  drop can never run again or be reported as not executed.
+  drop can never run again or be reported as not executed;
+- re-applied over a retained ledger (LC-01B.3A-R1), it takes every lock it
+  needs up front, all-or-nothing and NOWAIT: while ledger readers or writers
+  are active it never queues and never blocks an account writer between
+  attempts, refuses within its budget (the caller's lock_timeout, or 30 s by
+  default) with no registration and no schema change, keeps every row and
+  boundary, and succeeds once the contention clears.
 
 Every test runs in a database this process exclusively owns (m01_support);
 the destructive rollback runs only through its ownership-checked helper.
@@ -22,6 +28,7 @@ the destructive rollback runs only through its ownership-checked helper.
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 import pytest
@@ -205,3 +212,156 @@ def test_a_blocked_forward_script_refuses_within_its_budget_and_creates_nothing(
     assert sqlstate(exc.value) == "55P03" and "M-01" in str(exc.value)
     assert 0.3 <= elapsed < 0.6 and not ledger_present(ledger)
 
+
+# ------------------------------------------------------------------ reapplication over a retained ledger (R1, P2-03)
+REGISTERED = "select count(*) from schema_migrations where filename = 'command_request_ledger_migration.sql'"
+LEDGER_DEFINITION = (
+    "select (select array_agg(t.oid::bigint order by t.oid) from pg_trigger t join pg_class c on c.oid = t.tgrelid"
+    "  where c.relname in ('command_requests', 'command_ledger_boundaries', 'command_request_resolutions')"
+    "  and not t.tgisinternal),"
+    " (select array_agg(p.xmin::text order by p.oid) from pg_proc p where p.proname like 'command\\_%')")
+
+
+def retained_ledger(ledger):
+    """A ledger with a committed row and an extra boundary, then the default rollback (deregister only)."""
+    rid = uuid7()
+    ledger.set_boundary("now() - interval '1 hour'")
+    ledger.claim(rid)
+    with ledger.engine.begin() as c:
+        guarded_rollback_retain(c, ledger.owned)
+    return rid, ledger.scalar("select count(*) from command_requests"), ledger.boundary_count()
+
+
+def hold(ledger, kind, rid):
+    """An active retained-ledger reader (an open transaction that read it) or writer (an uncommitted claim)."""
+    if kind == "writer":
+        return ledger.open_original(rid)
+    conn = ledger.engine.connect()
+    tx = conn.begin()
+    conn.execute(text("select count(*) from command_requests"))
+    return conn, tx
+
+
+def forward_in_background(ledger, caller_timeout=None):
+    """Run the forward script in its own session and transaction; return (thread, out) once it has started.
+    out records its pid, outcome, SQLSTATE, message, seconds, and whether it was ever seen in a lock wait."""
+    out: dict = {"lock_waits": 0}
+    started = threading.Event()
+
+    def run():
+        with ledger.engine.connect() as m:
+            out["pid"] = m.execute(text("select pg_backend_pid()")).scalar_one()
+            m.commit()
+            tx = m.begin()
+            if caller_timeout:
+                m.execute(text(f"set local lock_timeout = '{caller_timeout}'"))
+            started.set()
+            t0 = time.monotonic()
+            try:
+                m.exec_driver_sql(FORWARD)
+                tx.commit()
+                out["state"] = "applied"
+            except Exception as exc:  # noqa: BLE001
+                tx.rollback()
+                out["state"], out["message"] = sqlstate(exc), str(getattr(exc, "orig", exc))
+            out["seconds"] = time.monotonic() - t0
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    started.wait(10)
+    return thread, out
+
+
+def watch(ledger, thread, out, seconds):
+    """For `seconds` (or until the script ends), count observations of it waiting on a lock, and check that an
+    account writer is never blocked by it: it must hold nothing between attempts."""
+    deadline = time.monotonic() + seconds
+    writer_waits = []
+    while thread.is_alive() and time.monotonic() < deadline:
+        out["lock_waits"] += ledger.scalar(
+            "select count(*) from pg_stat_activity where pid = :p and datname = current_database()"
+            " and wait_event_type = 'Lock'", p=out["pid"])
+        with ledger.engine.connect() as w:
+            w.execute(text("set lock_timeout = '1s'"))
+            w.commit()
+            t0 = time.monotonic()
+            with w.begin():
+                w.execute(text("update app_users set display_name = display_name where id = :i"), {"i": ledger.other})
+            writer_waits.append(time.monotonic() - t0)
+            w.execute(text("reset lock_timeout"))
+            w.commit()
+        time.sleep(0.02)
+    return writer_waits
+
+
+def test_reapplication_over_a_retained_ledger_takes_every_lock_up_front(ledger):
+    retained_ledger(ledger)
+    with ledger.engine.connect() as c:
+        tx = c.begin()
+        c.exec_driver_sql(FORWARD)
+        modes = own_table_locks(c)
+        tx.rollback()
+    assert modes["app_users"] <= {"ShareRowExclusiveLock", "AccessShareLock"}
+    assert set(modes) <= {"app_users"} | LEDGER_TABLES
+    for table in LEDGER_TABLES:                     # the strongest lock any later statement needs, taken first
+        assert "AccessExclusiveLock" in modes[table], (table, modes[table])
+
+
+@pytest.mark.parametrize("kind", ["reader", "writer"])
+def test_reapplication_refuses_within_its_budget_while_the_retained_ledger_is_in_use(ledger, kind):
+    rid, rows, boundaries = retained_ledger(ledger)
+    with ledger.engine.connect() as c:
+        definition = tuple(c.execute(text(LEDGER_DEFINITION)).one())
+    conn, tx = hold(ledger, kind, uuid7())
+    try:
+        thread, out = forward_in_background(ledger, caller_timeout="500ms")
+        writer_waits = watch(ledger, thread, out, 10)
+        thread.join(10)
+    finally:
+        tx.rollback()
+        conn.close()
+    assert out["state"] == "55P03" and "M-01" in out["message"] and "retained ledger" in out["message"], out
+    assert 0.5 <= out["seconds"] < 1.5, out
+    assert out["lock_waits"] == 0, "the script queued for a lock"
+    assert writer_waits and max(writer_waits) < 0.5, writer_waits   # it held app_users only within attempts
+    with ledger.engine.connect() as c:
+        assert tuple(c.execute(text(LEDGER_DEFINITION)).one()) == definition   # no schema change
+    assert ledger.scalar(REGISTERED) == 0                                      # no registration
+    assert ledger.scalar("select count(*) from command_requests") == rows
+    assert ledger.boundary_count() == boundaries
+    reset_scratch_schema(ledger.url)                                           # contention cleared: the runner
+    assert ledger.scalar(REGISTERED) == 1                                      # re-applies it
+    assert ledger.scalar("select count(*) from command_requests") == rows
+    assert ledger.boundary_count() == boundaries and ledger.claim(rid)[0] == "replay"
+
+
+def test_reapplication_under_the_default_caller_timeout_refuses_at_30_seconds(ledger):
+    retained_ledger(ledger)
+    conn, tx = hold(ledger, "writer", uuid7())
+    try:
+        thread, out = forward_in_background(ledger)          # lock_timeout 0: the documented 30 s budget
+        writer_waits = watch(ledger, thread, out, 40)
+        thread.join(10)
+    finally:
+        tx.rollback()
+        conn.close()
+    assert out["state"] == "55P03" and "M-01" in out["message"] and "00:00:30" in out["message"], out
+    assert 29.5 <= out["seconds"] < 33, out
+    assert out["lock_waits"] == 0 and max(writer_waits) < 0.5
+    assert ledger.scalar(REGISTERED) == 0
+
+
+def test_reapplication_under_the_default_caller_timeout_succeeds_once_contention_clears(ledger):
+    rid, rows, boundaries = retained_ledger(ledger)
+    conn, tx = hold(ledger, "reader", uuid7())
+    try:
+        thread, out = forward_in_background(ledger)
+        watch(ledger, thread, out, 1.0)                      # retrying, holding nothing in between
+        assert thread.is_alive()
+    finally:
+        tx.rollback()
+        conn.close()
+    thread.join(10)
+    assert out["state"] == "applied" and out["seconds"] < 5 and out["lock_waits"] == 0, out
+    assert ledger.scalar("select count(*) from command_requests") == rows
+    assert ledger.boundary_count() == boundaries and ledger.claim(rid)[0] == "replay"
