@@ -1,0 +1,38 @@
+# PostgreSQL 17: full partitioned certification
+  PASS  137 modules without a database  (2108 executed, 0 skipped; 25.8s)
+  PASS  tests/integration/operations_inbox/test_harness_safety.py  (14 executed, 0 skipped; 0.4s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_contracts.py  (28 executed, 0 skipped; 24.6s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_migration.py  (27 executed, 0 skipped; 102.4s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_recovery.py  (21 executed, 0 skipped; 9.8s)
+  PASS  tests/integration/operations_inbox/test_m01_target_safety.py  (33 executed, 0 skipped; 5.6s)
+70 of 70 partitions passed.
+# PostgreSQL 17: modules rerun with the older revisions they compare against available
+  PASS  tests/integration/operations_inbox/test_customer_master_acl_migration.py  (33 executed, 1 skipped; 33.5s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round3_legacy_attachments_actions.py  (11 executed, 0 skipped; 18.8s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round4_historical_authority.py  (15 executed, 0 skipped; 36.6s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round5_customer_master_concurrency.py  (9 executed, 0 skipped; 27.0s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round5_historical_attachment_preview.py  (17 executed, 0 skipped; 44.0s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round7_guard_enforcement.py  (12 executed, 0 skipped; 30.8s)
+  PASS  tests/integration/operations_inbox/test_lc01b1_current_account_authorization.py  (195 executed, 1 skipped; 60.0s)
+  PASS  tests/integration/operations_inbox/test_lc01b2_concurrency.py  (76 executed, 1 skipped; 38.8s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_migration.py  (27 executed, 0 skipped; 102.4s)
+9 of 9 partitions passed.
+# PostgreSQL 16: full partitioned certification
+  PASS  137 modules without a database  (2108 executed, 0 skipped; 25.8s)
+  PASS  tests/integration/operations_inbox/test_harness_safety.py  (14 executed, 0 skipped; 0.4s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_contracts.py  (28 executed, 0 skipped; 24.7s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_migration.py  (27 executed, 0 skipped; 102.5s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_recovery.py  (21 executed, 0 skipped; 9.9s)
+  PASS  tests/integration/operations_inbox/test_m01_target_safety.py  (33 executed, 0 skipped; 6.2s)
+70 of 70 partitions passed.
+# PostgreSQL 16: modules rerun with the older revisions they compare against available
+  PASS  tests/integration/operations_inbox/test_customer_master_acl_migration.py  (33 executed, 1 skipped; 34.0s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round3_legacy_attachments_actions.py  (11 executed, 0 skipped; 19.1s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round4_historical_authority.py  (15 executed, 0 skipped; 36.6s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round5_customer_master_concurrency.py  (9 executed, 0 skipped; 27.0s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round5_historical_attachment_preview.py  (17 executed, 0 skipped; 43.6s)
+  PASS  tests/integration/operations_inbox/test_ei1a_round7_guard_enforcement.py  (12 executed, 0 skipped; 31.0s)
+  PASS  tests/integration/operations_inbox/test_lc01b1_current_account_authorization.py  (195 executed, 1 skipped; 63.8s)
+  PASS  tests/integration/operations_inbox/test_lc01b2_concurrency.py  (76 executed, 1 skipped; 42.1s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_migration.py  (27 executed, 0 skipped; 102.6s)
+9 of 9 partitions passed.

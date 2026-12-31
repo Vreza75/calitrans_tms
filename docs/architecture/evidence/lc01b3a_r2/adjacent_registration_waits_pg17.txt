@@ -1,0 +1,2 @@
+PROBE M-02 through the runner: after 5 s waiting True (Lock/relation in: ert into schema_migrations (filename) values ('row_revision_migration.sql')); holding loads AccessExclusiveLock, order_intake AccessExclusiveLock, order_intake_drafts AccessExclusiveLock
+PROBE M-01 destructive rollback: after 5 s waiting True (Lock/relation in:         perform pg_sleep(least(0.05, extract(epoch from budget - elapsed)))); holding app_users AccessExclusiveLock

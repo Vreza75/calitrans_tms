@@ -1,0 +1,28 @@
+# probe_r2_findings.py, after: PostgreSQL 16, cluster on its own port
+PROBE server 16.15
+PROBE P2-01 server port seen by PostgreSQL: 44755
+PROBE P2-01 owned_target(): accepted (published port 44755)
+PROBE P2-01 ownership settings committed: before 0, after 1
+PROBE P2-02 schema_migrations blocked, default lock_timeout: after 30.1 s the runner is finished; account writes refused after waiting 2 s: 0; slowest account write 0.01 s
+PROBE P2-02 runner exit 1 after 30.0 s ['FAIL  command_request_ledger_migration.sql: (psycopg2.errors.LockNotAvailable) M-01: app_users, the retained ledger tables or schema_migrations were not available within 00:00:30; nothing was changed - retry when they are idle']
+PROBE P2-02 run after contention cleared: exit 0; registered 1; rows kept True; boundaries kept True; replay replay
+PROBE P3-01 restore of an unrelated m01_backup_ schema: refused: M-01 destructive tests refused the target: restore_in_place restores only a backup this ledger handle made; nothing was changed
+PROBE P3-01 unrelated schema and sentinel still exist: True
+PROBE P3-02 successful-retry test, this head SQL, dispatched 0.0 s late: PASSES
+PROBE P3-02 successful-retry test, this head SQL, dispatched 1.3 s late: PASSES
+PROBE P3-02 successful-retry test, earlier defective SQL, dispatched 0.0 s late: fails (AssertionError): the migration never met the reader: this run proves nothing about a retry
+PROBE P3-02 successful-retry test, earlier defective SQL, dispatched 1.3 s late: fails (AssertionError): the migration never met the reader: this run proves nothing about a retry
+# the same, behind scripts/certify_expanded_suite.sh's Docker port mapping
+PROBE server 16.15
+PROBE P2-01 server port seen by PostgreSQL: 5432
+PROBE P2-01 owned_target(): accepted (published port 32789)
+PROBE P2-01 ownership settings committed: before 0, after 1
+PROBE P2-02 schema_migrations blocked, default lock_timeout: after 30.1 s the runner is finished; account writes refused after waiting 2 s: 0; slowest account write 0.01 s
+PROBE P2-02 runner exit 1 after 30.0 s ['FAIL  command_request_ledger_migration.sql: (psycopg2.errors.LockNotAvailable) M-01: app_users, the retained ledger tables or schema_migrations were not available within 00:00:30; nothing was changed - retry when they are idle']
+PROBE P2-02 run after contention cleared: exit 0; registered 1; rows kept True; boundaries kept True; replay replay
+PROBE P3-01 restore of an unrelated m01_backup_ schema: refused: M-01 destructive tests refused the target: restore_in_place restores only a backup this ledger handle made; nothing was changed
+PROBE P3-01 unrelated schema and sentinel still exist: True
+PROBE P3-02 successful-retry test, this head SQL, dispatched 0.0 s late: PASSES
+PROBE P3-02 successful-retry test, this head SQL, dispatched 1.3 s late: PASSES
+PROBE P3-02 successful-retry test, earlier defective SQL, dispatched 0.0 s late: fails (AssertionError): the migration never met the reader: this run proves nothing about a retry
+PROBE P3-02 successful-retry test, earlier defective SQL, dispatched 1.3 s late: fails (AssertionError): the migration never met the reader: this run proves nothing about a retry

@@ -258,7 +258,7 @@ def backend_pid(conn):
     return conn.execute(text("select pg_backend_pid()")).scalar_one()
 
 
-def forward_in_background(ledger, caller_timeout=None, sql=FORWARD, dispatch_delay=0.0):
+def forward_in_background(ledger, caller_timeout=None, sql=None, dispatch_delay=0.0):
     """Run the forward script in its own session and transaction; return (thread, out) once its session is open,
     which says nothing about the script having reached the server (dispatch_delay makes that explicit).
     out records its pid, outcome, SQLSTATE, message, seconds, and whether it was ever seen in a lock wait."""
@@ -276,7 +276,7 @@ def forward_in_background(ledger, caller_timeout=None, sql=FORWARD, dispatch_del
             time.sleep(dispatch_delay)
             t0 = time.monotonic()
             try:
-                m.exec_driver_sql(sql)
+                m.exec_driver_sql(sql or FORWARD)
                 tx.commit()
                 out["state"] = "applied"
             except Exception as exc:  # noqa: BLE001
