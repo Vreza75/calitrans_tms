@@ -69,24 +69,36 @@
 -- (checked at commit by trg_command_requests_completed), and a failed or
 -- refused request leaves no row at all.
 --
--- Locking (PR #41 lessons, R3/R4; LC-01B.3A-R1): section 0 takes every lock
--- this script needs on an existing table before anything else, measured on
--- a fresh install and on reapplication over a retained ledger:
+-- Locking (PR #41 lessons, R3/R4; LC-01B.3A-R1, R2): section 0 takes every
+-- lock this transaction needs on an existing table before anything else,
+-- measured on a fresh install and on reapplication over a retained ledger:
 -- * app_users - the foreign keys need SHARE ROW EXCLUSIVE on it, which every
 --   command's FOR SHARE account check (ROW SHARE) does not conflict with, but
 --   account writes (ROW EXCLUSIVE) do;
 -- * on reapplication after the default (retaining) rollback, the ledger
 --   tables that already exist - re-creating their triggers needs ACCESS
---   EXCLUSIVE, which conflicts with every ledger reader and writer.
+--   EXCLUSIVE, which conflicts with every ledger reader and writer;
+-- * schema_migrations, when it exists - the runner registers this file there
+--   in this same transaction, after the last statement below and with every
+--   lock above still held. SHARE ROW EXCLUSIVE conflicts with any other
+--   writer, so no uncommitted registration can be in the way either; plain
+--   reads of the table continue.
 -- All of them are taken NOWAIT inside one subtransaction, so a refusal of
 -- any one releases the others and the script retries holding nothing,
 -- within one budget: lock_timeout (30 s when unset) counted from the start
 -- of this transaction, checked before and after every attempt, sleeps
 -- capped at what remains. Past it: SQLSTATE 55P03, and the runner's
 -- per-file transaction rolls back, changing nothing. No later statement
--- waits on a lock: the tables it creates are new, and it needs nothing
--- stronger on the others. The file contains no percent sign (the runner passes it
--- through psycopg's pyformat).
+-- waits on a table lock, the registration included: the tables it creates
+-- are new, and it needs nothing stronger on the others.
+--
+-- What is left - a lock on something else, such as the sequence behind
+-- schema_migrations.id - is bounded by lock_timeout through the end of the
+-- transaction: the caller's own when it has one, otherwise 30 s, set for
+-- this transaction only once the locks are held. Scope: lock_timeout bounds
+-- each lock wait, not the time statements or the commit itself take.
+-- The file contains no percent sign (the runner passes it through psycopg's
+-- pyformat).
 --
 -- Idempotent: re-running it changes nothing.
 
@@ -118,6 +130,10 @@ begin
             if retained is not null then
                 execute 'lock table ' || retained || ' in access exclusive mode nowait';
             end if;
+            -- Where the runner registers this file before it commits.
+            if to_regclass('schema_migrations') is not null then
+                lock table schema_migrations in share row exclusive mode nowait;
+            end if;
             acquired := true;
         exception when lock_not_available then
             null;            -- the subtransaction's rollback releases whatever it had taken
@@ -128,6 +144,10 @@ begin
         mark := tick;
         exit when elapsed >= budget;
         if acquired then
+            -- Any later lock wait in this transaction stays bounded, the runner's registration included.
+            if nullif(current_setting('lock_timeout'), '0') is null then
+                perform set_config('lock_timeout', '30s', true);
+            end if;
             return;
         end if;
 
@@ -135,7 +155,7 @@ begin
     end loop;
     raise exception using
         errcode = 'lock_not_available',
-        message = 'M-01: app_users or the retained ledger tables were not available within ' || budget::text
+        message = 'M-01: app_users, the retained ledger tables or schema_migrations were not available within ' || budget::text
             || '; nothing was changed - retry when they are idle',
         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end

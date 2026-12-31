@@ -1,8 +1,8 @@
 """LC-01B.3A: the executable M-01 migration is the certified canonical SQL.
 
 The canonical record (docs/architecture/LC_01B3_M01_REQUEST_LEDGER.md,
-revision 8.2, certified in PR #42 at 9d01267, with the LC-01B.3A-R1 lock
-change to section 0) carries the forward SQL and both
+revision 8.2, certified in PR #42 at 9d01267, with the LC-01B.3A-R1 and R2 lock
+changes to section 0) carries the forward SQL and both
 rollback scripts in marked blocks. The committed migration file must carry
 the forward SQL byte for byte as its only executable content, followed by the
 two rollbacks as comments that uncomment to the canonical blocks exactly.
@@ -71,8 +71,14 @@ def test_the_runner_applies_m01_right_after_m02():
 def test_the_sql_is_safe_for_the_runner_and_parameter_styles():
     # The runner sends the file through exec_driver_sql; no %-placeholders anywhere.
     assert "%" not in MIGRATION
-    # The forward script registers nothing itself: the runner records the filename.
-    assert "schema_migrations" not in executable()
+    # The forward script registers nothing itself: the runner records the filename. It only locks the
+    # tracking table (LC-01B.3A-R2), so that the runner's registration never waits for it.
+    code = [line.split("--")[0].strip() for line in executable().splitlines()]
+    assert [line for line in code if "schema_migrations" in line] == [
+        "if to_regclass('schema_migrations') is not null then",
+        "lock table schema_migrations in share row exclusive mode nowait;",
+        "message = 'M-01: app_users, the retained ledger tables or schema_migrations were not available within ' || budget::text",
+    ]
 
 
 def test_the_certified_contract_markers_are_present():
@@ -95,5 +101,7 @@ def test_the_certified_contract_markers_are_present():
         "raise exception using errcode = 'P4E16', message = 'read_committed_required';",
         # LC-01B.3A-R1 (P2-03): reapplication over a retained ledger takes its locks up front, all-or-nothing.
         "execute 'lock table ' || retained || ' in access exclusive mode nowait';",
+        # LC-01B.3A-R2 (P2-02): any later lock wait, the runner's registration included, stays bounded.
+        "perform set_config('lock_timeout', '30s', true);",
     ):
         assert sql.count(marker) >= 1, marker
