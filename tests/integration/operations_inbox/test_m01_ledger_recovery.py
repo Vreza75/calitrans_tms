@@ -129,7 +129,7 @@ def test_maintenance_isolation_refuses_a_boundary_while_a_governed_transaction_i
         in_flight.close()
     except Exception:  # noqa: BLE001 - the session was terminated on purpose
         pass
-    time.sleep(0.2)
+    assert ledger.wait_for_exit(pid)                 # observed, not assumed after a delay
     assert ledger.record(ledger.mgr, note="after terminating the stale session")[1] is None
 
 
@@ -163,23 +163,6 @@ def test_only_an_active_manager_or_administrator_resolves_an_unknown_outcome_onc
 
 
 # ------------------------------------------------------------------------------------------- supported restore
-def _backup_in_place(ledger):
-    with ledger.engine.begin() as c:
-        c.execute(text("drop schema if exists m01_backup cascade; create schema m01_backup"))
-        for table in ("command_ledger_boundaries", "command_requests", "command_request_resolutions"):
-            c.execute(text(f"create table m01_backup.{table} as select * from {table}"))
-
-
-def _restore_in_place(ledger):
-    """A privileged in-place data restore into the same tables (triggers off), as section 4.12 step 3."""
-    with ledger.engine.begin() as c:
-        c.execute(text("set local session_replication_role = replica"))
-        c.execute(text("truncate command_request_resolutions, command_requests, command_ledger_boundaries"))
-        for table in ("command_ledger_boundaries", "command_requests", "command_request_resolutions"):
-            c.execute(text(f"insert into {table} overriding system value select * from m01_backup.{table}"))
-        c.execute(text("drop schema m01_backup cascade"))
-
-
 def _ledger_snapshot(ledger):
     """The whole ledger outside this test's rows, so the in-place restore cannot disturb other data."""
     return ledger.scalar("select count(*) from command_requests where account_id <> all(:ids)", ids=ledger.accounts)
@@ -189,9 +172,9 @@ def test_supported_in_place_restore_never_concludes_non_execution_or_re_executes
     others = _ledger_snapshot(ledger)
     kept, lost = ledger.after_boundary_id(60), ledger.after_boundary_id(61)
     ledger.claim(kept)
-    _backup_in_place(ledger)
+    backup = ledger.backup_in_place()
     ledger.claim(lost)                               # runs after the backup: lost by the restore
-    _restore_in_place(ledger)                        # deployments, workers and scheduled jobs stopped
+    ledger.restore_in_place(backup)                  # deployments, workers and scheduled jobs stopped
     assert ledger.record(ledger.mgr, note="in-place restore")[1] is None
     assert ledger.claim_err(lost) == "P4E07" and ledger.rows_for(lost) == 0
     assert state(ledger.lookup(lost)) == "outcome_unknown"
@@ -206,9 +189,9 @@ def test_supported_in_place_restore_never_concludes_non_execution_or_re_executes
 def test_limit_an_ungoverned_restore_without_a_boundary_is_not_detected(ledger):
     """The documented limit (design section 4.12): unsupported, measured rather than claimed."""
     lost = ledger.after_boundary_id(50)
-    _backup_in_place(ledger)
+    backup = ledger.backup_in_place()
     ledger.claim(lost)
-    _restore_in_place(ledger)
+    ledger.restore_in_place(backup)
     assert state(ledger.close(lost)) == "closed"     # wrong, and documented as outside the guarantee
 
 

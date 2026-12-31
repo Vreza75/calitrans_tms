@@ -15,6 +15,9 @@ the certified canonical record:
   flight, otherwise takes ACCESS EXCLUSIVE up front and removes the ledger;
   re-application records a new first boundary, so an id that ran before the
   drop can never run again or be reported as not executed.
+
+Every test runs in a database this process exclusively owns (m01_support);
+the destructive rollback runs only through its ownership-checked helper.
 """
 from __future__ import annotations
 
@@ -27,10 +30,9 @@ from sqlalchemy import text
 from tests.integration.operations_inbox.harness import reset_scratch_schema
 from tests.integration.operations_inbox.m01_support import (
     FORWARD,
-    ROLLBACK_DROP,
-    ROLLBACK_RETAIN,
+    guarded_rollback_drop,
+    guarded_rollback_retain,
     open_ledger,
-    script_body,
     sqlstate,
     uuid7,
 )
@@ -48,7 +50,7 @@ def ledger():
     handle = open_ledger(history_from=None)
     yield handle
     reset_scratch_schema(handle.url)              # always leave the target migrated
-    handle.cleanup(restore_boundaries=False)
+    handle.cleanup()
 
 
 def ledger_present(ledger) -> bool:
@@ -125,7 +127,7 @@ def test_the_default_rollback_keeps_every_row_and_the_runner_reapplies_it(ledger
     rows = ledger.scalar("select count(*) from command_requests")
     boundaries = ledger.boundary_count()
     with ledger.engine.begin() as c:
-        c.exec_driver_sql(script_body(ROLLBACK_RETAIN))
+        guarded_rollback_retain(c, ledger.owned)
     assert ledger.scalar("select count(*) from schema_migrations"
                          " where filename = 'command_request_ledger_migration.sql'") == 0
     assert ledger_present(ledger) and ledger.scalar("select count(*) from command_requests") == rows
@@ -147,7 +149,7 @@ def test_the_destructive_rollback_refuses_while_an_account_check_is_in_flight(le
             m.commit()
             with pytest.raises(Exception) as exc:
                 with m.begin():
-                    m.exec_driver_sql(script_body(ROLLBACK_DROP))
+                    guarded_rollback_drop(m, ledger.owned)
             m.execute(text("reset all"))
             m.commit()
     finally:
@@ -162,7 +164,7 @@ def test_the_destructive_rollback_removes_the_ledger_and_reapplication_blocks_ol
     ledger.claim(rid)
     with ledger.engine.connect() as c:
         tx = c.begin()
-        c.exec_driver_sql(script_body(ROLLBACK_DROP))
+        guarded_rollback_drop(c, ledger.owned)
         modes = own_table_locks(c)
         tx.commit()
     assert not ledger_present(ledger)
@@ -182,7 +184,7 @@ def test_the_destructive_rollback_removes_the_ledger_and_reapplication_blocks_ol
 
 def test_a_blocked_forward_script_refuses_within_its_budget_and_creates_nothing(ledger):
     with ledger.engine.begin() as c:
-        c.exec_driver_sql(script_body(ROLLBACK_DROP))
+        guarded_rollback_drop(c, ledger.owned)
     writer = ledger.engine.connect()
     tx = writer.begin()
     writer.execute(text("update app_users set display_name = display_name where id = :i"), {"i": ledger.other})
@@ -202,3 +204,4 @@ def test_a_blocked_forward_script_refuses_within_its_budget_and_creates_nothing(
         writer.close()
     assert sqlstate(exc.value) == "55P03" and "M-01" in str(exc.value)
     assert 0.3 <= elapsed < 0.6 and not ledger_present(ledger)
+

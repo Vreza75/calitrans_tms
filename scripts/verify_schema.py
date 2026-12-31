@@ -142,6 +142,22 @@ def _live_triggers(engine) -> set[str]:
     return {row[0].lower() for row in rows}
 
 
+def _disabled_triggers(engine) -> set[str]:
+    # LC-01B.3A-R1 (P3-01): a trigger that exists but is disabled ('D') guards
+    # nothing - M-01's retention and immutability depend on theirs. Only the
+    # exact disabled state is reported, and only for expected triggers.
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "select t.tgname from pg_trigger t"
+                " join pg_class c on c.oid = t.tgrelid"
+                " join pg_namespace n on n.oid = c.relnamespace"
+                " where n.nspname = 'public' and not t.tgisinternal and t.tgenabled = 'D'"
+            )
+        ).fetchall()
+    return {row[0].lower() for row in rows}
+
+
 def verify(database_url: str) -> int:
     print(f"Target database: {_mask(database_url)}")
 
@@ -151,6 +167,7 @@ def verify(database_url: str) -> int:
     live_columns = _live_columns(engine)
     live_indexes = _live_indexes(engine)
     live_triggers = _live_triggers(engine)
+    disabled_triggers = _disabled_triggers(engine)
 
     ok = True
 
@@ -175,6 +192,9 @@ def verify(database_url: str) -> int:
     for trigger_name in sorted(expected["triggers"]):
         if trigger_name not in live_triggers:
             print(f"FAIL  trigger missing: {trigger_name}")
+            ok = False
+        elif trigger_name in disabled_triggers:
+            print(f"FAIL  trigger disabled: {trigger_name}")
             ok = False
 
     index_count = len(expected["indexes"])

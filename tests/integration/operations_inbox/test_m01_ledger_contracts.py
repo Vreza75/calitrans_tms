@@ -26,6 +26,7 @@ from tests.integration.operations_inbox.m01_support import (
     ms_ago,
     open_ledger,
     sqlstate,
+    unique_name,
     uuid7,
 )
 
@@ -202,20 +203,10 @@ def test_the_admission_instant_is_the_insert_not_the_transaction_start(ledger):
 
 
 # --------------------------------------------------------------------------------------------- retained outcomes
-def _backdated_row(ledger, rid, issued_ms):
-    for statement in ("alter table command_requests disable trigger trg_command_requests_stamp",
-                      "insert into command_requests (aggregate_type, aggregate_id, account_id, request_id, issued_at,"
-                      " created_at, command, hash_version, request_hash, result, completed_at) values ('load', :l, :a,"
-                      " :r, to_timestamp(:ms / 1000.0), to_timestamp(:ms / 1000.0), :cmd, 1, :h, '{\"n\": 5}'::jsonb,"
-                      " now())",
-                      "alter table command_requests enable trigger trg_command_requests_stamp"):
-        with ledger.engine.begin() as c:
-            c.execute(text(statement), {"l": LOAD_ID, "a": ledger.acct, "r": rid, "ms": issued_ms, "cmd": CMD, "h": H})
-
 
 def test_retained_outcome_lookup_is_read_only_and_survives_expiry(ledger):
     rid = uuid7(ms_ago(30 * 3600))
-    _backdated_row(ledger, rid, ms_ago(30 * 3600))
+    ledger.backdated_row(rid, ms_ago(30 * 3600))
     before = ledger.scalar("select count(*) from command_requests")
     with ledger.engine.connect() as c:
         tx = c.begin()
@@ -232,7 +223,7 @@ def test_retained_outcome_lookup_is_read_only_and_survives_expiry(ledger):
 
 
 def test_ledger_rows_are_retained_indefinitely(ledger):
-    _backdated_row(ledger, uuid7(ms_ago(8 * 86400)), ms_ago(8 * 86400))
+    ledger.backdated_row(uuid7(ms_ago(8 * 86400)), ms_ago(8 * 86400))
     ledger.claim(uuid7())
     assert ledger.statement_err("delete from command_requests where account_id = :a", a=ledger.acct) == "23000"
     assert ledger.statement_err("delete from command_requests where created_at < now() - interval '7 days'"
@@ -292,12 +283,12 @@ def test_concurrent_duplicate_claims_execute_once(ledger):
 # ---------------------------------------------------------------------------------------------- atomic rollback
 def test_a_failed_command_transaction_leaves_no_ledger_row(ledger):
     rid = uuid7()
-    with ledger.engine.begin() as c:
-        c.execute(text("create temporary table m01_business (request_id uuid) on commit preserve rows"))
+    business = unique_name("m01_business")
     with pytest.raises(RuntimeError):
         with ledger.engine.begin() as c:
+            c.execute(text(f"create temporary table {business} (request_id uuid)"))
             ledger.claim_in(rid)(c)
-            c.execute(text("insert into m01_business values (:r)"), {"r": rid})
+            c.execute(text(f"insert into {business} values (:r)"), {"r": rid})
             raise RuntimeError("business step failed")
     assert ledger.rows_for(rid) == 0
     assert ledger.claim(rid)[0] == "claimed"                     # the retry executes, once
@@ -341,18 +332,20 @@ def test_a_caller_defined_timeout_governs_both_operations(ledger):
 
 @pytest.mark.parametrize("commit", [True, False])
 def test_the_original_finishing_before_the_timeout_decides_the_waiters(ledger, commit):
-    claim_rid, close_rid = uuid7(), uuid7()
-    conn, tx = ledger.open_original(claim_rid)
-    finisher = ledger.finish_original(conn, tx, claim_rid, commit=commit, after=0.3)
-    claim_state, claim_s = ledger.timed(ledger.claim_in(claim_rid))
-    finisher.join(10)
-    conn, tx = ledger.open_original(close_rid)
-    finisher = ledger.finish_original(conn, tx, close_rid, commit=commit, after=0.3)
-    close_state, close_s = ledger.timed(ledger.close_in(close_rid))
-    finisher.join(10)
+    outcomes = {}
+    for name, action in (("claim", ledger.claim_in), ("close", ledger.close_in)):
+        rid = uuid7()
+        conn, tx = ledger.open_original(rid)
+        thread, out = ledger.run_waiting(f"m01_waiter_{name}", action(rid))   # observed waiting on the original
+        assert out["waited"], f"the {name} never waited on the original"
+        ledger.finish_original(conn, tx, rid, commit=commit)                  # well inside the 5 s default
+        thread.join(10)
+        assert not thread.is_alive() and out["seconds"] < 4.5, out
+        outcomes[name] = (rid, out["state"])
+    (claim_rid, claim_state), (close_rid, close_state) = outcomes["claim"], outcomes["close"]
     if commit:
-        assert claim_state[0] == "replay" and claim_state[2] == {"n": 8} and 0.2 <= claim_s < 4.5
-        assert close_state == ("committed", {"n": 8}) and 0.2 <= close_s < 4.5
+        assert claim_state[0] == "replay" and claim_state[2] == {"n": 8}
+        assert close_state == ("committed", {"n": 8})
     else:
         assert claim_state[0] == "claimed" and ledger.persisted(claim_rid) == ("command", {"n": 1})
         assert close_state == ("closed", {"closed": True}) and ledger.persisted(close_rid) == ("closed", {"closed": True})
@@ -400,23 +393,23 @@ def test_the_callers_lock_timeout_is_restored_on_success_refusal_and_timeout(led
 
 def test_a_timed_out_command_transaction_leaves_no_partial_changes(ledger):
     rid = uuid7()
-    with ledger.engine.begin() as c:
-        for table in ("m01_business", "m01_audit", "m01_outbox"):
-            c.execute(text(f"create table if not exists {table} (id serial primary key, request_id uuid not null)"))
+    tables = [unique_name(prefix) for prefix in ("m01_business", "m01_audit", "m01_outbox")]
+    with ledger.engine.begin() as c:                 # plain CREATE: an existing object is never replaced
+        for table in tables:
+            c.execute(text(f"create table {table} (id serial primary key, request_id uuid not null)"))
+    conn, otx = ledger.open_original(rid)
     try:
-        conn, otx = ledger.open_original(rid)
         with ledger.engine.connect() as c:
             tx = c.begin()
-            for table in ("m01_business", "m01_audit", "m01_outbox"):
+            for table in tables:
                 c.execute(text(f"insert into {table} (request_id) values (:r)"), {"r": rid})
             with pytest.raises(Exception) as exc:
                 ledger.claim_in(rid)(c)
             tx.rollback()
-        ledger.finish_original(conn, otx, rid, commit=False)
-        assert sqlstate(exc.value) == "55P03"
-        assert ledger.rows_for(rid) == 0
-        assert [ledger.scalar(f"select count(*) from {t} where request_id = :r", r=rid)
-                for t in ("m01_business", "m01_audit", "m01_outbox")] == [0, 0, 0]
     finally:
-        with ledger.engine.begin() as c:
-            c.execute(text("drop table if exists m01_business, m01_audit, m01_outbox"))
+        ledger.finish_original(conn, otx, rid, commit=False)
+    assert sqlstate(exc.value) == "55P03"
+    assert ledger.rows_for(rid) == 0
+    assert [ledger.scalar(f"select count(*) from {t} where request_id = :r", r=rid) for t in tables] == [0, 0, 0]
+    with ledger.engine.begin() as c:                 # only the tables this test created
+        c.execute(text("drop table " + ", ".join(tables)))
