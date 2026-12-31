@@ -15,6 +15,15 @@ Regressions for the independent review of PR #43:
 - P3-01: the back-dated-row fixture leaves every M-01 trigger enabled and the
   session settings at their defaults after success and after failure, and
   verify_schema reports a disabled expected trigger.
+
+Regressions for the R1 certification (LC-01B.3A-R2):
+
+- P2-01: a container's published port is accepted, because the runner verified
+  that very server; any other effective server, or a missing one, is refused
+  before anything is committed: no ownership setting, no object;
+- P3-01: a backup is restored, and removed, only by the ledger handle that made
+  it. An unrelated schema with the same prefix, another handle's backup and a
+  re-created schema of the same name are refused and survive.
 """
 from __future__ import annotations
 
@@ -30,11 +39,13 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
 from evaluation.inbox_eval.database_target import RUNNER_AUTHORIZATION_ENV, RUNNER_LABEL_PREFIX
+from scripts.certify_partitioned import PARTITION_SERVER, server_identity
 from tests.integration.operations_inbox import m01_support
 from tests.integration.operations_inbox.m01_support import (
     CMD,
     H,
     LOAD_ID,
+    Ledger,
     TargetRefused,
     guarded_rollback_drop,
     ms_ago,
@@ -209,6 +220,66 @@ def test_direct_execution_without_the_runners_authorization_is_refused(owned, mo
         open_ledger()
 
 
+# ------------------------------------------------------------------------------------- P2-01, R1 certification
+def test_a_published_container_port_is_accepted_only_as_the_verified_server(owned):
+    """Under scripts/certify_expanded_suite.sh the URL's port is Docker's random one and the server's is 5432."""
+    engine = owned.engine()
+    with engine.connect() as c:
+        identity, address, port = server_identity(c)
+        owned.verify(c)
+    engine.dispose()
+    assert identity == os.environ[PARTITION_SERVER] == owned.server
+    assert port == owned.port or address not in ("127.0.0.1", "::1")
+
+
+def fresh_labelled(other, monkeypatch):
+    """B as a database this run could rightfully claim: fresh, labelled and authorized."""
+    authorization = f"{other.name}:{secrets.token_hex(32)}"
+    other.set_label(authorization)
+    point_at(monkeypatch, other.url, other.identity, authorization)
+    return other.snapshot()
+
+
+@pytest.mark.parametrize("case", ["missing", "another cluster", "another address", "another port"])
+def test_an_unverified_server_is_refused_with_no_ownership_committed(owned, other, monkeypatch, case):
+    before = fresh_labelled(other, monkeypatch)
+    assert before["settings"] == 0
+    system, _, endpoint = owned.server.partition("@")
+    address, _, port = endpoint.rpartition(":")
+    monkeypatch.setenv(PARTITION_SERVER, {
+        "missing": "", "another cluster": f"{int(system) + 1}@{endpoint}", "another address": f"{system}@10.9.8.7:{port}",
+        "another port": f"{system}@{address}:{int(port) - 1}"}[case])
+    with pytest.raises(TargetRefused, match="is missing" if case == "missing" else "another server"):
+        open_ledger()
+    assert other.snapshot() == before and other.name not in m01_support._CLAIMED
+    monkeypatch.setenv(PARTITION_SERVER, owned.server)       # the control: only the server check refused it
+    assert owned_target().database == other.name and other.snapshot()["settings"] == 1
+
+
+def test_an_undeclared_port_translation_on_a_loopback_server_is_refused(owned, other, monkeypatch):
+    before = fresh_labelled(other, monkeypatch)
+    monkeypatch.setattr(m01_support, "server_identity", lambda conn: (owned.server, "127.0.0.1", owned.port + 1))
+    with pytest.raises(TargetRefused, match="another port"):
+        open_ledger()
+    assert other.snapshot() == before
+
+
+@pytest.mark.parametrize("failing", ["_require_privileges", "_database_owner"])
+def test_a_refusal_at_any_check_commits_no_ownership(owned, other, monkeypatch, failing):
+    before = fresh_labelled(other, monkeypatch)
+    real = getattr(m01_support, failing)
+
+    def refused(conn):
+        if failing == "_database_owner":
+            assert real(conn) == m01_support._OWNER_TOKEN    # the very last check: the claim is written, uncommitted
+        raise TargetRefused("refused by the test")
+
+    monkeypatch.setattr(m01_support, failing, refused)
+    with pytest.raises(TargetRefused, match="refused by the test"):
+        owned_target()
+    assert other.snapshot() == before and other.name not in m01_support._CLAIMED
+
+
 # ------------------------------------------------------------------------------------------------------ P2-02
 def test_a_populated_runner_labelled_database_is_refused_and_untouched(owned, other, monkeypatch):
     other.populate()
@@ -336,6 +407,78 @@ def test_interrupted_fixture_preparation_leaves_nothing_behind(owned, monkeypatc
             ledger.owned.verify(c)                       # still this run's database
     finally:
         ledger.cleanup()
+
+
+# ------------------------------------------------------------------------------------- P3-01, R1 certification
+def schema_contents(ledger, schema):
+    with ledger.engine.connect() as c:
+        return {t: [tuple(r) for r in c.execute(text(f"select * from {schema}.{t} order by 1"))]
+                for t in (*Ledger.LEDGER_TABLES, "sentinel")
+                if c.execute(text("select to_regclass(:n) is not null"), {"n": f"{schema}.{t}"}).scalar_one()}
+
+
+def ledger_contents(ledger):
+    return schema_contents(ledger, "public")
+
+
+def test_a_valid_owned_backup_is_restored_once_and_removed(ledger):
+    rid = uuid7()
+    ledger.set_boundary("now() - interval '1 hour'")
+    ledger.claim(rid)
+    before = ledger_contents(ledger)
+    backup = ledger.backup_in_place()
+    ledger.claim(uuid7())                                # after the backup: the restore takes it away
+    ledger.restore_in_place(backup)
+    assert ledger_contents(ledger) == before and ledger.claim(rid)[0] == "replay"
+    assert ledger.scalar("select to_regnamespace(:s) is null", s=backup)
+    with pytest.raises(TargetRefused, match="only a backup this ledger handle made"):
+        ledger.restore_in_place(backup)
+
+
+def test_an_unrelated_schema_with_the_backup_prefix_is_refused_and_survives(ledger):
+    unrelated = m01_support.unique_name("m01_backup")    # indistinguishable by name, with the same tables
+    ledger.claim(uuid7())
+    with ledger.engine.begin() as c:
+        c.execute(text(f"create schema {unrelated}"))
+        for table in Ledger.LEDGER_TABLES:
+            c.execute(text(f"create table {unrelated}.{table} as select * from {table}"))
+        c.execute(text(f"create table {unrelated}.sentinel (v text)"))
+        c.execute(text(f"insert into {unrelated}.sentinel values ('keep')"))
+    own = ledger.backup_in_place()                       # having a backup of its own does not widen the permission
+    ledger.claim(uuid7())
+    schema, contents = schema_contents(ledger, unrelated), ledger_contents(ledger)
+    with pytest.raises(TargetRefused, match="only a backup this ledger handle made"):
+        ledger.restore_in_place(unrelated)
+    assert schema_contents(ledger, unrelated) == schema and schema["sentinel"] == [("keep",)]
+    assert ledger_contents(ledger) == contents and ledger.scalar("select to_regnamespace(:s) is not null", s=own)
+
+
+def test_another_ledger_handles_backup_is_refused_and_survives(ledger):
+    another = Ledger(ledger.owned)                       # the same run, the same database, another handle
+    try:
+        backup = another.backup_in_place()
+        ledger.claim(uuid7())
+        schema, contents = schema_contents(ledger, backup), ledger_contents(ledger)
+        with pytest.raises(TargetRefused, match="only a backup this ledger handle made"):
+            ledger.restore_in_place(backup)
+        assert schema_contents(ledger, backup) == schema and ledger_contents(ledger) == contents
+        another.restore_in_place(backup)                 # its own handle still can
+        assert ledger.scalar("select to_regnamespace(:s) is null", s=backup)
+    finally:
+        another.cleanup()
+
+
+def test_a_recreated_schema_of_the_same_name_is_refused_and_survives(ledger):
+    backup = ledger.backup_in_place()
+    with ledger.engine.begin() as c:
+        c.execute(text(f"drop schema {backup} cascade"))
+        c.execute(text(f"create schema {backup}"))
+        c.execute(text(f"create table {backup}.sentinel (v text)"))
+        c.execute(text(f"insert into {backup}.sentinel values ('keep')"))
+    contents = ledger_contents(ledger)
+    with pytest.raises(TargetRefused, match="no longer the backup"):
+        ledger.restore_in_place(backup)
+    assert schema_contents(ledger, backup) == {"sentinel": [("keep",)]} and ledger_contents(ledger) == contents
 
 
 # ------------------------------------------------------------------------------------------------------ P3-01

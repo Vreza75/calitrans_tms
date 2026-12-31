@@ -13,14 +13,18 @@ only in a database this pytest process exclusively owns (LC-01B.3A-R1):
   CERT_PARTITION_AUTHORIZATION that scripts/certify_partitioned.py issues for
   exactly this database. Direct pytest execution outside that runner is
   refused (a test error, never a skip of a configured target);
-- after connecting, read-only: current_database() and the server port are the
-  authorized ones, the database carries the runner's label for that
-  authorization, and the role is a superuser on a writable server;
-- ownership, before the first mutation: the database must be fresh (no user
-  objects, extensions or database settings) and is then claimed for this
-  process with a database setting holding a random per-process token,
-  serialized by an advisory lock and read back. A populated, previously used
-  or otherwise owned database is refused;
+- after connecting, read-only: current_database() is the authorized one, the
+  server is exactly the one the runner verified (CERT_PARTITION_SERVER: system
+  identifier, server address and server port), the database carries the
+  runner's label for that authorization, and the role is a superuser on a
+  writable server. The server port may differ from the URL's only behind a
+  container's published port (LC-01B.3A-R2);
+- ownership, only after every check above passed: the database must be fresh
+  (no user objects, extensions or database settings) and is then claimed for
+  this process with a database setting holding a random per-process token,
+  serialized by an advisory lock and read back in the same transaction. A
+  populated, previously used or otherwise owned database is refused, and a
+  refusal at any point commits nothing;
 - every privileged helper re-checks all of this on the very connection that
   mutates.
 
@@ -47,6 +51,7 @@ from pathlib import Path
 from sqlalchemy import create_engine, text
 
 from evaluation.inbox_eval import database_target as target_checks
+from scripts.certify_partitioned import PARTITION_SERVER, server_identity, server_port_matches
 from tests.integration.operations_inbox.harness import (
     CertificationSafetyError,
     require_scratch_database_url,
@@ -125,17 +130,25 @@ class OwnedTarget:
     url: str = field(repr=False)
     authorization: str = field(repr=False)
     token: str = field(repr=False)
+    server: str = field(repr=False)               # as the runner verified it (CERT_PARTITION_SERVER)
 
-    def verify(self, conn) -> None:
-        """Read-only, on the connection that is about to mutate: identity, label, privileges and ownership."""
+    def verify_target(self, conn) -> None:
+        """Read-only: database, label, privileges and effective server; everything but ownership."""
         try:
             target_checks.require_current_database(conn, self.database)
             target_checks.require_runner_label(conn, self.authorization)
         except target_checks.EvaluationTargetError as exc:
             raise _refuse(str(exc)) from None
         _require_privileges(conn)
-        if conn.execute(text("select inet_server_port()")).scalar_one() != self.port:
+        identity, address, port = server_identity(conn)
+        if identity != self.server:
+            raise _refuse("the connection reached another server than the one the runner verified; nothing was changed")
+        if not server_port_matches(address, port, self.port):
             raise _refuse("the server answered on another port than the authorized one; nothing was changed")
+
+    def verify(self, conn) -> None:
+        """Read-only, on the connection that is about to mutate: the target and this run's ownership of it."""
+        self.verify_target(conn)
         if _database_owner(conn) != self.token:
             raise _refuse(f"{self.database} is not owned by this test run; nothing was changed")
 
@@ -173,27 +186,28 @@ def owned_target() -> OwnedTarget:
                           f"{target_checks.RUNNER}, which issues {target_checks.RUNNER_AUTHORIZATION_ENV} for exactly "
                           "that database; nothing was connected or written") from None
         raise _refuse(str(exc)) from None
+    server = os.environ.get(PARTITION_SERVER, "")
+    if not server:
+        raise _refuse(f"{PARTITION_SERVER} is missing: {target_checks.RUNNER} issues it with the authorization; "
+                      "nothing was connected or written")
     owned = OwnedTarget(database=target.database, port=target.port,
                         url=target.render_as_string(hide_password=False), authorization=authorization,
-                        token=_OWNER_TOKEN)
+                        token=_OWNER_TOKEN, server=server)
     engine = create_engine(owned.url)
     try:
         with engine.connect() as conn:
-            if owned.database not in _CLAIMED:
-                with conn.begin():
+            with conn.begin():                           # one transaction: any refusal rolls the claim back
+                owned.verify_target(conn)                # every target check, before the first mutation
+                if owned.database not in _CLAIMED:
                     conn.execute(text("select pg_advisory_xact_lock(:k)"), {"k": _CLAIM_LOCK_KEY})
                     try:
-                        target_checks.require_current_database(conn, owned.database)
-                        target_checks.require_runner_label(conn, owned.authorization)
                         target_checks.require_fresh(conn)
                     except target_checks.EvaluationTargetError as exc:
                         raise _refuse(str(exc)) from None
-                    _require_privileges(conn)
                     quoted = conn.execute(text("select quote_ident(current_database())")).scalar_one()
                     conn.exec_driver_sql(f"alter database {quoted} set {OWNER_SETTING} = '{owned.token}'")
-                _CLAIMED.add(owned.database)
-            with conn.begin():
-                owned.verify(conn)
+                owned.verify(conn)                       # the target again, and the ownership just written
+            _CLAIMED.add(owned.database)
     finally:
         engine.dispose()
     return owned
@@ -249,6 +263,7 @@ class Ledger:
                 "select min(id) from command_ledger_boundaries having count(*) = 1"
                 " and bool_and(reason = 'ledger_created' and recorded_by is null)")).scalar()
         self.accounts = [self.acct, self.other, self.mgr, self.admin, self.former]
+        self._backups: dict[str, int] = {}              # schemas this handle created and committed: name -> oid
 
     # ------------------------------------------------------------------ lifecycle
     def cleanup(self) -> None:
@@ -367,20 +382,27 @@ class Ledger:
             c.execute(text(f"create schema {schema}"))
             for table in self.LEDGER_TABLES:
                 c.execute(text(f"create table {schema}.{table} as select * from {table}"))
+            oid = c.execute(text("select oid::bigint from pg_namespace where nspname = :s"), {"s": schema}).scalar_one()
+        self._backups[schema] = oid
         return schema
 
     def restore_in_place(self, schema: str) -> None:
         """A privileged in-place data restore into the same tables (triggers off), as section 4.12 step 3,
-        from the backup this handle made; then that backup, and only it, is removed."""
-        if not schema.startswith("m01_backup_"):
-            raise _refuse("restore_in_place restores only a backup made by backup_in_place")
+        from the backup this handle made; then that backup, and only it, is removed. The name proves nothing:
+        this very handle must have created the schema, and it must still be the same schema (its oid)."""
+        if schema not in self._backups:
+            raise _refuse("restore_in_place restores only a backup this ledger handle made; nothing was changed")
         with self.engine.begin() as c:
             self.privileged(c)
+            oid = c.execute(text("select oid::bigint from pg_namespace where nspname = :s"), {"s": schema}).scalar()
+            if oid != self._backups[schema]:
+                raise _refuse(f"{schema} is no longer the backup this ledger handle made; nothing was changed")
             c.execute(text("set local session_replication_role = replica"))
             c.execute(text("truncate command_request_resolutions, command_requests, command_ledger_boundaries"))
             for table in self.LEDGER_TABLES:
                 c.execute(text(f"insert into {table} overriding system value select * from {schema}.{table}"))
             c.execute(text(f"drop schema {schema} cascade"))
+        del self._backups[schema]
 
     def latest_boundary(self):
         return self.scalar("select max(recorded_at) from command_ledger_boundaries")

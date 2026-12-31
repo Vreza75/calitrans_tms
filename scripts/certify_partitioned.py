@@ -64,7 +64,7 @@ CERTIFICATION_VARIABLES = (
     "INBOX_CERTIFICATION_DATABASE_URL", "INBOX_CERTIFICATION_DATABASE_IDENTITY",
     "MIGRATION_TEST_DATABASE_URL", "CALITRANS_ALLOW_QA_DATA", "CALITRANS_QA_DATABASE_IDENTITY",
     "DATABASE_URL", "CERT_ADMIN_DATABASE_URL", "CERT_CLUSTER_SYSTEM_IDENTIFIER", "CERT_EXPECTED_SERVER_ADDRESS",
-    "CERT_PARTITION_AUTHORIZATION",
+    "CERT_PARTITION_AUTHORIZATION", "CERT_PARTITION_SERVER",
 )
 # Run-scoped authorization for one partition database: "<database>:<random
 # 256-bit hex>". Only its SHA-256 is stored on that database (a comment the
@@ -72,6 +72,11 @@ CERTIFICATION_VARIABLES = (
 # that partition's pytest process, and any inherited value is stripped.
 PARTITION_AUTHORIZATION = "CERT_PARTITION_AUTHORIZATION"
 PARTITION_LABEL_PREFIX = "certify_partitioned:"
+# The server this run verified, "<system identifier>@<server address>:<server
+# port>" as PostgreSQL itself reports them, so that a partition can check it
+# reached that server. Behind a published container port the server port
+# differs from the URL's (Docker maps a random loopback port to 5432).
+PARTITION_SERVER = "CERT_PARTITION_SERVER"
 
 
 def partition_label(authorization: str) -> str:
@@ -160,6 +165,32 @@ def verify_cluster(conn, expected_system_identifier: str, expected_major: int | 
     return row["major"]
 
 
+def server_port_matches(server_address: str, server_port: int, connection_port: int) -> bool:
+    """The server answers on the port connected to. The one exception is a
+    container's published port: the server then reports its own port and a
+    non-loopback address. On a loopback server any difference means that
+    something forwarded the connection."""
+    return server_port == connection_port or not ipaddress.ip_address(server_address).is_loopback
+
+
+def server_identity(conn) -> tuple[str, str | None, int | None]:
+    """(identity, address, port) of the server behind this connection, read-only."""
+    row = conn.execute(text(
+        "select (select system_identifier::text from pg_control_system()) as system_identifier,"
+        " host(inet_server_addr()) as address, inet_server_port() as port")).mappings().one()
+    return f"{row['system_identifier']}@{row['address']}:{row['port']}", row["address"], row["port"]
+
+
+def verified_server(conn, connection_port: int) -> str:
+    """The identity handed to the partitions; call on the connection
+    verify_cluster() has just accepted (so the address is loopback or the
+    declared container address)."""
+    identity, address, port = server_identity(conn)
+    if address is None or port is None or not server_port_matches(address, port, connection_port):
+        raise ClusterRejected("a loopback server answers on another port than the admin URL's")
+    return identity
+
+
 def partition_outcome(returncode: int, junit_path: Path) -> tuple[bool, str]:
     """(passed, detail) for one pytest process. A partition must execute
     at least one test: no tests collected (exit 5), or every collected test
@@ -217,6 +248,7 @@ def run(admin_url: str, files: list[Path], extra: list[str], *, expected_system_
     try:
         with engine.connect() as conn:
             major = verify_cluster(conn, expected_system_identifier, expected_major, expected_server_address)
+            server = verified_server(conn, admin.port)
         print(f"Verified disposable cluster: PostgreSQL {major} at {admin.host}:{admin.port}, fresh")
 
         database_files, plain_files = classify(files)
@@ -258,6 +290,7 @@ def run(admin_url: str, files: list[Path], extra: list[str], *, expected_system_
                     "CALITRANS_QA_DATABASE_IDENTITY": identity,
                     "CALITRANS_ALLOW_QA_DATA": "YES_I_UNDERSTAND_QA_DATA_ONLY",
                     PARTITION_AUTHORIZATION: authorization,
+                    PARTITION_SERVER: server,
                 }
                 junit = workdir / f"{index}.xml"
                 code = _pytest([module], env, extra, junit)
