@@ -105,3 +105,15 @@ def test_the_certified_contract_markers_are_present():
         "perform set_config('lock_timeout', '30s', true);",
     ):
         assert sql.count(marker) >= 1, marker
+
+
+def test_the_destructive_rollback_takes_its_deregistration_in_the_bounded_attempt():
+    """LC-01B.3A-R3 (P2-03): schema_migrations and M-01's row are taken NOWAIT, all-or-nothing with app_users and
+    the ledger tables, before any drop; the delete that deregisters M-01 comes last."""
+    drop = canonical("rollback-drop")
+    attempt = drop[drop.index("lock table app_users, command_requests"):drop.index("acquired := true;")]
+    assert "lock table schema_migrations in share row exclusive mode nowait;" in attempt
+    assert "where filename = 'command_request_ledger_migration.sql'\n                for update nowait;" in attempt
+    assert "perform set_config('lock_timeout', '30s', true);" in drop
+    assert drop.index("acquired := true;") < drop.index("drop table") < drop.index("delete from schema_migrations")
+    assert canonical("rollback-retain").count("delete from schema_migrations") == 1   # the retaining rollback unchanged

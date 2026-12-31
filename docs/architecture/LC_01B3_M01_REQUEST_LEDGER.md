@@ -4,6 +4,8 @@ Canonical design record for **LC-01B.3** (command-specific retry protection) and
 
 **LC-01B.3A-R1 (implementation safety closure, PR #43)** makes one change to the forward SQL. Section 0 now takes `ACCESS EXCLUSIVE` on any ledger table a retaining rollback left behind, in the same all-or-nothing `NOWAIT` attempt as `app_users`. Reapplication can therefore no longer hold `app_users` while it waits without bound for a ledger reader or writer (finding P2-03). The budget, the atomic refusal and every contract are unchanged, and `database/command_request_ledger_migration.sql` carries the same SQL byte for byte (`tests/test_m01_record_sync.py`).
 
+**LC-01B.3A-R3 (rollback deregistration, PR #43)** changes only the destructive rollback (section 3.4). It deletes M-01's row from `schema_migrations` last, while it holds `ACCESS EXCLUSIVE` on `app_users` and the ledger tables, and that delete could wait without bound (R2 certification, P2-03). The rollback now takes `schema_migrations` (`SHARE ROW EXCLUSIVE`, as the forward script does) and M-01's row (`FOR UPDATE NOWAIT`) in the same all-or-nothing `NOWAIT` attempt, so nothing is held between attempts. Any later lock wait is bounded by the caller's `lock_timeout`, or 30 s for that transaction only. The forward SQL and the retaining rollback are unchanged, and the migration file's commented copy matches byte for byte.
+
 **LC-01B.3A-R2 (registration contention, PR #43)** extends the same section 0 to the end of the runner's transaction. The runner inserts into `schema_migrations` after the script, with `app_users` and the ledger tables still locked, and that insert could wait without bound (R1 certification, P2-02).
 - **Main protection.** `schema_migrations`, when it exists, now joins the all-or-nothing `NOWAIT` attempt in `SHARE ROW EXCLUSIVE`. While it is unavailable the script holds nothing between attempts and account writes continue. Past the budget it refuses with 55P03, and nothing is applied or registered.
 - **Backstop.** Any other lock wait up to the commit (for example on the table's `id` sequence) is bounded by the caller's `lock_timeout`, or by 30 s, set for this transaction only, when the caller has none. During such a wait the locks are held, so account writes can be blocked for up to that long.
@@ -905,7 +907,7 @@ Because the forward script is idempotent, re-applying it is then a no-op. Re-app
 
 ### 3.4 Rollback (destructive; only with written owner approval)
 
-Dropping the table also removes its foreign-key triggers on `app_users`, which needs **`ACCESS EXCLUSIVE` on `app_users`** (measured, R1). While that lock is held, every command's account check waits. The script therefore takes `app_users` and the three ledger tables at once, `NOWAIT`, never upgrading from a weaker lock, and within the same bounded budget. Run it only when no requests are in flight. *(Revision 4's 25-hour wait is no longer needed for safety: a re-created ledger refuses every pre-drop ID, as the next paragraph explains.)* Stop the deployments and `process-jobs.yml` first (section 4.12, step 1).
+Dropping the table also removes its foreign-key triggers on `app_users`, which needs **`ACCESS EXCLUSIVE` on `app_users`** (measured, R1). While that lock is held, every command's account check waits. The script therefore takes `app_users` and the three ledger tables at once, `NOWAIT`, never upgrading from a weaker lock, and within the same bounded budget. In that same attempt it also takes `schema_migrations` and M-01's row there, which it deletes last (LC-01B.3A-R3). Blocked anywhere, it refuses (55P03) within the budget, holding and changing nothing, and succeeds once the contention clears. Run it only when no requests are in flight. *(Revision 4's 25-hour wait is no longer needed for safety: a re-created ledger refuses every pre-drop ID, as the next paragraph explains.)* Stop the deployments and `process-jobs.yml` first (section 4.12, step 1).
 
 **Revision 8 consequence.** The drop removes the ledger, its boundaries and its resolutions. Re-application creates them again and records a new `ledger_created` boundary. Every pre-drop ID without a row is then refused for execution (`P4E07`). Close blocks it and answers `outcome_unknown`, and only a manager or administrator resolves it (B1; contract U3). The `TRUNCATE` trigger does not block `DROP TABLE`. This rollback remains owner-approved only.
 
@@ -930,6 +932,12 @@ begin
         begin
             lock table app_users, command_requests, command_request_resolutions, command_ledger_boundaries
                 in access exclusive mode nowait;
+            -- Where this rollback deregisters M-01 (LC-01B.3A-R3): the table, as the
+            -- forward script takes it, and M-01's own row, so the final delete
+            -- cannot wait with the locks above held.
+            lock table schema_migrations in share row exclusive mode nowait;
+            perform 1 from schema_migrations where filename = 'command_request_ledger_migration.sql'
+                for update nowait;
             acquired := true;
         exception when lock_not_available then
             null;
@@ -940,6 +948,10 @@ begin
         mark := tick;
         exit when elapsed >= budget;
         if acquired then
+            -- Any later lock wait in this transaction stays bounded.
+            if nullif(current_setting('lock_timeout'), '0') is null then
+                perform set_config('lock_timeout', '30s', true);
+            end if;
             return;
         end if;
 
@@ -947,7 +959,7 @@ begin
     end loop;
     raise exception using
         errcode = 'lock_not_available',
-        message = 'M-01 rollback: app_users and the ledger tables were not all available within ' || budget::text
+        message = 'M-01 rollback: app_users, the ledger tables and the schema_migrations registration were not all available within ' || budget::text
             || '; nothing was changed - retry when they are idle',
         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end

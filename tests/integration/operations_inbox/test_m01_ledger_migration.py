@@ -29,6 +29,11 @@ the certified canonical record:
   migration's own backend met it (refused_attempt_observed), so SQL that is
   dispatched late can never pass for a successful retry.
 
+The destructive rollback (LC-01B.3A-R3) takes schema_migrations and M-01's
+row in its same all-or-nothing NOWAIT attempt: blocked there, it refuses
+within its budget holding nothing between attempts, keeps the ledger, its
+history and the registration, and succeeds once the contention clears.
+
 Every test runs in a database this process exclusively owns (m01_support);
 the destructive rollback runs only through its ownership-checked helper.
 """
@@ -321,7 +326,7 @@ def runner_in_background(ledger, caller_timeout=None):
 CONTENDED = "('app_users', 'schema_migrations', 'command_requests', 'command_ledger_boundaries', 'command_request_resolutions')"
 
 
-def refused_attempt_observed(ledger, thread, out, blocker_pid, timeout=10.0) -> bool:
+def refused_attempt_observed(ledger, thread, out, blocker_pid, timeout=10.0, script="-- M-01:%") -> bool:
     """Positive evidence, from the server, that the migration's own backend met the blocker: in this database,
     backend out["pid"] is executing the M-01 script and is in its back-off sleep, which it reaches only after a
     refused attempt; it holds none of the tables; and the blocker still holds one of them. The caller keeps the
@@ -336,9 +341,9 @@ def refused_attempt_observed(ledger, thread, out, blocker_pid, timeout=10.0) -> 
                 "  where l.granted and l.database = (select oid from pg_database where datname = current_database())"
                 f"  and t.relname in {CONTENDED})"
                 " select (select wait_event_type || '/' || wait_event from pg_stat_activity where pid = :m"
-                "          and datname = current_database() and state = 'active' and query like '-- M-01:%'),"
+                "          and datname = current_database() and state = 'active' and query like :q),"
                 "        exists (select 1 from held where pid = :m), exists (select 1 from held where pid = :b)"),
-                {"m": out["pid"], "b": blocker_pid}).one()
+                {"m": out["pid"], "b": blocker_pid, "q": script}).one()
         if wait and wait.startswith("Lock/"):
             return False
         if wait == "Timeout/PgSleep" and not holds and blocked:
@@ -614,3 +619,93 @@ def test_the_callers_lock_timeout_is_kept(ledger, caller, during):
             c.commit()
         c.execute(text("reset lock_timeout"))
         c.commit()
+
+
+# ------------------------------------------------------------- the destructive rollback's deregistration (R3, P2-03)
+# Within the first 1024 characters, which is all pg_stat_activity keeps by default (track_activity_query_size).
+ROLLBACK_SCRIPT = "%lock table app_users, command_requests, command_request_resolutions, command_ledger_boundaries%"
+DEREGISTRATION_BLOCKERS = {
+    "table lock": "lock table schema_migrations in share mode",
+    "uncommitted change to the row": "update schema_migrations set filename = filename where filename = '{file}'",
+    "row lock": "select 1 from schema_migrations where filename = '{file}' for update",
+}
+
+
+def block_deregistration(ledger, how):
+    conn = ledger.engine.connect()
+    tx = conn.begin()
+    conn.execute(text(DEREGISTRATION_BLOCKERS[how].format(file="command_request_ledger_migration.sql")))
+    return conn, tx, backend_pid(conn)
+
+
+def rollback_in_background(ledger, caller_timeout=None):
+    """The destructive rollback through its ownership-checked helper, in its own session and transaction."""
+    out: dict = {"lock_waits": 0}
+    started = threading.Event()
+
+    def run():
+        with ledger.engine.connect() as m:
+            out["pid"] = backend_pid(m)
+            m.commit()
+            tx = m.begin()
+            if caller_timeout:
+                m.execute(text(f"set local lock_timeout = '{caller_timeout}'"))
+            started.set()
+            t0 = time.monotonic()
+            try:
+                guarded_rollback_drop(m, ledger.owned)
+                out["during"] = m.execute(text("select current_setting('lock_timeout')")).scalar_one()
+                tx.commit()
+                out["state"] = "rolled back"
+            except Exception as exc:  # noqa: BLE001
+                tx.rollback()
+                out["state"], out["message"] = sqlstate(exc), str(getattr(exc, "orig", exc))
+            out["seconds"] = time.monotonic() - t0
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    started.wait(10)
+    return thread, out
+
+
+@pytest.mark.parametrize("how, caller_timeout, budget", [
+    ("table lock", "500ms", 0.5), ("uncommitted change to the row", "500ms", 0.5), ("row lock", "500ms", 0.5),
+    ("table lock", None, 30.0), ("row lock", None, 30.0)])
+def test_the_destructive_rollback_refuses_within_its_budget_while_its_deregistration_is_blocked(
+        ledger, how, caller_timeout, budget):
+    rid, _, _ = retained_ledger(ledger)
+    assert_the_runner_reapplies(ledger, rid, ledger_state(ledger))             # registered again, then the drop
+    state, triggers = ledger_state(ledger), ledger.trigger_state()
+    blocker, tx, blocker_pid = block_deregistration(ledger, how)
+    try:
+        thread, out = rollback_in_background(ledger, caller_timeout)
+        assert refused_attempt_observed(ledger, thread, out, blocker_pid, script=ROLLBACK_SCRIPT), \
+            "no server-side evidence that the rollback met the blocker"
+        writer_waits = watch(ledger, thread, out, budget + 10)
+        thread.join(10)
+    finally:
+        tx.rollback()
+        blocker.close()
+    assert out["state"] == "55P03" and "M-01 rollback" in out["message"] and "schema_migrations" in out["message"], out
+    assert budget <= out["seconds"] < budget + (1.0 if budget < 1 else 3.0), out
+    assert out["lock_waits"] == 0, "the rollback queued for a lock"
+    assert writer_waits and max(writer_waits) < 0.5, writer_waits                # app_users held only within attempts
+    assert ledger_state(ledger) == state and ledger.trigger_state() == triggers  # history, identities, triggers
+    assert ledger.scalar(REGISTERED) == 1                                        # and the registration kept
+    # Contention cleared: the same rollback succeeds, and the runner re-applies M-01 (A13).
+    thread, out = rollback_in_background(ledger, caller_timeout)
+    thread.join(60)
+    assert out["state"] == "rolled back" and not ledger_present(ledger) and ledger.scalar(REGISTERED) == 0, out
+    with redirect_stdout(io.StringIO()):
+        assert run_migrations.run(ledger.url) == 0
+    assert ledger.scalar(REGISTERED) == 1 and ledger.boundary_count() == 1
+    assert ledger.claim_err(rid) == "P4E07"                                      # pre-drop ids stay blocked
+
+
+@pytest.mark.parametrize("caller, during", [(None, "30s"), ("700ms", "700ms"), ("2min", "2min")])
+def test_the_destructive_rollback_keeps_the_callers_lock_timeout(ledger, caller, during):
+    thread, out = rollback_in_background(ledger, caller)
+    thread.join(60)
+    assert out["state"] == "rolled back" and out["during"] == during, out
+    with ledger.engine.connect() as c:
+        assert c.execute(text("select current_setting('lock_timeout')")).scalar_one() == "0"

@@ -728,6 +728,12 @@ select 'ledger_created', 'M-01 ledger created'
 --         begin
 --             lock table app_users, command_requests, command_request_resolutions, command_ledger_boundaries
 --                 in access exclusive mode nowait;
+--             -- Where this rollback deregisters M-01 (LC-01B.3A-R3): the table, as the
+--             -- forward script takes it, and M-01's own row, so the final delete
+--             -- cannot wait with the locks above held.
+--             lock table schema_migrations in share row exclusive mode nowait;
+--             perform 1 from schema_migrations where filename = 'command_request_ledger_migration.sql'
+--                 for update nowait;
 --             acquired := true;
 --         exception when lock_not_available then
 --             null;
@@ -738,6 +744,10 @@ select 'ledger_created', 'M-01 ledger created'
 --         mark := tick;
 --         exit when elapsed >= budget;
 --         if acquired then
+--             -- Any later lock wait in this transaction stays bounded.
+--             if nullif(current_setting('lock_timeout'), '0') is null then
+--                 perform set_config('lock_timeout', '30s', true);
+--             end if;
 --             return;
 --         end if;
 --
@@ -745,7 +755,7 @@ select 'ledger_created', 'M-01 ledger created'
 --     end loop;
 --     raise exception using
 --         errcode = 'lock_not_available',
---         message = 'M-01 rollback: app_users and the ledger tables were not all available within ' || budget::text
+--         message = 'M-01 rollback: app_users, the ledger tables and the schema_migrations registration were not all available within ' || budget::text
 --             || '; nothing was changed - retry when they are idle',
 --         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 -- end
