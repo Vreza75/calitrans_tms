@@ -1,0 +1,19 @@
+# Negative controls, PostgreSQL 17.12: the new R3 tests run with the reviewed rollback SQL and the reviewed restore helper (e2773ac)
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_the_destructive_rollback_refuses_within_its_budget_while_its_deregistration_is_blocked[table lock-500ms-0.5]
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_the_destructive_rollback_refuses_within_its_budget_while_its_deregistration_is_blocked[uncommitted change to the row-500ms-0.5]
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_the_destructive_rollback_refuses_within_its_budget_while_its_deregistration_is_blocked[row lock-500ms-0.5]
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_the_destructive_rollback_refuses_within_its_budget_while_its_deregistration_is_blocked[table lock-None-30.0]
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_the_destructive_rollback_refuses_within_its_budget_while_its_deregistration_is_blocked[row lock-None-30.0]
+FAILED tests/integration/operations_inbox/test_m01_ledger_migration.py::test_the_destructive_rollback_keeps_the_callers_lock_timeout[None-30s]
+FAILED tests/integration/operations_inbox/test_m01_target_safety.py::test_the_backup_cannot_be_replaced_while_the_restore_waits[drop and re-create]
+FAILED tests/integration/operations_inbox/test_m01_target_safety.py::test_the_backup_cannot_be_replaced_while_the_restore_waits[rename away and re-create]
+FAILED tests/integration/operations_inbox/test_m01_target_safety.py::test_objects_another_session_added_to_the_backup_are_kept
+  FAIL  tests/integration/operations_inbox/test_m01_ledger_migration.py  (pytest exit 1; 3.9s)
+  FAIL  tests/integration/operations_inbox/test_m01_target_safety.py  (pytest exit 1; 2.4s)
+0 of 2 partitions passed.
+
+# Failure reasons (counts)
+      5 E               AssertionError: no server-side evidence that the rollback met the blocker
+      2 E               Failed: DID NOT RAISE Exception
+      1 E       AssertionError: assert ({} == {'sentinel': [('keep',)]}
+      1 E       AssertionError: {'lock_waits': 0, 'pid': 3993, 'during': '0', 'state': 'rolled back', ...}

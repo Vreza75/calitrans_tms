@@ -1,0 +1,24 @@
+# Affected suites, PostgreSQL 17, at 69a71bb (runner-provisioned databases)
+Verified disposable cluster: PostgreSQL 17 at 127.0.0.1:41659, fresh
+Cleanup verified: 5 partition database(s) removed
+  PASS  1 modules without a database  (39 executed, 0 skipped; 1.1s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_contracts.py  (28 executed, 0 skipped; 30.5s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_migration.py  (35 executed, 0 skipped; 172.8s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_recovery.py  (21 executed, 0 skipped; 13.1s)
+  PASS  tests/integration/operations_inbox/test_m01_target_safety.py  (37 executed, 0 skipped; 14.2s)
+  PASS  tests/test_migration_runner.py  (11 executed, 0 skipped; 1.1s)
+6 of 6 partitions passed.
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+
+# Affected suites, PostgreSQL 16, at 69a71bb (runner-provisioned databases)
+Verified disposable cluster: PostgreSQL 16 at 127.0.0.1:60809, fresh
+Cleanup verified: 5 partition database(s) removed
+  PASS  1 modules without a database  (39 executed, 0 skipped; 0.9s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_contracts.py  (28 executed, 0 skipped; 31.0s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_migration.py  (35 executed, 0 skipped; 173.0s)
+  PASS  tests/integration/operations_inbox/test_m01_ledger_recovery.py  (21 executed, 0 skipped; 13.2s)
+  PASS  tests/integration/operations_inbox/test_m01_target_safety.py  (37 executed, 0 skipped; 17.2s)
+  PASS  tests/test_migration_runner.py  (11 executed, 0 skipped; 1.4s)
+6 of 6 partitions passed.
+Cleanup verified: owned PostgreSQL cluster stopped and data directory absent
+
