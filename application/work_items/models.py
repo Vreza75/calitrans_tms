@@ -75,6 +75,7 @@ class AttachmentMeta:
     # GET /api/v1/attachments/{attachment_ref}/content. Never the raw
     # server file_path - API schemas must not serialize file_path.
     attachment_ref: str = ""
+    content_sha256: str = ""  # internal, for existing local files
 
 
 @dataclass(frozen=True)

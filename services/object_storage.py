@@ -290,6 +290,17 @@ class SupabaseObjectStore:
         text = (response.text or "").lower()
         return any(n in text for n in needles)
 
+    def require_private_bucket(self) -> None:
+        """Refuse public buckets and missing or ambiguous metadata."""
+        response = self._request("GET", f"{self.base_url.rstrip('/')}/storage/v1/bucket/{self.bucket}",
+                                 headers=self._headers())
+        try:
+            info = response.json() if response.status_code == 200 else None
+        except ValueError:
+            info = None
+        if not isinstance(info, dict) or info.get("id") != self.bucket or info.get("public") is not False:
+            raise StorageNotConfigured("Cannot confirm a private storage bucket.")
+
     def put_if_absent(self, key: str, data: bytes, *, content_type: str = "application/octet-stream") -> str:
         """Upload with x-upsert false. "exists" when an object is already at
         the key - including one this same call created on an earlier

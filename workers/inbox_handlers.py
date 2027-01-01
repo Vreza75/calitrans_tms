@@ -25,6 +25,8 @@ behavior depends on the other.
 import time
 from typing import Any
 
+from services import inbox_evidence, object_storage
+
 # Recorded as the `actor` on inbox.process_message jobs enqueued by the
 # worker itself - Phase 7 STEP 22: background processing is system
 # execution of previously-authorized work (request_inbox_sync already
@@ -93,7 +95,7 @@ def handle_inbox_sync(payload: dict[str, Any]) -> tuple[bool, str]:
     for the Streamlit button's benefit and is otherwise untouched.
 
     Returns (success, error) per workers/processor.py's handler contract:
-    success=False must mean the fetch's own infrastructure failed
+    success=False means fetch or attachment infrastructure failed
     (mailbox unreachable, missing credentials, an uncaught exception) -
     not that some individual messages couldn't be enqueued (counted,
     recorded, fetch continues - see _fetch_and_enqueue_inbox_messages).
@@ -119,21 +121,9 @@ def _fetch_and_enqueue_inbox_messages(*, limit: int = 12, time_budget_seconds: i
     message: enqueue an inbox.process_message job, instead of processing
     it inline.
 
-    Attachments are saved to disk HERE, at enqueue time (reusing
-    services.operations_inbox_service::_save_operations_email_attachments,
-    the exact function the inline path already calls - not a second
-    implementation), not deferred to the inbox.process_message job.
-    Raw attachment bytes cannot safely travel through worker_jobs.payload
-    (jsonb): Phase 6B's design doc already rejected carrying file bytes
-    in a job payload for exactly this "bloats the table, becomes a
-    backup/replication burden" reason, and
-    repositories.worker_job_repo.enqueue_job's json.dumps(...,
-    default=str) would silently mangle raw bytes into an unusable string
-    rather than error loudly. The job payload carries only the
-    already-saved attachment metadata (filenames/paths/hashes - see
-    services.operations_attachment_service::save_operations_attachment's
-    return shape, which never includes raw content) plus the rest of the
-    message with its `attachments` key removed.
+    Verify private storage before enqueue. Queue only metadata and
+    references. Failed storage makes the sync retryable but does not
+    discard other messages in this batch.
 
     Each message's enqueue is its own short transaction (matches
     repositories/worker_job_repo.py's "conn is short-lived, one per
@@ -144,7 +134,6 @@ def _fetch_and_enqueue_inbox_messages(*, limit: int = 12, time_budget_seconds: i
     from repositories.worker_job_repo import enqueue_job
     from services.operations_inbox_service import (
         _email_sync_unique_message_id,
-        _save_operations_email_attachments,
         compute_fetch_time_budget,
         compute_insert_loop_deadline,
         ensure_operations_email_sync_schema,
@@ -221,10 +210,15 @@ def _fetch_and_enqueue_inbox_messages(*, limit: int = 12, time_budget_seconds: i
                 continue
 
             try:
-                pre_saved_attachments = _save_operations_email_attachments(message, message_id)
+                pre_saved_attachments = inbox_evidence.persist(message, message_id)
             except Exception as exc:
-                pre_saved_attachments = []
-                result["error_messages"].append(f"{subject[:80]}: attachment save failed: {exc}")
+                result["errors"] += 1
+                result["error"] = (
+                    "Inbox attachments require verified private shared storage."
+                    if isinstance(exc, object_storage.StorageNotConfigured) else inbox_evidence.UNAVAILABLE
+                )
+                result["error_messages"].append(result["error"])
+                continue
 
             job_message = {key: value for key, value in message.items() if key != "attachments"}
 
@@ -235,7 +229,11 @@ def _fetch_and_enqueue_inbox_messages(*, limit: int = 12, time_budget_seconds: i
                         job_type="inbox.process_message",
                         aggregate_type="email_message",
                         aggregate_id=message_id,
-                        payload={"message": job_message, "pre_saved_attachments": pre_saved_attachments},
+                        payload={
+                            "message": job_message,
+                            "pre_saved_attachments": pre_saved_attachments,
+                            "inbox_evidence_count": len(pre_saved_attachments),
+                        },
                         idempotency_key=f"inbox.process_message:{message_id}",
                         actor=SYSTEM_ACTOR_INBOX_WORKER,
                     )
@@ -258,23 +256,8 @@ def handle_inbox_process_message(payload: dict[str, Any]) -> tuple[bool, str]:
     """Handler for job_type='inbox.process_message', enqueued by
     _fetch_and_enqueue_inbox_messages above (via handle_inbox_sync).
 
-    payload shape: {"message": <message dict, no "attachments" key>,
-    "pre_saved_attachments": <metadata list from
-    services.operations_attachment_service::save_operations_attachment,
-    no raw bytes>} - not the raw message dict directly (that changed in
-    this batch; nothing in production depended on the old shape, since no
-    producer existed before this batch either).
-
-    Wraps services.operations_inbox_service::_insert_operations_email_
-    message, passing pre_saved_attachments through so it skips
-    re-deriving attachments from `message['attachments']` (which was
-    deliberately stripped before this payload was ever built - see
-    _fetch_and_enqueue_inbox_messages's docstring for why). This is the
-    same function sync_operations_email_engine's own inline per-message
-    loop calls, covering the full STEP 18 pipeline: latest-body
-    extraction + CASE-010 segmentation, parse, attachment field merge,
-    classification/triage, load matching (embedded in the triage/
-    classification result), persist (INSERT into order_intake).
+    Verify and parse the complete manifest before the existing insertion
+    pipeline. Old jobs retain the historical local metadata format.
 
     After a successful insert, reconciles the touched conversation's
     status (services.operations_inbox_service::sync_conversation_status)
@@ -296,10 +279,33 @@ def handle_inbox_process_message(payload: dict[str, Any]) -> tuple[bool, str]:
     failure, correctly left to propagate to workers/processor.py's
     generic exception handling (retry, then terminal-fail) rather than
     caught and misreported as success here."""
-    from services.operations_inbox_service import _insert_operations_email_message, sync_conversation_status
+    from services.operations_inbox_service import (
+        _email_sync_unique_message_id, _insert_operations_email_message, sync_conversation_status,
+    )
 
     message = payload.get("message") or {}
-    pre_saved_attachments = payload.get("pre_saved_attachments") or []
+    pre_saved_attachments = payload.get("pre_saved_attachments", [])
+    if "inbox_evidence_count" in payload:
+        try:
+            pre_saved_attachments = inbox_evidence.restore(
+                pre_saved_attachments, _email_sync_unique_message_id(message), payload["inbox_evidence_count"]
+            )
+        except Exception:
+            return False, inbox_evidence.UNAVAILABLE
+    elif pre_saved_attachments:
+        # Pre-upgrade jobs can still use their original files on the owning
+        # host. Never acknowledge a missing attachment or downgrade a D1 job.
+        from services.operations_attachment_core import read_attachment_bytes
+
+        for item in pre_saved_attachments:
+            path = str(item.get("file_path") or "")
+            if not path or path.startswith(inbox_evidence.PREFIX) or "inbox_evidence_version" in item:
+                return False, inbox_evidence.UNAVAILABLE
+            try:
+                if not read_attachment_bytes(path, item.get("content_sha256") or ""):
+                    return False, inbox_evidence.UNAVAILABLE
+            except (OSError, object_storage.StorageError):
+                return False, inbox_evidence.UNAVAILABLE
 
     inserted = _insert_operations_email_message(message, pre_saved_attachments=pre_saved_attachments)
 

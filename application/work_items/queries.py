@@ -19,6 +19,7 @@ from application.work_items.models import (
     WorkItemSummary,
 )
 from repositories import inbox_repo, work_item_repo
+from services import inbox_evidence, object_storage
 from services import operations_attachment_core as attachment_core
 
 
@@ -332,6 +333,12 @@ def get_attachment_summary(
 
     def _to_meta(item: dict) -> AttachmentMeta:
         file_path = str(item.get("file_path") or "")
+        if file_path.startswith(inbox_evidence.PREFIX) or "inbox_evidence_version" in item:
+            try:
+                inbox_evidence.validate(item, str(record.get("source_message_id") or ""))
+            except object_storage.InvalidReference:
+                # Keep Inbox lists usable but never issue a usable token for a foreign reference.
+                file_path = ""
         return AttachmentMeta(
             filename=str(item.get("filename") or ""),
             file_path=file_path,
@@ -342,6 +349,7 @@ def get_attachment_summary(
             source_subject=str(item.get("source_subject") or ""),
             source_received_at=str(item.get("source_received_at") or ""),
             attachment_ref=attachment_ref(file_path),
+            content_sha256=str(item.get("content_sha256") or ""),
         )
 
     return AttachmentSummary(
@@ -370,7 +378,7 @@ def get_attachment_content(work_item_id: int, attachment_ref_value: str) -> tupl
     if match is None or not match.file_path:
         raise NotFoundError(f"Attachment {attachment_ref_value} not found for work item {work_item_id}.")
 
-    return attachment_core.read_attachment_bytes(match.file_path), match
+    return attachment_core.read_attachment_bytes(match.file_path, match.content_sha256), match
 
 
 def get_conversation_page(

@@ -138,6 +138,7 @@ class AttachmentSummaryOut(BaseModel):
         def _meta(item):
             data = dict(item.__dict__)
             data.pop("file_path", None)
+            data.pop("content_sha256", None)
             return AttachmentMetaOut(**data)
 
         return cls(

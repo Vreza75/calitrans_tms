@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import re
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 
 from api.auth import READ_OPERATIONS, require_role
@@ -23,10 +24,22 @@ def get_attachment_content(attachment_ref: str, work_item_id: Annotated[BigIntId
     application/work_items/queries.py attachment_ref()), resolved back to
     a server file path internally; the path itself is never accepted from
     or returned to the client."""
-    content, meta = get_attachment_bytes(work_item_id, attachment_ref)
-    media_type = meta.content_type or "application/octet-stream"
+    from services import inbox_evidence, object_storage
+
+    try:
+        content, meta = get_attachment_bytes(work_item_id, attachment_ref)
+    except (object_storage.StorageError, OSError):
+        raise HTTPException(status_code=503, detail=inbox_evidence.UNAVAILABLE) from None
+    media_type = (meta.content_type or "").split(";", 1)[0].strip().lower()
+    inline = media_type in {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "text/plain"}
+    disposition = "inline" if inline else "attachment"
+    filename = re.sub(r"[^A-Za-z0-9._ -]+", "_", meta.filename)[:150] or "attachment"
     return Response(
         content=content,
-        media_type=media_type,
-        headers={"Content-Disposition": f'inline; filename="{meta.filename}"'},
+        media_type=media_type if re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", media_type) else "application/octet-stream",
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
     )

@@ -137,7 +137,7 @@ def _patch_fetch_deps(**overrides):
             return_value=defaults["already_imported"],
         ),
         mock.patch(
-            "services.operations_inbox_service._save_operations_email_attachments",
+            "services.inbox_evidence.persist",
             return_value=defaults["saved_attachments"],
         ),
         mock.patch("db_client.transaction"),
@@ -221,28 +221,32 @@ def test_fetch_and_enqueue_total_failure_sets_error():
 # handle_inbox_process_message
 # ---------------------------------------------------------------------------
 
-_JOB_PAYLOAD = {
-    "message": {"subject": "Booking A", "from": "a@customer.com", "body": "body a"},
-    "pre_saved_attachments": [{"filename": "rate.pdf", "file_path": "/storage/rate.pdf"}],
-}
+@pytest.fixture
+def legacy_payload(tmp_path):
+    path = tmp_path / "rate.pdf"
+    path.write_bytes(b"%PDF-test")
+    return {
+        "message": {"subject": "Booking A", "from": "a@customer.com", "body": "body a"},
+        "pre_saved_attachments": [{"filename": "rate.pdf", "file_path": str(path)}],
+    }
 
 
-def test_process_message_passes_pre_saved_attachments_through():
+def test_process_message_passes_pre_saved_attachments_through(legacy_payload):
     with mock.patch(
         "services.operations_inbox_service._insert_operations_email_message",
         return_value={"message_id": "m1", "conversation_key": "ck1"},
     ) as insert, mock.patch("services.operations_inbox_service.sync_conversation_status") as sync_status:
-        success, error = handle_inbox_process_message(_JOB_PAYLOAD)
+        success, error = handle_inbox_process_message(legacy_payload)
 
     assert success is True
     assert error == ""
     insert.assert_called_once_with(
-        _JOB_PAYLOAD["message"], pre_saved_attachments=_JOB_PAYLOAD["pre_saved_attachments"]
+        legacy_payload["message"], pre_saved_attachments=legacy_payload["pre_saved_attachments"]
     )
     sync_status.assert_called_once_with("ck1")
 
 
-def test_process_message_conversation_status_failure_does_not_fail_the_job():
+def test_process_message_conversation_status_failure_does_not_fail_the_job(legacy_payload):
     """Best-effort reconciliation, matching sync_operations_email_engine's
     own swallowed-failure behavior for this step - the message itself was
     already successfully inserted."""
@@ -252,13 +256,13 @@ def test_process_message_conversation_status_failure_does_not_fail_the_job():
     ), mock.patch(
         "services.operations_inbox_service.sync_conversation_status", side_effect=RuntimeError("boom")
     ):
-        success, error = handle_inbox_process_message(_JOB_PAYLOAD)
+        success, error = handle_inbox_process_message(legacy_payload)
 
     assert success is True
     assert error == ""
 
 
-def test_process_message_insert_failure_propagates_for_the_processor_to_retry():
+def test_process_message_insert_failure_propagates_for_the_processor_to_retry(legacy_payload):
     """Not caught here - a DB insert failure is a genuine infrastructure
     failure and must reach workers/processor.py's generic exception
     handling (retry, then terminal-fail), not be swallowed as success."""
@@ -267,7 +271,7 @@ def test_process_message_insert_failure_propagates_for_the_processor_to_retry():
         side_effect=RuntimeError("db insert failed"),
     ):
         with pytest.raises(RuntimeError):
-            handle_inbox_process_message(_JOB_PAYLOAD)
+            handle_inbox_process_message(legacy_payload)
 
 
 def test_process_message_is_registered():
@@ -351,7 +355,7 @@ def test_duplicate_inbox_sync_does_not_duplicate_process_message_jobs(sqlite_wor
         ), mock.patch(
             "services.operations_inbox_service.operations_email_already_imported", return_value=False
         ), mock.patch(
-            "services.operations_inbox_service._save_operations_email_attachments", return_value=[]
+            "services.inbox_evidence.persist", return_value=[]
         ):
             return _fetch_and_enqueue_inbox_messages()
 
@@ -365,3 +369,17 @@ def test_duplicate_inbox_sync_does_not_duplicate_process_message_jobs(sqlite_wor
         "select count(*) as n from worker_jobs where job_type = 'inbox.process_message'"
     ).iloc[0]["n"]
     assert int(count) == 1
+
+
+def test_failed_attachment_storage_never_enqueues_an_incomplete_message():
+    patches = _patch_fetch_deps()
+    mocks = _enter_all(patches, conn=mock.MagicMock())
+    try:
+        mocks[-3].side_effect = [RuntimeError("sensitive details"), []]
+        ok, error = handle_inbox_sync({})
+        assert not ok and "unavailable" in error and "sensitive" not in error
+        mocks[-1].assert_called_once()
+        assert mocks[-1].call_args.kwargs["payload"]["message"] == _MESSAGE_B
+    finally:
+        for patch in patches:
+            patch.stop()
