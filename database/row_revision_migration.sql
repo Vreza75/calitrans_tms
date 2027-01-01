@@ -29,11 +29,12 @@
 -- order_intake; reads and joins in planner order), so blocking on one table
 -- while holding another can close a wait cycle whatever order is listed.
 -- Instead each attempt is NOWAIT inside a subtransaction: a failed attempt
--- releases what it took, and the script sleeps holding none of the three
--- before retrying. It never waits while holding them, so it cannot be part
--- of a deadlock, and it never queues ahead of business traffic. Once it
--- holds all three it waits for nothing else that business transactions
--- hold. Ordinary reads and writes are unaffected once it commits.
+-- releases every partial lock before sleeping. Include schema_migrations
+-- for the runner's same-transaction insert and the rollback's delete. The
+-- delete also needs its row locked against concurrent SELECT FOR UPDATE.
+-- Later waits (including nextval during registration) may hold all three
+-- operational locks, so bound each wait locally through transaction end.
+-- This does not bound statement execution or commit duration.
 --
 -- Budget (LC-01B.2-R4-TIMEOUT-CLOSURE): one elapsed-time budget covers every
 -- attempt - lock_timeout, or 30 s when unset - counted from the start of
@@ -46,7 +47,7 @@
 -- 55P03 and its transaction - the runner's, one per file - rolls back,
 -- releasing any lock it took and changing nothing.
 
--- 0. All three tables, all or nothing, before anything else ------------------
+-- 0. Operational tables and registration, all or nothing, before anything else ------------------
 do $$
 declare
     budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
@@ -65,6 +66,9 @@ begin
         acquired := false;
         begin
             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
+            if to_regclass('schema_migrations') is not null then
+                lock table schema_migrations in share row exclusive mode nowait;
+            end if;
             acquired := true;
         exception when lock_not_available then
             null;  -- the subtransaction released whatever this attempt took
@@ -77,6 +81,9 @@ begin
         mark := tick;
         exit when elapsed >= budget;
         if acquired then
+            if current_setting('lock_timeout') = '0' then
+                perform set_config('lock_timeout', '30s', true);
+            end if;
             return;
         end if;
 
@@ -85,7 +92,7 @@ begin
     end loop;
     raise exception using
         errcode = 'lock_not_available',
-        message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+        message = 'M-02: operational tables or schema_migrations unavailable within '
             || budget::text || '; nothing was changed - retry when they are idle',
         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end
@@ -184,6 +191,9 @@ $$ language plpgsql;
 --         acquired := false;
 --         begin
 --             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
+--             lock table schema_migrations in share row exclusive mode nowait;
+--             perform 1 from schema_migrations where filename = 'row_revision_migration.sql'
+--                 for update nowait;
 --             acquired := true;
 --         exception when lock_not_available then
 --             null;  -- the subtransaction released whatever this attempt took
@@ -196,6 +206,9 @@ $$ language plpgsql;
 --         mark := tick;
 --         exit when elapsed >= budget;
 --         if acquired then
+--             if current_setting('lock_timeout') = '0' then
+--                 perform set_config('lock_timeout', '30s', true);
+--             end if;
 --             return;
 --         end if;
 --
@@ -204,7 +217,7 @@ $$ language plpgsql;
 --     end loop;
 --     raise exception using
 --         errcode = 'lock_not_available',
---         message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+--         message = 'M-02: operational tables or schema_migrations unavailable within '
 --             || budget::text || '; nothing was changed - retry when they are idle',
 --         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 -- end

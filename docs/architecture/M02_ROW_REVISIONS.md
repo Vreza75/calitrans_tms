@@ -61,12 +61,10 @@ Reproductions and their output at `8e6ea09` are in [evidence/lc01b2_r2/](evidenc
 
 **Decision.** Business transactions do not share one table order: link goes intake then loads, the trigger goes loads then intake, and joins are unordered. So **no** blocking order for the migration is safe. Swapping the list to the business order (`order_intake_drafts`, `order_intake`, `loads`) was tested. It removes L1 to L3 but deadlocks the `loads`-first writer (L4, the trigger's order) and the mixed-order run (L7). See [evidence/lc01b2_r3/swapped_blocking_order_counterexample.txt](evidence/lc01b2_r3/swapped_blocking_order_counterexample.txt).
 
-The migration and its rollback therefore never wait while holding any of the three tables:
+The migration and its rollback therefore avoid waiting for one operational table while holding another:
 - They take all three with `LOCK TABLE ... NOWAIT` inside a PL/pgSQL subtransaction.
 - A failed attempt releases whatever it took; the script sleeps holding none of them (at most 50 ms, and never past the budget; section 1C), then retries.
-- Once it holds all three, it waits for nothing that business transactions hold. The only other object it touches is `row_revision_floor`, which no business transaction uses, and the ALTER/DROP statements on these tables lock nothing else.
-
-A wait-for cycle needs every member to be waiting while holding something another member needs. The migration never is such a member, so it cannot be part of a deadlock, whatever order commands use now or later. It also never queues an `ACCESS EXCLUSIVE` request ahead of business traffic.
+- No blocking operational lock is queued ahead of business traffic. Section 1D covers registration and other waits after acquisition.
 
 The wait is bounded by `lock_timeout`, or 30 s when that is unset, enforced as section 1C describes. Past it, the script raises `55P03` with an M-02 message. The runner's per-file transaction, or the rollback's, then rolls back, changing nothing; retry when the tables are idle. The tables are listed in business order (drafts, intake, loads) for readability only; with all-or-nothing acquisition the order is immaterial.
 
@@ -94,6 +92,26 @@ With a 20 ms budget, a blocker released during the first back-off let the retry 
 
 **Test hygiene found on the way.** The budget follows `lock_timeout`, so a test connection carrying another test's `lock_timeout` changes the migration's budget. The shared engine pools connections, and earlier tests set `lock_timeout` and `application_name` at session level. The helpers now `RESET ALL` before and after use, the M8b and L5 writers reset theirs, and the shared `rollback()` helper pins the default budget. Session lookups go by pid or put the wait condition in SQL, because pooled idle sessions keep old application names. Without this, L4 (drafts first) failed whenever it ran after the budget tests.
 
+## 1D. MIG-SAFETY-01 — registration and deregistration
+
+The runner registers M-02 in the same transaction as the DDL. Both directions now include
+`schema_migrations` in section 1C's all-or-nothing attempt. The forward script tolerates
+an absent tracking table for standalone use. The runner creates it before executing any file.
+`SHARE ROW EXCLUSIVE NOWAIT` excludes concurrent writers, including an uncommitted
+registration. Rollback also takes the M-02 row with `FOR UPDATE NOWAIT` because a reader
+can hold that row without conflicting with the table lock. Failure releases the entire
+attempt before back-off. Expiry aborts with `55P03`. Retry the whole transaction after
+the blocker clears. Already registered installations need no migration replay.
+
+Once acquisition succeeds, the caller's nonzero `lock_timeout` stays in force. With zero,
+both scripts set a transaction-local 30 s timeout. Each later lock wait (including the
+registration sequence) can hold operational locks for up to that timeout. Commit or
+rollback restores the caller's setting. This is a per-lock bound. Statement runtime,
+commit duration and the runner's preliminary tracking reads have no overall deadline
+from M-02. Those preliminary reads hold no operational locks.
+
+[Measurements and remaining inventory](evidence/mig_safety_01/README.md)
+
 ## 2. Design
 
 | Requirement | How it is met |
@@ -108,7 +126,7 @@ With a 20 ms budget, a blocker released during the first back-off let the retry 
 | Existing data | A constant-default column add is metadata-only. No `UPDATE` runs, so no `updated_at` changes (measured). |
 | Audit timestamps | `updated_at` and both `updated_at` triggers are untouched. `updated_at` stays in every response as an audit field and is never a version again. |
 | Transactional enforcement | A guarded `UPDATE ... and row_revision = :expected returning row_revision`, or a compare under the row lock the command already takes, inside the write's own transaction. A mismatch is `StaleVersionError` (409, `details.reason = "stale_version"`, `details.record` = `load`, `work_item` or `order_draft`) and rolls back everything. |
-| Lock order | The migration and its rollback take `ACCESS EXCLUSIVE` on `order_intake_drafts`, `order_intake` and `loads` all or nothing (`NOWAIT` in a subtransaction, retried with nothing held, within one budget: `lock_timeout` or 30 s from the transaction's start, checked before and after every attempt, sleeps capped at what remains; section 1C) before touching `row_revision_floor`. They never wait while holding one, so they cannot deadlock with any command order (section 1B). The trigger reads and locks no other table. Inbox update and link lock the intake row first, then the EI-1A email guard runs (customer master, then load ownership), then the target load row. This is EI-1A's order (intake row, customer master, load row). Close locks only the intake row. |
+| Lock order | The migration and its rollback take `ACCESS EXCLUSIVE` on `order_intake_drafts`, `order_intake` and `loads` all or nothing (`NOWAIT` in a subtransaction, retried with nothing held, within one budget: `lock_timeout` or 30 s from the transaction's start, checked before and after every attempt, sleeps capped at what remains; section 1C) before touching `row_revision_floor`. Registration joins the same attempt (section 1D). The trigger reads and locks no other table. Inbox update and link lock the intake row first, then the EI-1A email guard runs (customer master, then load ownership), then the target load row. This is EI-1A's order (intake row, customer master, load row). Close locks only the intake row. |
 
 **Background writers:** by owner decision, every work-item update increments, including attachment processing, classification and inbox sync. An operator whose open item was re-processed gets a 409 and sees the refreshed item. One no-op `UPDATE` (the case-to-load sync in `services/operations_case_service.py`) now skips rows whose value would not change, so unlinking a case does not bump its items' revisions.
 
@@ -136,7 +154,7 @@ Unchanged by owner decision: `create_load_from_work_item`, `approve_container_mo
 
 ## 4. Forward SQL
 
-File: [`database/row_revision_migration.sql`](../../database/row_revision_migration.sql), last in `MIGRATION_ORDER` (`scripts/run_migrations.py`). It is idempotent; the runner applies it in one transaction and records it in `schema_migrations`. The file contains no `%`, because the runner passes it through the driver's parameter formatting.
+File: [`database/row_revision_migration.sql`](../../database/row_revision_migration.sql), immediately before M-01 in `MIGRATION_ORDER` (`scripts/run_migrations.py`). It is idempotent; the runner applies it in one transaction and records it in `schema_migrations`. The file contains no `%`, because the runner passes it through the driver's parameter formatting.
 
 ```sql
 -- row_revision_migration.sql  (M-02, LC-01B.2-P2-CLOSURE)
@@ -170,11 +188,12 @@ File: [`database/row_revision_migration.sql`](../../database/row_revision_migrat
 -- order_intake; reads and joins in planner order), so blocking on one table
 -- while holding another can close a wait cycle whatever order is listed.
 -- Instead each attempt is NOWAIT inside a subtransaction: a failed attempt
--- releases what it took, and the script sleeps holding none of the three
--- before retrying. It never waits while holding them, so it cannot be part
--- of a deadlock, and it never queues ahead of business traffic. Once it
--- holds all three it waits for nothing else that business transactions
--- hold. Ordinary reads and writes are unaffected once it commits.
+-- releases every partial lock before sleeping. Include schema_migrations
+-- for the runner's same-transaction insert and the rollback's delete. The
+-- delete also needs its row locked against concurrent SELECT FOR UPDATE.
+-- Later waits (including nextval during registration) may hold all three
+-- operational locks, so bound each wait locally through transaction end.
+-- This does not bound statement execution or commit duration.
 --
 -- Budget (LC-01B.2-R4-TIMEOUT-CLOSURE): one elapsed-time budget covers every
 -- attempt - lock_timeout, or 30 s when unset - counted from the start of
@@ -187,7 +206,7 @@ File: [`database/row_revision_migration.sql`](../../database/row_revision_migrat
 -- 55P03 and its transaction - the runner's, one per file - rolls back,
 -- releasing any lock it took and changing nothing.
 
--- 0. All three tables, all or nothing, before anything else ------------------
+-- 0. Operational tables and registration, all or nothing, before anything else ------------------
 do $$
 declare
     budget interval := coalesce(nullif(current_setting('lock_timeout'), '0')::interval, interval '30 seconds');
@@ -206,6 +225,9 @@ begin
         acquired := false;
         begin
             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
+            if to_regclass('schema_migrations') is not null then
+                lock table schema_migrations in share row exclusive mode nowait;
+            end if;
             acquired := true;
         exception when lock_not_available then
             null;  -- the subtransaction released whatever this attempt took
@@ -218,6 +240,9 @@ begin
         mark := tick;
         exit when elapsed >= budget;
         if acquired then
+            if current_setting('lock_timeout') = '0' then
+                perform set_config('lock_timeout', '30s', true);
+            end if;
             return;
         end if;
 
@@ -226,7 +251,7 @@ begin
     end loop;
     raise exception using
         errcode = 'lock_not_available',
-        message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+        message = 'M-02: operational tables or schema_migrations unavailable within '
             || budget::text || '; nothing was changed - retry when they are idle',
         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end
@@ -319,6 +344,9 @@ begin
         acquired := false;
         begin
             lock table order_intake_drafts, order_intake, loads in access exclusive mode nowait;
+            lock table schema_migrations in share row exclusive mode nowait;
+            perform 1 from schema_migrations where filename = 'row_revision_migration.sql'
+                for update nowait;
             acquired := true;
         exception when lock_not_available then
             null;  -- the subtransaction released whatever this attempt took
@@ -331,6 +359,9 @@ begin
         mark := tick;
         exit when elapsed >= budget;
         if acquired then
+            if current_setting('lock_timeout') = '0' then
+                perform set_config('lock_timeout', '30s', true);
+            end if;
             return;
         end if;
 
@@ -339,7 +370,7 @@ begin
     end loop;
     raise exception using
         errcode = 'lock_not_available',
-        message = 'M-02: order_intake_drafts, order_intake and loads were not all acquired within '
+        message = 'M-02: operational tables or schema_migrations unavailable within '
             || budget::text || '; nothing was changed - retry when they are idle',
         hint = 'Roll back this transaction if your client has not; raise lock_timeout to wait longer.';
 end
