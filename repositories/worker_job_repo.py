@@ -466,3 +466,25 @@ def get_job_type_health(conn: Connection, job_type: str) -> dict[str, Any]:
         ),
         "last_error": last_failure["last_error"] if last_failure else None,
     }
+
+
+def observe_inbox_block(conn: Connection, key: str, *, payload: dict | None = None,
+                        terminal_error: str | None = None) -> str | None:
+    """Record an outage or observe an existing block without restarting attempts."""
+    stamp = "jsonb_build_object('last_seen', statement_timestamp())"
+    if payload is None:
+        return conn.execute(text(f"""
+            update worker_jobs set payload = payload || {stamp}
+            where idempotency_key = :key and job_type = 'inbox.recover_attachment'
+            returning status
+        """), {"key": key}).scalar_one_or_none()
+    return conn.execute(text(f"""
+        insert into worker_jobs (job_type, aggregate_type, aggregate_id, payload,
+                                 idempotency_key, actor, status, last_error)
+        values ('inbox.recover_attachment', 'blocked_email', :digest,
+                cast(:payload as jsonb) || {stamp}, :key, 'system:inbox-worker',
+                :status, :error)
+        on conflict (idempotency_key) do update set payload = worker_jobs.payload || {stamp}
+        returning status
+    """), {"key": key, "digest": payload["source"], "payload": json.dumps(payload),
+           "status": "failed" if terminal_error else "pending", "error": terminal_error}).scalar_one()

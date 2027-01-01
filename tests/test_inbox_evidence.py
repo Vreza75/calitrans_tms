@@ -169,3 +169,16 @@ def test_missing_part_bytes_or_truncation_never_reaches_storage(bucket):
     with pytest.raises(storage.StorageError):
         evidence.persist({"attachments": [dict(PART, size_bytes=500)]}, "m")
     store.put_if_absent.assert_not_called()
+
+
+def test_private_check_required_on_both_access_paths(bucket):
+    store, _ = bucket
+    item, = evidence.persist({"attachments": [PART]}, "m")
+    store.reset_mock()
+    store.require_private_bucket.side_effect = storage.StorageNotConfigured("private bucket required")
+    with pytest.raises(storage.StorageError):
+        evidence.persist({"attachments": [PART]}, "m")
+    with pytest.raises(storage.StorageError):
+        evidence.read(item["file_path"])
+    store.get.assert_not_called()
+    store.put_if_absent.assert_not_called()

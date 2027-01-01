@@ -260,13 +260,13 @@ enqueue inbox.sync  ---------------------------- returns immediately
 handle_inbox_sync -> _fetch_and_enqueue_inbox_messages
         |   fetch (email_client.fetch_operations_email_sync)
         |   dedupe (operations_email_already_imported)
-        |   verify private attachment upload and SHA-256 readback (D1)
+        |   local save by default, or verified private upload with D1 enabled
         v
 enqueue inbox.process_message (one per new message)
         |
         v   [worker, later - may be the same invocation, may not be]
 handle_inbox_process_message
-        |   verify manifest and retrieve original bytes for parsing
+        |   process local metadata or verify and retrieve the D1 manifest
         |   _insert_operations_email_message (unchanged pipeline:
         |     latest-body extraction, CASE-010 segmentation, parse,
         |     attachment field merge, classification/triage, load
@@ -303,6 +303,8 @@ GET /api/v1/work-items / the Operations Inbox page
   test_inbox_handlers.py::test_duplicate_inbox_sync_does_not_duplicate_
   process_message_jobs`, against a real SQLite DB).
 - **Inbox evidence (D1)** — [durability and activation requirements](D1_INBOX_EVIDENCE.md).
+  Default OFF. With D1 on, storage failures create `inbox.recover_attachment` jobs.
+  Inspect failed jobs and resolve identity or configuration before manual retry.
   A retry uses the same object for the same message, part, metadata and bytes.
   Separate MIME parts retain their own filenames and references. Inline
   legacy saves still use their original within-message hash deduplication.

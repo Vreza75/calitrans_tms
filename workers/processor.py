@@ -78,7 +78,9 @@ import db_client
 from db_client import transaction
 from repositories import worker_job_repo
 from utils.error_sanitizer import sanitize_exception_message, sanitize_message
-from workers.inbox_handlers import handle_inbox_process_message, handle_inbox_sync
+from workers.inbox_handlers import (
+    RECOVERY_TERMINAL, handle_attachment_recovery, handle_inbox_process_message, handle_inbox_sync,
+)
 
 logger = logging.getLogger("workers.processor")
 
@@ -113,6 +115,7 @@ _KILL_GRACE_SECONDS = 5
 # safe to run more than once (at-least-once delivery, see above).
 JOB_HANDLERS: dict[str, Callable[[dict[str, Any]], tuple[bool, str]]] = {
     "inbox.sync": handle_inbox_sync,
+    "inbox.recover_attachment": handle_attachment_recovery,
     "inbox.process_message": handle_inbox_process_message,
 }
 
@@ -277,7 +280,8 @@ def _outcome(job: dict[str, Any], *, success: bool, error: str) -> str:
     with transaction() as conn:
         if success:
             return "completed" if worker_job_repo.mark_completed(conn, job["id"], **claim) else "superseded"
-        if job["attempt_count"] >= MAX_ATTEMPTS:
+        unresolved = job.get("job_type") == "inbox.recover_attachment" and error == RECOVERY_TERMINAL
+        if unresolved or job["attempt_count"] >= MAX_ATTEMPTS:
             return "failed" if worker_job_repo.mark_failed(conn, job["id"], error=error, **claim) else "superseded"
         recorded = worker_job_repo.mark_retry(
             conn, job["id"], error=error, delay=_backoff_for(job["attempt_count"] - 1), **claim

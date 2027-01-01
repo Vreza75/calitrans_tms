@@ -154,6 +154,8 @@ def _enter_all(patches, conn=None):
     return mocks
 
 
+@mock.patch.dict("os.environ", INBOX_D1_ENABLED="true")
+@mock.patch("repositories.worker_job_repo.observe_inbox_block", new=mock.Mock(return_value=None))
 def test_fetch_and_enqueue_enqueues_one_job_per_new_message_and_strips_attachments():
     from workers.inbox_handlers import _fetch_and_enqueue_inbox_messages
 
@@ -355,7 +357,7 @@ def test_duplicate_inbox_sync_does_not_duplicate_process_message_jobs(sqlite_wor
         ), mock.patch(
             "services.operations_inbox_service.operations_email_already_imported", return_value=False
         ), mock.patch(
-            "services.inbox_evidence.persist", return_value=[]
+            "services.operations_inbox_service._save_operations_email_attachments", return_value=[]
         ):
             return _fetch_and_enqueue_inbox_messages()
 
@@ -371,6 +373,8 @@ def test_duplicate_inbox_sync_does_not_duplicate_process_message_jobs(sqlite_wor
     assert int(count) == 1
 
 
+@mock.patch.dict("os.environ", INBOX_D1_ENABLED="true")
+@mock.patch("repositories.worker_job_repo.observe_inbox_block", new=mock.Mock(return_value=None))
 def test_failed_attachment_storage_never_enqueues_an_incomplete_message():
     patches = _patch_fetch_deps()
     mocks = _enter_all(patches, conn=mock.MagicMock())
@@ -383,3 +387,76 @@ def test_failed_attachment_storage_never_enqueues_an_incomplete_message():
     finally:
         for patch in patches:
             patch.stop()
+
+
+def test_scheduled_defaults_and_credentials_alone_preserve_local_enqueue(monkeypatch, tmp_path):
+    from pathlib import Path
+    from workers.inbox_handlers import _fetch_and_enqueue_inbox_messages
+    from services import operations_attachment_service
+
+    workflow = Path(".github/workflows/process-jobs.yml").read_text()
+    step = workflow.split("run: python scripts/process_worker_jobs.py process")[0].rsplit("env:", 1)[1]
+    assert "DISPATCH_YAHOO_EMAIL" in step
+    assert all(k not in step for k in ("INBOX_D1_ENABLED", "DOCUMENT_STORAGE_", "SUPABASE_"))
+    monkeypatch.delenv("INBOX_D1_ENABLED", raising=False)
+    monkeypatch.setattr(operations_attachment_service, "operations_attachment_storage_dir", lambda: tmp_path)
+    for backend in ("local", "supabase"):
+        monkeypatch.setenv("DOCUMENT_STORAGE_BACKEND", backend)
+        patches = _patch_fetch_deps()
+        mocks = _enter_all(patches)
+        try:
+            result = _fetch_and_enqueue_inbox_messages()
+            assert result["enqueued"] == 2 and not result["error"]
+            mocks[-3].assert_not_called()
+            a, b = [call.kwargs["payload"] for call in mocks[-1].call_args_list]
+            assert Path(a["pre_saved_attachments"][0]["file_path"]).read_bytes() == b"%PDF-fake-bytes"
+            assert not b["pre_saved_attachments"]
+            assert all("inbox_evidence_count" not in p for p in (a, b))
+        finally:
+            for p in patches:
+                p.stop()
+
+
+def test_invalid_d1_switch_refuses_before_fetch(monkeypatch):
+    monkeypatch.setenv("INBOX_D1_ENABLED", "maybe")
+    with mock.patch("services.email_client.fetch_operations_email_sync") as fetch, mock.patch(
+        "services.operations_inbox_service.ensure_operations_email_sync_schema"
+    ):
+        assert not handle_inbox_sync({})[0]
+        fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["account", "folder", "server", "uid", "ambiguous", "body", "disabled"])
+def test_recovery_refuses_changed_imap_identity(monkeypatch, change):
+    import hashlib
+    from services import email_client
+    from workers import inbox_handlers as handlers
+
+    monkeypatch.setenv("INBOX_D1_ENABLED", "false" if change == "disabled" else "true")
+    address = "sender@invalid"
+    mailbox = email_client._mailbox_key("imap.mail.yahoo.com", 993, address, "INBOX")
+    raw = b"Message-ID: <same@invalid>\r\n\r\noriginal"
+    identity = dict(mailbox=mailbox, uid="21", validity="12", digest=hashlib.sha256(raw).hexdigest())
+    if change == "account":
+        address = "other@invalid"
+    settings = {}
+    if change == "server":
+        settings["IMAP_SERVER"] = "other.invalid"
+    if change == "folder":
+        settings.update(EMAIL_INBOX_FOLDER="New", EMAIL_INBOX_FOLDER_CANDIDATES="New")
+    monkeypatch.setattr(email_client, "get_setting", lambda k, d=None: settings.get(k, d))
+    monkeypatch.setattr(email_client, "_operations_email_accounts", lambda: [{"email": address, "password": "fake"}])
+    mail = mock.Mock()
+    mail.select.return_value = ("OK", [])
+    mail.response.return_value = ("UIDVALIDITY", [b"12"])
+    header = {"uid": b"UID 22", "ambiguous": b"UID 21 UID 22"}.get(change, b"UID 21")
+    mail.uid.return_value = ("OK", [(b"1 (" + header + b" BODY[]", raw + b" changed" if change == "body" else raw)])
+    connect = mock.Mock(return_value=mail)
+    monkeypatch.setattr(email_client.imaplib, "IMAP4_SSL", connect)
+    with pytest.raises(email_client.UnverifiedMessage):
+        email_client.recover_inbox_message(identity if change != "disabled" else {})
+    if change in ("account", "folder", "server", "disabled"):
+        connect.assert_not_called()
+    if change == "disabled":
+        assert handlers.handle_attachment_recovery({"identity": identity}) == (False, handlers.RECOVERY_TERMINAL)
+        connect.assert_not_called()
