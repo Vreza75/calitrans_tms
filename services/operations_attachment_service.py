@@ -23,6 +23,7 @@ from config import DOCUMENT_STORAGE_DIR
 from db_client import execute, read_df
 from utils.text_helpers import json_dump
 from utils.ttl_cache import ttl_cache
+from services import inbox_evidence
 from services.load_matching_service import (
     ATTACHMENT_PREVIEW_CHARS,
     CUSTOMER_PROVENANCE_VERSION,
@@ -343,7 +344,6 @@ def save_operations_attachment(
     content_type: str = "",
 ) -> dict:
     content = content or b""
-    content_sha256 = hashlib.sha256(content).hexdigest()
     safe_message = safe_storage_name(message_id, "operations_email")[:90]
 
     fallback_extension = ".pdf" if safe_str(content_type).lower() == "application/pdf" else ""
@@ -352,6 +352,16 @@ def save_operations_attachment(
     stored_path = operations_attachment_storage_dir() / f"{safe_message}_{attachment_index}_{safe_filename}"
     stored_path.write_bytes(content)
 
+    return describe_attachment(content=content, filename=safe_filename, message_id=message_id,
+                               attachment_index=attachment_index, content_type=content_type,
+                               reference=str(stored_path))
+
+
+def describe_attachment(*, content: bytes, filename: str, message_id: str, attachment_index: int,
+                        content_type: str, reference: str) -> dict:
+    """Same parser and provenance for local files and verified Inbox bytes."""
+    content_sha256 = hashlib.sha256(content).hexdigest()
+    safe_filename = safe_storage_name(filename, f"attachment_{attachment_index}")
     try:
         attachment_text, attachment_parsed = parse_operations_attachment_bytes(
             content,
@@ -368,7 +378,7 @@ def save_operations_attachment(
 
     return {
         "filename": safe_filename,
-        "file_path": str(stored_path),
+        "file_path": reference,
         "content_type": content_type or ("application/pdf" if is_pdf else "application/octet-stream"),
         "is_pdf": is_pdf,
         "parsed_data": attachment_parsed,
@@ -410,6 +420,8 @@ def read_operations_attachment_file_cached(file_path: str, modified_ns: int) -> 
 
 
 def read_operations_attachment_bytes(file_path: str) -> bytes:
+    if file_path.startswith(inbox_evidence.PREFIX):
+        return inbox_evidence.read(file_path)
     path = Path(file_path)
     return read_operations_attachment_file_cached(str(path), path.stat().st_mtime_ns)
 
@@ -434,6 +446,8 @@ def parse_saved_operations_attachment(
     filename: str,
     content_type: str = "",
 ) -> tuple[str, dict]:
+    if file_path.startswith(inbox_evidence.PREFIX):
+        return parse_operations_attachment_bytes(inbox_evidence.read(file_path), filename, content_type)
     path = Path(file_path)
     return parse_operations_attachment_file_cached(
         str(path),
@@ -454,6 +468,8 @@ def parse_operations_pdf_file_cached(
 
 
 def parse_saved_operations_pdf(file_path: str, filename: str) -> tuple[str, dict]:
+    if file_path.startswith(inbox_evidence.PREFIX):
+        return parse_operations_pdf_bytes(inbox_evidence.read(file_path), filename)
     path = Path(file_path)
     return parse_operations_pdf_file_cached(str(path), filename, path.stat().st_mtime_ns)
 
@@ -1106,6 +1122,9 @@ def attach_saved_operations_file_to_load(
     filename = safe_str(attachment.get("filename", ""))
     file_path = safe_str(attachment.get("file_path", ""))
 
+    if file_path.startswith(inbox_evidence.PREFIX):
+        result["error"] = "Upload this Inbox attachment separately as an official load document."
+        return result
     if not filename or not file_path:
         result["error"] = "Attachment is missing filename or file path."
         return result

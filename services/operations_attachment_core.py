@@ -57,13 +57,16 @@ def is_pdf_filename(filename: str, content_type: str = "") -> bool:
     )
 
 
-def read_attachment_bytes(file_path: str) -> bytes:
-    """Uncached raw byte read. The Streamlit-facing
-    operations_attachment_service.read_operations_attachment_bytes() wraps
-    this behind an @st.cache_data layer for repeat reads within one
-    Streamlit process; the application/API path calls this directly since
-    it doesn't have (or need) Streamlit's rerun-driven cache."""
-    return Path(file_path).read_bytes()
+def read_attachment_bytes(file_path: str, expected_sha256: str = "") -> bytes:
+    """Read only on demand. Older local records may lack a checksum."""
+    from services import inbox_evidence, object_storage
+
+    if file_path.startswith(inbox_evidence.PREFIX):
+        return inbox_evidence.read(file_path)
+    data = Path(file_path).read_bytes()
+    if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256.lower():
+        raise object_storage.StorageError(inbox_evidence.UNAVAILABLE)
+    return data
 
 
 def attachment_ref(file_path: str) -> str:

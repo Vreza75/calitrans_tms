@@ -137,7 +137,7 @@ def _patch_fetch_deps(**overrides):
             return_value=defaults["already_imported"],
         ),
         mock.patch(
-            "services.operations_inbox_service._save_operations_email_attachments",
+            "services.inbox_evidence.persist",
             return_value=defaults["saved_attachments"],
         ),
         mock.patch("db_client.transaction"),
@@ -154,6 +154,8 @@ def _enter_all(patches, conn=None):
     return mocks
 
 
+@mock.patch.dict("os.environ", INBOX_D1_ENABLED="true")
+@mock.patch("repositories.worker_job_repo.observe_inbox_block", new=mock.Mock(return_value=None))
 def test_fetch_and_enqueue_enqueues_one_job_per_new_message_and_strips_attachments():
     from workers.inbox_handlers import _fetch_and_enqueue_inbox_messages
 
@@ -221,28 +223,32 @@ def test_fetch_and_enqueue_total_failure_sets_error():
 # handle_inbox_process_message
 # ---------------------------------------------------------------------------
 
-_JOB_PAYLOAD = {
-    "message": {"subject": "Booking A", "from": "a@customer.com", "body": "body a"},
-    "pre_saved_attachments": [{"filename": "rate.pdf", "file_path": "/storage/rate.pdf"}],
-}
+@pytest.fixture
+def legacy_payload(tmp_path):
+    path = tmp_path / "rate.pdf"
+    path.write_bytes(b"%PDF-test")
+    return {
+        "message": {"subject": "Booking A", "from": "a@customer.com", "body": "body a"},
+        "pre_saved_attachments": [{"filename": "rate.pdf", "file_path": str(path)}],
+    }
 
 
-def test_process_message_passes_pre_saved_attachments_through():
+def test_process_message_passes_pre_saved_attachments_through(legacy_payload):
     with mock.patch(
         "services.operations_inbox_service._insert_operations_email_message",
         return_value={"message_id": "m1", "conversation_key": "ck1"},
     ) as insert, mock.patch("services.operations_inbox_service.sync_conversation_status") as sync_status:
-        success, error = handle_inbox_process_message(_JOB_PAYLOAD)
+        success, error = handle_inbox_process_message(legacy_payload)
 
     assert success is True
     assert error == ""
     insert.assert_called_once_with(
-        _JOB_PAYLOAD["message"], pre_saved_attachments=_JOB_PAYLOAD["pre_saved_attachments"]
+        legacy_payload["message"], pre_saved_attachments=legacy_payload["pre_saved_attachments"]
     )
     sync_status.assert_called_once_with("ck1")
 
 
-def test_process_message_conversation_status_failure_does_not_fail_the_job():
+def test_process_message_conversation_status_failure_does_not_fail_the_job(legacy_payload):
     """Best-effort reconciliation, matching sync_operations_email_engine's
     own swallowed-failure behavior for this step - the message itself was
     already successfully inserted."""
@@ -252,13 +258,13 @@ def test_process_message_conversation_status_failure_does_not_fail_the_job():
     ), mock.patch(
         "services.operations_inbox_service.sync_conversation_status", side_effect=RuntimeError("boom")
     ):
-        success, error = handle_inbox_process_message(_JOB_PAYLOAD)
+        success, error = handle_inbox_process_message(legacy_payload)
 
     assert success is True
     assert error == ""
 
 
-def test_process_message_insert_failure_propagates_for_the_processor_to_retry():
+def test_process_message_insert_failure_propagates_for_the_processor_to_retry(legacy_payload):
     """Not caught here - a DB insert failure is a genuine infrastructure
     failure and must reach workers/processor.py's generic exception
     handling (retry, then terminal-fail), not be swallowed as success."""
@@ -267,7 +273,7 @@ def test_process_message_insert_failure_propagates_for_the_processor_to_retry():
         side_effect=RuntimeError("db insert failed"),
     ):
         with pytest.raises(RuntimeError):
-            handle_inbox_process_message(_JOB_PAYLOAD)
+            handle_inbox_process_message(legacy_payload)
 
 
 def test_process_message_is_registered():
@@ -365,3 +371,92 @@ def test_duplicate_inbox_sync_does_not_duplicate_process_message_jobs(sqlite_wor
         "select count(*) as n from worker_jobs where job_type = 'inbox.process_message'"
     ).iloc[0]["n"]
     assert int(count) == 1
+
+
+@mock.patch.dict("os.environ", INBOX_D1_ENABLED="true")
+@mock.patch("repositories.worker_job_repo.observe_inbox_block", new=mock.Mock(return_value=None))
+def test_failed_attachment_storage_never_enqueues_an_incomplete_message():
+    patches = _patch_fetch_deps()
+    mocks = _enter_all(patches, conn=mock.MagicMock())
+    try:
+        mocks[-3].side_effect = [RuntimeError("sensitive details"), []]
+        ok, error = handle_inbox_sync({})
+        assert not ok and "unavailable" in error and "sensitive" not in error
+        mocks[-1].assert_called_once()
+        assert mocks[-1].call_args.kwargs["payload"]["message"] == _MESSAGE_B
+    finally:
+        for patch in patches:
+            patch.stop()
+
+
+def test_scheduled_defaults_and_credentials_alone_preserve_local_enqueue(monkeypatch, tmp_path):
+    from pathlib import Path
+    from workers.inbox_handlers import _fetch_and_enqueue_inbox_messages
+    from services import operations_attachment_service
+
+    workflow = Path(".github/workflows/process-jobs.yml").read_text()
+    step = workflow.split("run: python scripts/process_worker_jobs.py process")[0].rsplit("env:", 1)[1]
+    assert "DISPATCH_YAHOO_EMAIL" in step
+    assert all(k not in step for k in ("INBOX_D1_ENABLED", "DOCUMENT_STORAGE_", "SUPABASE_"))
+    monkeypatch.delenv("INBOX_D1_ENABLED", raising=False)
+    monkeypatch.setattr(operations_attachment_service, "operations_attachment_storage_dir", lambda: tmp_path)
+    for backend in ("local", "supabase"):
+        monkeypatch.setenv("DOCUMENT_STORAGE_BACKEND", backend)
+        patches = _patch_fetch_deps()
+        mocks = _enter_all(patches)
+        try:
+            result = _fetch_and_enqueue_inbox_messages()
+            assert result["enqueued"] == 2 and not result["error"]
+            mocks[-3].assert_not_called()
+            a, b = [call.kwargs["payload"] for call in mocks[-1].call_args_list]
+            assert Path(a["pre_saved_attachments"][0]["file_path"]).read_bytes() == b"%PDF-fake-bytes"
+            assert not b["pre_saved_attachments"]
+            assert all("inbox_evidence_count" not in p for p in (a, b))
+        finally:
+            for p in patches:
+                p.stop()
+
+
+def test_invalid_d1_switch_refuses_before_fetch(monkeypatch):
+    monkeypatch.setenv("INBOX_D1_ENABLED", "maybe")
+    with mock.patch("services.email_client.fetch_operations_email_sync") as fetch, mock.patch(
+        "services.operations_inbox_service.ensure_operations_email_sync_schema"
+    ):
+        assert not handle_inbox_sync({})[0]
+        fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["account", "folder", "server", "uid", "ambiguous", "body", "disabled"])
+def test_recovery_refuses_changed_imap_identity(monkeypatch, change):
+    import hashlib
+    from services import email_client
+    from workers import inbox_handlers as handlers
+
+    monkeypatch.setenv("INBOX_D1_ENABLED", "false" if change == "disabled" else "true")
+    address = "sender@invalid"
+    mailbox = email_client._mailbox_key("imap.mail.yahoo.com", 993, address, "INBOX")
+    raw = b"Message-ID: <same@invalid>\r\n\r\noriginal"
+    identity = dict(mailbox=mailbox, uid="21", validity="12", digest=hashlib.sha256(raw).hexdigest())
+    if change == "account":
+        address = "other@invalid"
+    settings = {}
+    if change == "server":
+        settings["IMAP_SERVER"] = "other.invalid"
+    if change == "folder":
+        settings.update(EMAIL_INBOX_FOLDER="New", EMAIL_INBOX_FOLDER_CANDIDATES="New")
+    monkeypatch.setattr(email_client, "get_setting", lambda k, d=None: settings.get(k, d))
+    monkeypatch.setattr(email_client, "_operations_email_accounts", lambda: [{"email": address, "password": "fake"}])
+    mail = mock.Mock()
+    mail.select.return_value = ("OK", [])
+    mail.response.return_value = ("UIDVALIDITY", [b"12"])
+    header = {"uid": b"UID 22", "ambiguous": b"UID 21 UID 22"}.get(change, b"UID 21")
+    mail.uid.return_value = ("OK", [(b"1 (" + header + b" BODY[]", raw + b" changed" if change == "body" else raw)])
+    connect = mock.Mock(return_value=mail)
+    monkeypatch.setattr(email_client.imaplib, "IMAP4_SSL", connect)
+    with pytest.raises(email_client.UnverifiedMessage):
+        email_client.recover_inbox_message(identity if change != "disabled" else {})
+    if change in ("account", "folder", "server", "disabled"):
+        connect.assert_not_called()
+    if change == "disabled":
+        assert handlers.handle_attachment_recovery({"identity": identity}) == (False, handlers.RECOVERY_TERMINAL)
+        connect.assert_not_called()

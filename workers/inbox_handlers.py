@@ -22,8 +22,14 @@ calls it (see below); the two paths are now independent, and neither's
 behavior depends on the other.
 """
 
+import hashlib
+import json
+import os
+import re
 import time
 from typing import Any
+
+from services import inbox_evidence, object_storage
 
 # Recorded as the `actor` on inbox.process_message jobs enqueued by the
 # worker itself - Phase 7 STEP 22: background processing is system
@@ -32,6 +38,69 @@ from typing import Any
 # chain descends from), not a fresh user-triggered mutation, so it must
 # not be attributed to a hardcoded human role like "dispatcher".
 SYSTEM_ACTOR_INBOX_WORKER = "system:inbox-worker"
+
+
+RECOVERY_TERMINAL = "Inbox evidence unresolved. Verify mailbox identity and storage before manual retry."
+
+
+def _d1_enabled():
+    value = os.environ.get("INBOX_D1_ENABLED", "false").strip().lower()
+    if value not in ("true", "false"):
+        raise ValueError("INBOX_D1_ENABLED must be true or false.")
+    return value == "true"
+
+
+def _blocked_identity(message, message_id):
+    # Never persist headers, credentials or message content in a blocked job.
+    source = hashlib.sha256(message_id.encode()).hexdigest()
+    metadata = message.get("_imap_identity") or {}
+    identity = {}
+    for name in ("mailbox", "digest", "validity", "uid"):
+        value = metadata.get(name) if isinstance(metadata, dict) else None
+        pattern = r"[0-9a-f]{64}" if name in ("mailbox", "digest") else r"[1-9][0-9]{0,9}"
+        identity[name] = value if isinstance(value, str) and re.fullmatch(pattern, value) else ""
+    key = hashlib.sha256(json.dumps([source, identity], sort_keys=True).encode()).hexdigest()
+    return f"inbox.recover_attachment:{key}", {"source": source, "identity": identity}
+
+
+def _enqueue_message(message, message_id, parts, durable):
+    from db_client import transaction
+    from repositories.worker_job_repo import enqueue_job
+
+    payload = {
+        "message": {k: v for k, v in message.items() if k not in ("attachments", "_imap_identity")},
+        "pre_saved_attachments": parts,
+    }
+    if durable:
+        payload["inbox_evidence_count"] = len(parts)
+    else:
+        payload["legacy_local_sync"] = True
+    with transaction() as conn:
+        enqueue_job(
+            conn=conn, job_type="inbox.process_message", aggregate_type="email_message",
+            aggregate_id=message_id, payload=payload,
+            idempotency_key=f"inbox.process_message:{message_id}", actor=SYSTEM_ACTOR_INBOX_WORKER,
+        )
+
+
+def handle_attachment_recovery(payload):
+    from services import email_client
+    from services.operations_inbox_service import _email_sync_unique_message_id
+
+    try:
+        if not _d1_enabled():
+            return False, RECOVERY_TERMINAL
+        message = email_client.recover_inbox_message(payload["identity"])
+        message_id = _email_sync_unique_message_id(message)
+        if hashlib.sha256(message_id.encode()).hexdigest() != payload["source"] or not message.get("attachments"):
+            return False, RECOVERY_TERMINAL
+        parts = inbox_evidence.persist(message, message_id)
+        _enqueue_message(message, message_id, parts, True)
+        return True, ""
+    except (email_client.UnverifiedMessage, object_storage.StorageNotConfigured, object_storage.InvalidReference):
+        return False, RECOVERY_TERMINAL
+    except Exception:
+        return False, inbox_evidence.UNAVAILABLE
 
 
 def _fetch_failure_reason(diagnostics: dict, *, fetched_count: int = 0) -> str:
@@ -93,7 +162,7 @@ def handle_inbox_sync(payload: dict[str, Any]) -> tuple[bool, str]:
     for the Streamlit button's benefit and is otherwise untouched.
 
     Returns (success, error) per workers/processor.py's handler contract:
-    success=False must mean the fetch's own infrastructure failed
+    success=False means fetch or attachment infrastructure failed
     (mailbox unreachable, missing credentials, an uncaught exception) -
     not that some individual messages couldn't be enqueued (counted,
     recorded, fetch continues - see _fetch_and_enqueue_inbox_messages).
@@ -119,21 +188,8 @@ def _fetch_and_enqueue_inbox_messages(*, limit: int = 12, time_budget_seconds: i
     message: enqueue an inbox.process_message job, instead of processing
     it inline.
 
-    Attachments are saved to disk HERE, at enqueue time (reusing
-    services.operations_inbox_service::_save_operations_email_attachments,
-    the exact function the inline path already calls - not a second
-    implementation), not deferred to the inbox.process_message job.
-    Raw attachment bytes cannot safely travel through worker_jobs.payload
-    (jsonb): Phase 6B's design doc already rejected carrying file bytes
-    in a job payload for exactly this "bloats the table, becomes a
-    backup/replication burden" reason, and
-    repositories.worker_job_repo.enqueue_job's json.dumps(...,
-    default=str) would silently mangle raw bytes into an unusable string
-    rather than error loudly. The job payload carries only the
-    already-saved attachment metadata (filenames/paths/hashes - see
-    services.operations_attachment_service::save_operations_attachment's
-    return shape, which never includes raw content) plus the rest of the
-    message with its `attachments` key removed.
+    Default to the master local path. In D1 mode verify private storage
+    before enqueue and retain blocked identities separately for recovery.
 
     Each message's enqueue is its own short transaction (matches
     repositories/worker_job_repo.py's "conn is short-lived, one per
@@ -141,10 +197,10 @@ def _fetch_and_enqueue_inbox_messages(*, limit: int = 12, time_budget_seconds: i
     preserves every enqueue already committed, not just the ones from a
     single all-or-nothing batch."""
     from db_client import transaction
-    from repositories.worker_job_repo import enqueue_job
+    from repositories.worker_job_repo import observe_inbox_block
     from services.operations_inbox_service import (
-        _email_sync_unique_message_id,
         _save_operations_email_attachments,
+        _email_sync_unique_message_id,
         compute_fetch_time_budget,
         compute_insert_loop_deadline,
         ensure_operations_email_sync_schema,
@@ -174,13 +230,17 @@ def _fetch_and_enqueue_inbox_messages(*, limit: int = 12, time_budget_seconds: i
     }
 
     try:
+        durable = _d1_enabled()
         ensure_operations_email_sync_schema()
         from services import email_client
 
         elapsed_before_fetch = time.perf_counter() - started
         fetch_time_budget = compute_fetch_time_budget(time_budget_seconds, elapsed_before_fetch)
         messages = (
-            email_client.fetch_operations_email_sync(limit=int(limit or 12), time_budget_seconds=fetch_time_budget)
+            email_client.fetch_operations_email_sync(
+                limit=int(limit or 12), time_budget_seconds=fetch_time_budget,
+                **({"capture_identity": True} if durable else {}),
+            )
             or []
         )
         diagnostics = email_client.get_last_operations_email_sync_diagnostics()
@@ -220,32 +280,61 @@ def _fetch_and_enqueue_inbox_messages(*, limit: int = 12, time_budget_seconds: i
                 result["skipped"] += 1
                 continue
 
-            try:
-                pre_saved_attachments = _save_operations_email_attachments(message, message_id)
-            except Exception as exc:
-                pre_saved_attachments = []
-                result["error_messages"].append(f"{subject[:80]}: attachment save failed: {exc}")
+            if durable and message.get("attachments"):
+                key, blocked = _blocked_identity(message, message_id)
+                try:
+                    with transaction() as conn:
+                        status = observe_inbox_block(conn, key)
+                except Exception:
+                    result["error"] = "Inbox recovery check failed. Reconcile mailbox immediately."
+                    return result
+                if status:
+                    result["skipped"] += 1
+                    if status != "completed":
+                        result["error"] = "Inbox evidence blocked. Inspect inbox.recover_attachment jobs."
+                    continue
 
-            job_message = {key: value for key, value in message.items() if key != "attachments"}
+            if durable:
+                try:
+                    parts = inbox_evidence.persist(message, message_id)
+                except Exception as exc:
+                    result["errors"] += 1
+                    identity = blocked["identity"]
+                    if not email_client.valid_imap_identity(identity):
+                        failure = "unverified_identity"
+                    elif isinstance(exc, (object_storage.StorageNotConfigured, object_storage.InvalidReference)):
+                        failure = "configuration"
+                    else:
+                        failure = "storage_unavailable"
+                    blocked["failure"] = failure
+                    terminal = None if failure == "storage_unavailable" else RECOVERY_TERMINAL
+                    try:
+                        with transaction() as conn:
+                            observe_inbox_block(conn, key, payload=blocked, terminal_error=terminal)
+                    except Exception:
+                        result["error"] = "Inbox recovery record failed. Reconcile mailbox immediately."
+                        return result
+                    result["error"] = "Inbox evidence unavailable. Inspect inbox.recover_attachment jobs."
+                    result["error_messages"].append(result["error"])
+                    continue
+            else:
+                try:
+                    parts = _save_operations_email_attachments(message, message_id)
+                except Exception:
+                    parts = []
+                    result["error_messages"].append("Local attachment save failed.")
 
             try:
-                with transaction() as conn:
-                    enqueue_job(
-                        conn=conn,
-                        job_type="inbox.process_message",
-                        aggregate_type="email_message",
-                        aggregate_id=message_id,
-                        payload={"message": job_message, "pre_saved_attachments": pre_saved_attachments},
-                        idempotency_key=f"inbox.process_message:{message_id}",
-                        actor=SYSTEM_ACTOR_INBOX_WORKER,
-                    )
+                _enqueue_message(message, message_id, parts, durable)
                 result["enqueued"] += 1
                 existing_lookup.setdefault("by_message_id", {})[message_id.lower()] = {
                     "source_message_id": message_id
                 }
-            except Exception as exc:
+            except Exception:
                 result["errors"] += 1
-                result["error_messages"].append(f"{subject[:80]}: enqueue failed: {exc}")
+                result["error_messages"].append("Message enqueue failed.")
+                if durable:
+                    result["error"] = "Message enqueue failed. Reconcile mailbox immediately."
 
     except Exception as exc:
         result["error"] = str(exc)
@@ -258,23 +347,8 @@ def handle_inbox_process_message(payload: dict[str, Any]) -> tuple[bool, str]:
     """Handler for job_type='inbox.process_message', enqueued by
     _fetch_and_enqueue_inbox_messages above (via handle_inbox_sync).
 
-    payload shape: {"message": <message dict, no "attachments" key>,
-    "pre_saved_attachments": <metadata list from
-    services.operations_attachment_service::save_operations_attachment,
-    no raw bytes>} - not the raw message dict directly (that changed in
-    this batch; nothing in production depended on the old shape, since no
-    producer existed before this batch either).
-
-    Wraps services.operations_inbox_service::_insert_operations_email_
-    message, passing pre_saved_attachments through so it skips
-    re-deriving attachments from `message['attachments']` (which was
-    deliberately stripped before this payload was ever built - see
-    _fetch_and_enqueue_inbox_messages's docstring for why). This is the
-    same function sync_operations_email_engine's own inline per-message
-    loop calls, covering the full STEP 18 pipeline: latest-body
-    extraction + CASE-010 segmentation, parse, attachment field merge,
-    classification/triage, load matching (embedded in the triage/
-    classification result), persist (INSERT into order_intake).
+    Verify and parse the complete manifest before the existing insertion
+    pipeline. Old jobs retain the historical local metadata format.
 
     After a successful insert, reconciles the touched conversation's
     status (services.operations_inbox_service::sync_conversation_status)
@@ -296,10 +370,38 @@ def handle_inbox_process_message(payload: dict[str, Any]) -> tuple[bool, str]:
     failure, correctly left to propagate to workers/processor.py's
     generic exception handling (retry, then terminal-fail) rather than
     caught and misreported as success here."""
-    from services.operations_inbox_service import _insert_operations_email_message, sync_conversation_status
+    from services.operations_inbox_service import (
+        _email_sync_unique_message_id, _insert_operations_email_message, sync_conversation_status,
+    )
 
     message = payload.get("message") or {}
-    pre_saved_attachments = payload.get("pre_saved_attachments") or []
+    pre_saved_attachments = payload.get("pre_saved_attachments", [])
+    if "inbox_evidence_count" in payload:
+        try:
+            pre_saved_attachments = inbox_evidence.restore(
+                pre_saved_attachments, _email_sync_unique_message_id(message), payload["inbox_evidence_count"]
+            )
+        except Exception:
+            return False, inbox_evidence.UNAVAILABLE
+    elif payload.get("legacy_local_sync") is True:
+        # Preserve master processing of local metadata even on an ephemeral host.
+        if any("inbox_evidence_version" in item or str(item.get("file_path")).startswith(inbox_evidence.PREFIX)
+               for item in pre_saved_attachments):
+            return False, inbox_evidence.UNAVAILABLE
+    elif pre_saved_attachments:
+        # Pre-upgrade jobs can still use their original files on the owning
+        # host. Never acknowledge a missing attachment or downgrade a D1 job.
+        from services.operations_attachment_core import read_attachment_bytes
+
+        for item in pre_saved_attachments:
+            path = str(item.get("file_path") or "")
+            if not path or path.startswith(inbox_evidence.PREFIX) or "inbox_evidence_version" in item:
+                return False, inbox_evidence.UNAVAILABLE
+            try:
+                if not read_attachment_bytes(path, item.get("content_sha256") or ""):
+                    return False, inbox_evidence.UNAVAILABLE
+            except (OSError, object_storage.StorageError):
+                return False, inbox_evidence.UNAVAILABLE
 
     inserted = _insert_operations_email_message(message, pre_saved_attachments=pre_saved_attachments)
 

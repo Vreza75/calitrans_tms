@@ -1,7 +1,9 @@
 import os
+import hashlib
 import imaplib
 import email
 import re
+import ssl
 import time
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
@@ -497,6 +499,73 @@ def _search_message_ids(mail, search_query, *, fallback_to_all=True):
     return []
 
 
+class UnverifiedMessage(Exception):
+    """A blocked message cannot be safely associated with current evidence."""
+
+
+def _mailbox_key(server, port, address, folder):
+    return hashlib.sha256(f"{server}\0{port}\0{address}\0{folder}".encode()).hexdigest()
+
+
+def _imap_number(value):
+    if isinstance(value, bytes):
+        value = value.decode("ascii") if value.isascii() else ""
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,9}", value) and int(value) < 2**32:
+        return value
+    return ""
+
+
+def _uid_from_literal(data):
+    # UID may follow the literal. Never search the RFC822 bytes for protocol fields.
+    literals = [part for part in data if isinstance(part, tuple)]
+    if len(literals) != 1:
+        return ""
+    header = literals[0][0]
+    if not isinstance(header, bytes):
+        return ""
+    fields = b" ".join([header, *(part for part in data if isinstance(part, bytes))])
+    ids = re.findall(rb"(?:^|[ (])UID +([0-9]+)(?=[ )]|$)", fields, re.I)
+    return _imap_number(ids[0]) if len(ids) == 1 else ""
+
+
+def valid_imap_identity(identity):
+    return (
+        isinstance(identity, dict) and set(identity) == {"mailbox", "validity", "uid", "digest"}
+        and all(isinstance(value, str) for value in identity.values())
+        and all(re.fullmatch(r"[0-9a-f]{64}", identity[k]) for k in ("mailbox", "digest"))
+        and bool(_imap_number(identity["uid"]) and _imap_number(identity["validity"]))
+    )
+
+
+def recover_inbox_message(identity):
+    """Resolve only against currently configured accounts and folders."""
+    if not valid_imap_identity(identity):
+        raise UnverifiedMessage
+    accounts = _operations_email_accounts() or [{
+        "email": get_setting("YAHOO_EMAIL") or get_setting("EMAIL_ADDRESS"),
+        "password": get_setting("YAHOO_APP_PASSWORD") or get_setting("EMAIL_APP_PASSWORD"),
+    }]
+    folders = [get_setting("EMAIL_INBOX_FOLDER", "INBOX"), *_split_mailbox_candidates(
+        get_setting("EMAIL_INBOX_FOLDER_CANDIDATES", "INBOX,Inbox,inbox")
+    )]
+    server = get_setting("IMAP_SERVER", "imap.mail.yahoo.com")
+    port = _get_int_setting("IMAP_PORT", 993)
+    for account in accounts:
+        if not account.get("email") or not account.get("password"):
+            continue
+        for folder in folders:
+            if not folder or _mailbox_key(server, port, account["email"], folder) != identity.get("mailbox"):
+                continue
+            messages = _fetch_recent_emails(
+                mailbox=folder, email_address=account["email"], email_password=account["password"],
+                capture_identity=True, recover=identity,
+            )
+            if len(messages) != 1 or messages[0].get("_imap_identity") != identity:
+                raise UnverifiedMessage
+            return messages[0]
+    raise UnverifiedMessage
+
+
 def _fetch_recent_emails(
     *,
     limit=10,
@@ -514,6 +583,8 @@ def _fetch_recent_emails(
     max_fetch_bytes=None,
     deadline=None,
     diagnostics=None,
+    capture_identity=False,
+    recover=None,
 ):
     email_address = email_address or get_setting("YAHOO_EMAIL") or get_setting("EMAIL_ADDRESS")
     email_password = email_password or get_setting("YAHOO_APP_PASSWORD") or get_setting("EMAIL_APP_PASSWORD")
@@ -535,10 +606,13 @@ def _fetch_recent_emails(
         if remaining <= 0:
             return []
         imap_timeout = max(3, min(imap_timeout, remaining))
-    try:
-        mail = imaplib.IMAP4_SSL(imap_server, imap_port, timeout=imap_timeout)
-    except TypeError:
-        mail = imaplib.IMAP4_SSL(imap_server, imap_port)
+    if capture_identity:
+        mail = imaplib.IMAP4_SSL(imap_server, imap_port, timeout=imap_timeout, ssl_context=ssl.create_default_context())
+    else:
+        try:
+            mail = imaplib.IMAP4_SSL(imap_server, imap_port, timeout=imap_timeout)
+        except TypeError:
+            mail = imaplib.IMAP4_SSL(imap_server, imap_port)
     try:
         if _deadline_expired(deadline):
             return []
@@ -547,13 +621,24 @@ def _fetch_recent_emails(
             diagnostics["login_success"] = True
         if _deadline_expired(deadline):
             return []
-        selected_mailbox = _select_mailbox(mail, selected_mailbox, mailbox_candidates)
+        if recover:
+            if _mailbox_key(imap_server, imap_port, email_address, selected_mailbox) != recover["mailbox"]:
+                raise UnverifiedMessage
+            if mail.select(selected_mailbox, readonly=True)[0] != "OK":
+                raise UnverifiedMessage
+        else:
+            selected_mailbox = _select_mailbox(mail, selected_mailbox, mailbox_candidates)
+        if capture_identity:
+            _, values = mail.response("UIDVALIDITY")
+            validity = _imap_number(values[0]) if values and len(values) == 1 else ""
+            if recover and validity != recover["validity"]:
+                raise UnverifiedMessage
         if diagnostics is not None:
             diagnostics["selected_folder"] = selected_mailbox
 
         if _deadline_expired(deadline):
             return []
-        email_ids = _search_message_ids(
+        email_ids = [recover["uid"].encode()] if recover else _search_message_ids(
             mail,
             search_query,
             fallback_to_all=fallback_search_to_all,
@@ -572,7 +657,10 @@ def _fetch_recent_emails(
         for email_id in reversed(candidate_ids):
             if _deadline_expired(deadline):
                 break
-            status, msg_data = mail.fetch(email_id, fetch_spec)
+            if recover:
+                status, msg_data = mail.uid("FETCH", recover["uid"], "(UID BODY.PEEK[])")
+            else:
+                status, msg_data = mail.fetch(email_id, "(UID BODY.PEEK[])" if capture_identity else fetch_spec)
             raw_email = _first_fetch_payload(msg_data)
             if status != "OK" or not raw_email:
                 continue
@@ -588,7 +676,16 @@ def _fetch_recent_emails(
             if require_terms and normalized_terms and not matched_terms:
                 continue
 
-            message_id = normalize_message_id(msg.get("Message-ID")) or email_id.decode()
+            source_id = email_id.decode()
+            if capture_identity:
+                uid = _uid_from_literal(msg_data)
+                mailbox_key = _mailbox_key(imap_server, imap_port, email_address, selected_mailbox)
+                raw_digest = hashlib.sha256(raw_email).hexdigest()
+                identity = dict(mailbox=mailbox_key, validity=validity, uid=uid, digest=raw_digest)
+                if recover and identity != recover:
+                    raise UnverifiedMessage
+                source_id = f"imap-{mailbox_key}-{validity}-{uid}" if uid and validity else f"raw-{mailbox_key}-{raw_digest}"
+            message_id = normalize_message_id(msg.get("Message-ID")) or source_id
             in_reply_to = normalize_message_id(msg.get("In-Reply-To"))
             references = parse_reference_ids(msg.get("References"))
             thread_id = derive_thread_id(message_id, in_reply_to, msg.get("References"))
@@ -601,7 +698,8 @@ def _fetch_recent_emails(
             )
 
             results.append({
-                "id": email_id.decode(),
+                "id": source_id,
+                **({"_imap_identity": identity} if capture_identity else {}),
                 "message_id": message_id,
                 "mailbox": f"{email_address}:{selected_mailbox}" if email_address else selected_mailbox,
                 "mailbox_account": email_address,
@@ -672,7 +770,7 @@ def get_last_operations_email_sync_diagnostics():
     return dict(LAST_OPERATIONS_EMAIL_SYNC_DIAGNOSTICS or {})
 
 
-def _fetch_test_sync_messages(*, account_email, account_password, deadline):
+def _fetch_test_sync_messages(*, account_email, account_password, deadline, capture_identity=False):
     """Dedicated lookback for OPERATIONS_TEST_SYNC_* messages. A busy
     production mailbox can push a just-sent test message past the normal
     per-mailbox top-N fetch within minutes, so this runs a separate,
@@ -701,6 +799,7 @@ def _fetch_test_sync_messages(*, account_email, account_password, deadline):
         email_address=account_email,
         email_password=account_password,
         include_attachments=True,
+        capture_identity=capture_identity,
         deadline=deadline,
     )
 
@@ -727,7 +826,7 @@ def _fetch_test_sync_messages(*, account_email, account_password, deadline):
     return filtered
 
 
-def fetch_operations_email_sync(limit=12, time_budget_seconds=None):
+def fetch_operations_email_sync(limit=12, time_budget_seconds=None, *, capture_identity=False):
     global LAST_OPERATIONS_EMAIL_SYNC_DIAGNOSTICS
 
     terms = get_setting(
@@ -752,6 +851,8 @@ def fetch_operations_email_sync(limit=12, time_budget_seconds=None):
     sent_scan_window = _get_int_setting("OPERATIONS_SENT_SCAN_WINDOW", max(sent_limit * 2, 8))
     sync_sent = _get_bool_setting("OPERATIONS_SYNC_SENT_ENABLED", False)
     include_attachments = _get_bool_setting("OPERATIONS_SYNC_ATTACHMENTS_ENABLED", True)
+    if capture_identity and not include_attachments:
+        raise ValueError("D1 requires OPERATIONS_SYNC_ATTACHMENTS_ENABLED.")
     max_fetch_bytes = 0 if include_attachments else _get_int_setting("OPERATIONS_EMAIL_FAST_FETCH_BYTES", 80000)
     if time_budget_seconds is None:
         time_budget_seconds = _get_int_setting("OPERATIONS_EMAIL_SYNC_TIME_BUDGET_SECONDS", 18)
@@ -836,6 +937,7 @@ def fetch_operations_email_sync(limit=12, time_budget_seconds=None):
                 require_terms=False,
                 email_address=account_email,
                 email_password=account_password,
+                capture_identity=capture_identity and include_attachments,
                 include_attachments=include_attachments,
                 max_fetch_bytes=max_fetch_bytes,
                 deadline=deadline,
@@ -858,6 +960,7 @@ def fetch_operations_email_sync(limit=12, time_budget_seconds=None):
                 test_batch = _fetch_test_sync_messages(
                     account_email=account_email,
                     account_password=account_password,
+                    capture_identity=capture_identity,
                     deadline=deadline,
                 )
                 if test_batch:
