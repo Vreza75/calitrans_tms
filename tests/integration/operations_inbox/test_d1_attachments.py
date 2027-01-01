@@ -12,6 +12,9 @@ from tests.auth_support import session_client
 from tests.integration.operations_inbox import harness
 
 
+pytestmark = pytest.mark.skipif(not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"), reason="requires disposable PostgreSQL")
+
+
 def _independent_worker(root, objects):
     """A fresh interpreter knows only the queue and simulated remote store."""
     import db_client
@@ -29,7 +32,6 @@ def _independent_worker(root, objects):
         # Exit after INSERT, before the processor can record completion.
 
 
-@pytest.mark.skipif(not os.environ.get("INBOX_CERTIFICATION_DATABASE_URL"), reason="requires disposable PostgreSQL")
 def test_attachment_survives_both_filesystems(tmp_path, monkeypatch, accounts):
     monkeypatch.setenv("INBOX_D1_ENABLED", "true")
     import db_client
